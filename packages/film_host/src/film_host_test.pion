@@ -855,7 +855,11 @@ test "AppSpec parity: settle_ms, capture_last, and post_capture_check" (w : Worl
           if start_ms.v < 0.0 {
             start_ms.v = cur
           }
-          settled.set((cur - start_ms.v) >= 120.0)
+          let done = (cur - start_ms.v) >= 120.0
+          settled.set(done)
+          if !done {
+            ui::after_frame(fn() { ui::wake_frame() })
+          }
         })
         hooks.push(h)
         let _ = root.w(160.0).h(90.0).bg(0x111827FFL)
@@ -1297,5 +1301,143 @@ test "transparent PNG/ProRes4444/WebmAlpha, AppSpec, clear_from_theme, and non-a
   assert(da == 255 && dr < 60 && dg < 60 && db < 70, "expected dark clear_from_theme bg, got rgba=(" + dr.to_string() + "," + dg.to_string() + "," + db.to_string() + "," + da.to_string() + ")")
   let _ = fs::remove_file(w, dark_bg_png)
 
+  let _ = fs::remove_dir(w, dir)
+}
+
+test "appspec parity: resize, view fault, corner fault, frame bounds, odd dims, prepare detail" (w : World) {
+  if !gpu_backend_available() {
+    return
+  }
+  let dir = match film_encode::make_temp_dir(w, "appspec-parity-test") {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
+
+  // 1. P1-2: mid-script resize updates presented scene on fixed canvas (differs from un-resized)
+  let resize_app = app_spec(
+    "resize_parity",
+    200.0,
+    120.0,
+    fn(root : view::View) {
+      let _ = root.grow(1.0).bg(0x0000FFFFL)
+    },
+    scale=1.0,
+    dark=false,
+  )
+  let fixed_png = dir + "/fixed.png"
+  let resized_png = dir + "/resized.png"
+  let resized_mp4 = dir + "/resized.mp4"
+  let resized_last = dir + "/resized_last.png"
+  assert(run_app_stills(w, resize_app, "wait 100", [], fixed_png, fps=30, max_frames=30, capture_last=true).is_ok(), "fixed still ok")
+  assert(run_app_stills(w, resize_app, "wait 50\nresize 120 80\nwait 50\n", [], resized_png, fps=30, max_frames=30, capture_last=true).is_ok(), "resized still ok")
+  assert(
+    run_app_film(
+      w,
+      app_spec("resize_parity_v", 200.0, 120.0, resize_app.build, scale=1.0, dark=false, last_png=resized_last),
+      "wait 50\nresize 120 80\nwait 50\n",
+      resized_mp4,
+      fps=30,
+      max_frames=30,
+      profile=film_encode::EncodeProfile::High,
+    ).is_ok(),
+    "resized video ok",
+  )
+  let (_, _, fixed_rgba) = match film_encode::decode_first_video_frame_rgba(fixed_png) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let (_, _, res_rgba) = match film_encode::decode_first_video_frame_rgba(resized_png) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let (_, _, last_rgba) = match film_encode::decode_first_video_frame_rgba(resized_last) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  // Pixel at (180, 60) was inside 200x120 blue root, outside resized 120x80 root.
+  let probe_off = (60 * 200 + 180) * 4
+  assert(
+    fixed_rgba[probe_off] != res_rgba[probe_off] || fixed_rgba[probe_off + 2] != res_rgba[probe_off + 2],
+    "resize must change pixel outside resized bounds",
+  )
+  assert(res_rgba == last_rgba, "resized still and video last_png must match")
+
+  // 2. P1-3: view::fault inside build rejects still and film, leaving pre-existing output intact
+  let prev_text = "KEEP-EXISTING"
+  let fault_png = dir + "/fault.png"
+  let fault_mp4 = dir + "/fault.mp4"
+  match fs::write_file(w, fault_png, prev_text.to_bytes()) { Ok(()) => (), Err(_) => { assert(false, "write fault_png failed"); return } }
+  match fs::write_file(w, fault_mp4, prev_text.to_bytes()) { Ok(()) => (), Err(_) => { assert(false, "write fault_mp4 failed"); return } }
+  let fault_app = app_spec(
+    "fault_probe",
+    120.0,
+    80.0,
+    fn(root : view::View) {
+      let _ = root.grow(1.0).bg(0xFFFFFFFFL)
+      view::fault("deliberate view fault in test")
+    },
+    scale=1.0,
+  )
+  assert(run_app_stills(w, fault_app, "", [0], fault_png, fps=30, max_frames=10).is_err(), "view fault must fail stills")
+  assert(run_app_film(w, fault_app, "wait 50\n", fault_mp4, fps=30, max_frames=10).is_err(), "view fault must fail film")
+  match fs::read_to_string(w, fault_png) {
+    Ok(s) => assert(s == prev_text, "view fault must preserve existing png")
+    Err(_) => { assert(false, "missing preserved fault_png"); return }
+  }
+  match fs::read_to_string(w, fault_mp4) {
+    Ok(s) => assert(s == prev_text, "view fault must preserve existing mp4")
+    Err(_) => { assert(false, "missing preserved fault_mp4"); return }
+  }
+
+  // 3. P1-4: corner violation with corners_held=true returns Err instead of aborting
+  ui::set_tree_theme(fn() {
+    ui::Theme::{
+      ..ui::Theme::light(),
+      corner_ladder: [30.0, 16.0, 8.0],
+    }
+  })
+  let corner_app = app_spec(
+    "corner_probe",
+    200.0,
+    120.0,
+    fn(root : view::View) {
+      let _ = root.w(200.0).h(120.0).box(fn(bx : view::View) {
+        let _ = bx.over_xy(4.0, 4.0).size(192.0, 112.0).radius(12.0).bg(0x222222FFL)
+      })
+    },
+    scale=1.0,
+    window_corner=30.0,
+    corners_held=true,
+  )
+  let corner_still_err = run_app_stills(w, corner_app, "", [0], dir + "/corner.png", fps=30, max_frames=10).is_err()
+  let corner_film_err = run_app_film(w, corner_app, "wait 50\n", dir + "/corner.mp4", fps=30, max_frames=10).is_err()
+  ui::clear_tree_theme()
+  assert(corner_still_err, "corner fault must return Err on stills")
+  assert(corner_film_err, "corner fault must return Err on film")
+
+  // 4. P1-5: negative frame rejected; explicit frame == max_frames allowed
+  let ok_app = app_spec("bounds_probe", 120.0, 80.0, fn(root : view::View) { let _ = root.grow(1.0).bg(0x112233FFL) }, scale=1.0)
+  assert(run_app_stills(w, ok_app, "wait 100\n", [-1], dir + "/neg.png", fps=30, max_frames=10).is_err(), "negative frame must fail")
+  assert(run_app_stills(w, ok_app, "wait 100\n", [1], dir + "/eq_max.png", fps=30, max_frames=1).is_ok(), "frame == max_frames must succeed")
+
+  // 5. P1-6: odd video dimensions 391x265 @ 3x (1173x795) encode cleanly at 1172x794 while last_png stays 1173x795
+  let odd_mp4 = dir + "/odd.mp4"
+  let odd_last = dir + "/odd_last.png"
+  let odd_app = app_spec(
+    "odd_probe",
+    391.0,
+    265.0,
+    fn(root : view::View) { let _ = root.grow(1.0).bg(0x10B981FFL) },
+    scale=3.0,
+    last_png=odd_last,
+  )
+  let odd_rep = match run_app_film(w, odd_app, "wait 100\n", odd_mp4, fps=30, max_frames=20, profile=film_encode::EncodeProfile::High) {
+    Ok(r) => r
+    Err(e) => { assert(false, "odd video failed: " + e); return }
+  }
+  assert(odd_rep.width == 1172 && odd_rep.height == 794, "expected encoded 1172x794, got " + odd_rep.width.to_string() + "x" + odd_rep.height.to_string())
+  let (lw, lh, _) = match film_encode::decode_first_video_frame_rgba(odd_last) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert(lw == 1173 && lh == 795, "expected last_png 1173x795, got " + lw.to_string() + "x" + lh.to_string())
+
+  // 6. P2-2: invalid prepare script error includes failure detail
+  match run_app_stills(w, ok_app, "", [0], dir + "/badprep.png", fps=30, max_frames=10, prepare="not_a_step\n") {
+    Ok(_) => assert(false, "invalid prepare must fail")
+    Err(e) => assert(e.contains("not_a_step") || e.contains("DRIVE"), "prepare error must carry drive detail, got: " + e)
+  }
+
+  for f in [fixed_png, resized_png, resized_mp4, resized_last, fault_png, fault_mp4, dir + "/eq_max.png", odd_mp4, odd_last] {
+    let _ = fs::remove_file(w, f)
+  }
   let _ = fs::remove_dir(w, dir)
 }

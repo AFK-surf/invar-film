@@ -407,14 +407,19 @@ fn capture_raw_rgba_into(
   cfg : CaptureConfig,
   out_fixed : FixedArray[Byte],
   dark : Bool = false,
+  use_presented_scene : Bool = false,
 ) -> Result[Int, String] {
   let buf_len = checked_rgba_len(pw, ph)?
   if out_fixed.length() < buf_len {
     return Err("GPU offscreen RGBA buffer is smaller than expected frame size")
   }
-  let scene = match ui::view_tree() {
-    Some(tr) => ui::encode_tree_scene(tr, width, height, scale, t.time())
-    None => t.scene()
+  let scene = if use_presented_scene {
+    t.scene()
+  } else {
+    match ui::view_tree() {
+      Some(tr) => ui::encode_tree_scene(tr, width, height, scale, t.time())
+      None => t.scene()
+    }
   }
   let (clear_r, clear_g, clear_b) = if cfg.clear_from_theme && !cfg.transparent {
     clear_rgb_from_theme(dark, scene.frame_p3)
@@ -448,13 +453,14 @@ fn capture_raw_rgba(
   cfg : CaptureConfig,
   dark : Bool = false,
   scratch : Option[FixedArray[Byte]] = None,
+  use_presented_scene : Bool = false,
 ) -> Result[Bytes, String] {
   let buf_len = checked_rgba_len(pw, ph)?
   let out_fixed = match scratch {
     Some(buf) if buf.length() >= buf_len => buf
     _ => FixedArray::make(buf_len, (0).to_byte())
   }
-  let n = capture_raw_rgba_into(t, width, height, scale, pw, ph, cfg, out_fixed, dark=dark)?
+  let n = capture_raw_rgba_into(t, width, height, scale, pw, ph, cfg, out_fixed, dark=dark, use_presented_scene=use_presented_scene)?
   Ok(fixed_to_bytes(out_fixed, n))
 }
 
@@ -523,11 +529,11 @@ fn check_required_glyphs(required : String) -> Result[Unit, String] {
   let r1 = hostapi::glyph_ink_bbox("\u{FFFF}", 24.0, 400, 0, ref1)
   let r2 = hostapi::glyph_ink_bbox("\u{FFFE}", 24.0, 400, 0, ref2)
   let has_tofu_sig =
-    r1 > 0 &&
-    r2 > 0 &&
-    (ref1[5] - ref1[3]) > 0.0 &&
-    (ref1[6] - ref1[4]) > 0.0 &&
-    glyph_sig_matches(ref1, ref2)
+  r1 > 0 &&
+  r2 > 0 &&
+  (ref1[5] - ref1[3]) > 0.0 &&
+  (ref1[6] - ref1[4]) > 0.0 &&
+  glyph_sig_matches(ref1, ref2)
 
   let missing : Array[String] = []
   let out = FixedArray::make(14, 0.0)
@@ -1084,11 +1090,11 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
     let in_hold = hold_window_index_at(t_ns, spec.holds) >= 0
     let canon_t_ns = canonical_hold_time_ns(t_ns, spec.holds, spec.cuts)
     let skip_gpu =
-      has_prev &&
-      prev_in_hold &&
-      in_hold &&
-      canon_t_ns == prev_canonical_t_ns &&
-      !should_blur_frame(t_ns, source_period_ns, opts.shutter_samples, spec.duration_ns, spec.cuts, spec.holds)
+    has_prev &&
+    prev_in_hold &&
+    in_hold &&
+    canon_t_ns == prev_canonical_t_ns &&
+    !should_blur_frame(t_ns, source_period_ns, opts.shutter_samples, spec.duration_ns, spec.cuts, spec.holds)
     let out_rgba = if skip_gpu {
       deduped = deduped + 1
       if opts.shutter_samples > 1 {
@@ -1161,7 +1167,7 @@ fn has_log_prefix(s : String, prefix : String) -> Bool {
 fn drive_logs_passed(logs : Array[String]) -> Bool {
   let mut passed = false
   for l in logs {
-    if has_log_prefix(l, "DRIVE start:") || has_log_prefix(l, "DRIVE FAIL") || l == "DRIVE END 1" {
+    if has_log_prefix(l, "DRIVE start:") || has_log_prefix(l, "DRIVE FAIL") || (has_log_prefix(l, "DRIVE END") && l != "DRIVE END 0") {
       passed = false
     } else if l == "DRIVE PASS" {
       passed = true
@@ -1171,12 +1177,70 @@ fn drive_logs_passed(logs : Array[String]) -> Bool {
 }
 
 fn first_drive_failure_line(logs : Array[String]) -> String {
+  let parts : Array[String] = []
   for l in logs {
-    if has_log_prefix(l, "DRIVE FAIL") || l == "DRIVE END 1" {
-      return l
+    if has_log_prefix(l, "DRIVE FAIL") || (has_log_prefix(l, "DRIVE END") && l != "DRIVE END 0") {
+      parts.push(l)
     }
   }
-  ""
+  let mut out = ""
+  for p in parts {
+    out = if out.is_empty() { p } else { out + " | " + p }
+  }
+  out
+}
+
+fn emit_drive_notes(logs : Array[String]) -> Unit {
+  for l in logs {
+    if has_log_prefix(l, "DRIVE note:") {
+      film::say(l)
+    }
+  }
+}
+
+fn exit_app_fault_scope(fault_scope : view::FaultScope, mode : String) -> Result[Unit, String] {
+  let faults = fault_scope.exit()
+  if faults.length() == 0 {
+    return Ok(())
+  }
+  for f in faults {
+    film::say(mode + ": view fault: " + f)
+  }
+  Err(mode + ": view fault: " + faults[0])
+}
+
+fn even_video_dims(pw : Int, ph : Int, profile : film_encode::EncodeProfile) -> Result[(Int, Int), String] {
+  match profile {
+    Draft | High => {
+      let ew = if pw % 2 == 1 { pw - 1 } else { pw }
+      let eh = if ph % 2 == 1 { ph - 1 } else { ph }
+      if ew < 2 || eh < 2 {
+        return Err("video dimensions too small after rounding to even pixels: " + pw.to_string() + "x" + ph.to_string())
+      }
+      Ok((ew, eh))
+    }
+    _ => Ok((pw, ph))
+  }
+}
+
+fn crop_rgba_even(src : Bytes, pw : Int, ph : Int, enc_w : Int, enc_h : Int, crop_buf : FixedArray[Byte]) -> Bytes {
+  if enc_w == pw && enc_h == ph {
+    return src
+  }
+  let src_stride = pw * 4
+  let dst_stride = enc_w * 4
+  let mut y = 0
+  while y < enc_h {
+    let s0 = y * src_stride
+    let d0 = y * dst_stride
+    let mut x = 0
+    while x < dst_stride {
+      crop_buf[d0 + x] = src[s0 + x]
+      x += 1
+    }
+    y += 1
+  }
+  fixed_to_bytes(crop_buf, enc_h * dst_stride)
 }
 
 fn parent_dir_of(path : String) -> String {
@@ -1229,7 +1293,7 @@ fn open_app_tester(app : AppSpec, fps : Int) -> Result[ui::Tester, String] {
       pointing=pt,
       window_inset=app.inset,
       window_corner=app.window_corner,
-      corners_held=app.corners_held,
+      corners_held=false,
       unnamed_press_held=false,
       unseen_press_held=false,
       effect_in_view_held=false,
@@ -1249,7 +1313,7 @@ fn open_app_tester(app : AppSpec, fps : Int) -> Result[ui::Tester, String] {
       platform=app.platform,
       window_inset=app.inset,
       window_corner=app.window_corner,
-      corners_held=app.corners_held,
+      corners_held=false,
       unnamed_press_held=false,
       unseen_press_held=false,
       effect_in_view_held=false,
@@ -1270,6 +1334,12 @@ fn open_app_tester(app : AppSpec, fps : Int) -> Result[ui::Tester, String] {
   t.check_looks(false)
   t.corners_look(false)
   t.set_rows_on_pixels(true)
+  if app.platform == 0 || app.platform == 3 || app.platform == 5 {
+    t.set_reveals(true)
+  }
+  if t.frame_requested() {
+    t.resize(app.width, app.height)
+  }
   t.set_frame_period(1000.0 / fps.to_double())
   if app.font_scale > 0.0 && (app.font_scale - 1.0).abs() > 1.0e-6 {
     t.set_font_scale(app.font_scale)
@@ -1649,36 +1719,48 @@ pub fn run_app_film(
   check_no_dir_targets(w, final_outputs)?
   let pw = checked_pixel_dim(app.width, app.scale, "width")?
   let ph = checked_pixel_dim(app.height, app.scale, "height")?
+  let (enc_w, enc_h) = even_video_dims(pw, ph, profile)?
   let buf_len = checked_rgba_len(pw, ph)?
+  let enc_buf_len = checked_rgba_len(enc_w, enc_h)?
   let scratch = FixedArray::make(buf_len, (0).to_byte())
+  let crop_buf = if enc_w != pw || enc_h != ph {
+    FixedArray::make(enc_buf_len, (0).to_byte())
+  } else {
+    FixedArray::make(0, (0).to_byte())
+  }
   ensure_parent_dir(w, out_path)?
   let tmp_dir = film_encode::make_temp_dir_in(w, parent_dir_of(out_path), "app")?
   let tmp_path = tmp_dir + "/video." + profile.default_ext()
 
+  let fault_scope = view::faults_enter()
   let t = match open_app_tester(app, fps) {
     Ok(v) => v
     Err(e) => {
+      let _ = exit_app_fault_scope(fault_scope, "app film")
       let _ = fs::remove_dir(w, tmp_dir)
       return Err(e)
     }
   }
   if !prepare.is_empty() {
     let setup = t.drive(prepare, max=max_frames)
+    emit_drive_notes(setup)
     if !drive_logs_passed(setup) {
       let detail = first_drive_failure_line(setup)
       let _ = t.film_frame("", 0)
       dispose_offscreen_tester(t)
+      let _ = exit_app_fault_scope(fault_scope, "app film")
       let _ = fs::remove_dir(w, tmp_dir)
       return Err("app film prepare script failed for " + app.id + (if detail.is_empty() { "" } else { ": " + detail }))
     }
   }
 
-  let wr = match film_encode::open_video_writer(tmp_path, pw, ph, fps, 1, profile, 0) {
+  let wr = match film_encode::open_video_writer(tmp_path, enc_w, enc_h, fps, 1, profile, 0) {
     Ok(v) => v
     Err(e) => {
       let _ = fs::remove_file(w, tmp_path)
       let _ = fs::remove_dir(w, tmp_dir)
       dispose_offscreen_tester(t)
+      let _ = exit_app_fault_scope(fault_scope, "app film")
       return Err(e)
     }
   }
@@ -1695,7 +1777,7 @@ pub fn run_app_film(
   let cap_err = signals::ref_new("")
 
   let draw_frame = fn(tt : ui::Tester) -> Bool {
-    match capture_raw_rgba(tt, app.width, app.height, app.scale, pw, ph, cfg, dark=app.dark, scratch=Some(scratch)) {
+    match capture_raw_rgba(tt, app.width, app.height, app.scale, pw, ph, cfg, dark=app.dark, scratch=Some(scratch), use_presented_scene=true) {
       Ok(rgba) => {
         last_rgba.v = rgba
         has_drawn.v = true
@@ -1712,7 +1794,8 @@ pub fn run_app_film(
       cap_err.v = "put called before first frame was drawn"
       return false
     }
-    match wr.write_frame(last_rgba.v) {
+    let enc_rgba = crop_rgba_even(last_rgba.v, pw, ph, enc_w, enc_h, crop_buf)
+    match wr.write_frame(enc_rgba) {
       Ok(()) => {
         written.v = k + 1
         true
@@ -1729,6 +1812,7 @@ pub fn run_app_film(
     draw_frame(t) && put_frame(0)
   } else {
     let run = t.film(script, fps=fps.to_double(), max=max_frames, draw=draw_frame, put=put_frame)
+    emit_drive_notes(run.logs)
     let passed = match run.failure {
       Some(_) => false
       None => drive_logs_passed(run.logs)
@@ -1742,6 +1826,7 @@ pub fn run_app_film(
   if !ok {
     wr.close()
     dispose_offscreen_tester(t)
+    let _ = exit_app_fault_scope(fault_scope, "app film")
     // Only remove our exclusive temp file & directory; never delete an existing `out_path`.
     let _ = fs::remove_file(w, tmp_path)
     let _ = fs::remove_dir(w, tmp_dir)
@@ -1759,6 +1844,7 @@ pub fn run_app_film(
     Err(e) => {
       wr.close()
       dispose_offscreen_tester(t)
+      let _ = exit_app_fault_scope(fault_scope, "app film")
       let _ = fs::remove_file(w, tmp_path)
       let _ = fs::remove_dir(w, tmp_dir)
       return Err(e)
@@ -1769,17 +1855,19 @@ pub fn run_app_film(
     Err(e) => {
       wr.close()
       dispose_offscreen_tester(t)
+      let _ = exit_app_fault_scope(fault_scope, "app film")
       let _ = fs::remove_file(w, tmp_path)
       let _ = fs::remove_dir(w, tmp_dir)
       return Err(e)
     }
   }
-  let last_png_bytes : Option[Bytes] = if !app.last_png.is_empty() {
+  let last_png_bytes : Option[Bytes] = if fault_scope.faults().length() == 0 && !app.last_png.is_empty() {
     match film_encode::encode_still_bytes(pw, ph, last_rgba.v, film_encode::EncodeProfile::Png) {
       Ok(b) => Some(b)
       Err(e) => {
         wr.close()
         dispose_offscreen_tester(t)
+        let _ = exit_app_fault_scope(fault_scope, "app film")
         let _ = fs::remove_file(w, tmp_path)
         let _ = fs::remove_dir(w, tmp_dir)
         return Err("failed to encode last_png: " + e)
@@ -1790,16 +1878,29 @@ pub fn run_app_film(
   }
   let clip_text = if !app.copied.is_empty() { t.clipboard() } else { "" }
   let enc_name = wr.choice.encoder
-  match wr.finish() {
+  let finish_res = if fault_scope.faults().length() == 0 {
+    wr.finish()
+  } else {
+    wr.close()
+    Ok(())
+  }
+  dispose_offscreen_tester(t)
+  match exit_app_fault_scope(fault_scope, "app film") {
     Ok(()) => ()
     Err(e) => {
       let _ = fs::remove_file(w, tmp_path)
       let _ = fs::remove_dir(w, tmp_dir)
-      dispose_offscreen_tester(t)
       return Err(e)
     }
   }
-  dispose_offscreen_tester(t)
+  match finish_res {
+    Ok(()) => ()
+    Err(e) => {
+      let _ = fs::remove_file(w, tmp_path)
+      let _ = fs::remove_dir(w, tmp_dir)
+      return Err(e)
+    }
+  }
   let staged : Array[StagedOutput] = [
     StagedOutput::{
       tmp_dir,
@@ -1820,8 +1921,8 @@ pub fn run_app_film(
   Ok(RenderReport::{
     out_path,
     written_files,
-    width: pw,
-    height: ph,
+    width: enc_w,
+    height: enc_h,
     frames_total: written.v,
     frames_encoded: written.v,
     frames_deduped: 0,
@@ -1890,7 +1991,10 @@ pub fn run_app_stills(
     final_outputs.push(out_path)
   } else {
     for f in frames {
-      let sf = if f < 0 { 0 } else { f }
+      if f < 0 {
+        return Err("requested frame index must be >= 0, got " + f.to_string())
+      }
+      let sf = f
       req_frames.push(sf)
       if sf > max_req {
         max_req = sf
@@ -1906,7 +2010,7 @@ pub fn run_app_stills(
   append_app_side_outputs(app, final_outputs)
   film_encode::check_no_path_collisions(w, protected_inputs, final_outputs)?
   check_no_dir_targets(w, final_outputs)?
-  if !capture_last && max_req >= max_frames {
+  if !capture_last && max_req > max_frames {
     return Err("requested frame " + max_req.to_string() + " exceeds max_frames=" + max_frames.to_string())
   }
   if !capture_last && script.is_empty() {
@@ -1917,13 +2021,23 @@ pub fn run_app_stills(
     }
   }
 
-  let t = open_app_tester(app, fps)?
+  let fault_scope = view::faults_enter()
+  let t = match open_app_tester(app, fps) {
+    Ok(v) => v
+    Err(e) => {
+      let _ = exit_app_fault_scope(fault_scope, "app stills")
+      return Err(e)
+    }
+  }
   if !prepare.is_empty() {
     let setup = t.drive(prepare, max=max_frames)
+    emit_drive_notes(setup)
     if !drive_logs_passed(setup) {
+      let detail = first_drive_failure_line(setup)
       let _ = t.film_frame("", 0)
       dispose_offscreen_tester(t)
-      return Err("app stills prepare script failed for " + app.id)
+      let _ = exit_app_fault_scope(fault_scope, "app stills")
+      return Err("app stills prepare script failed for " + app.id + (if detail.is_empty() { "" } else { ": " + detail }))
     }
   }
   let cfg = capture_config(
@@ -1957,7 +2071,7 @@ pub fn run_app_stills(
   }
 
   let draw_frame = fn(tt : ui::Tester) -> Bool {
-    match capture_raw_rgba(tt, app.width, app.height, app.scale, pw, ph, cfg, dark=app.dark, scratch=Some(scratch)) {
+    match capture_raw_rgba(tt, app.width, app.height, app.scale, pw, ph, cfg, dark=app.dark, scratch=Some(scratch), use_presented_scene=true) {
       Ok(rgba) => {
         last_rgba.v = rgba
         has_drawn.v = true
@@ -1984,10 +2098,12 @@ pub fn run_app_stills(
   if capture_last {
     if !script.is_empty() {
       let logs = t.drive(script, max=max_frames)
+      emit_drive_notes(logs)
       if !drive_logs_passed(logs) {
         let fail_line = first_drive_failure_line(logs)
         let _ = t.film_frame("", 0)
         dispose_offscreen_tester(t)
+        let _ = exit_app_fault_scope(fault_scope, "app stills")
         let msg = if !fail_line.is_empty() { fail_line } else { "drive script failed" }
         return Err("app stills script failed for " + app.id + ": " + msg)
       }
@@ -1997,6 +2113,7 @@ pub fn run_app_stills(
     }
     if !(draw_frame(t) && put_frame(0)) {
       dispose_offscreen_tester(t)
+      let _ = exit_app_fault_scope(fault_scope, "app stills")
       return Err("app stills capture failed for " + app.id + ": " + cap_err.v)
     }
   } else if script.is_empty() || max_req == 0 {
@@ -2005,14 +2122,17 @@ pub fn run_app_stills(
     }
     if !(draw_frame(t) && put_frame(0)) {
       dispose_offscreen_tester(t)
+      let _ = exit_app_fault_scope(fault_scope, "app stills")
       return Err("app stills capture failed for " + app.id + ": " + cap_err.v)
     }
   } else {
     let run = t.film(script, fps=fps.to_double(), max=max_req, draw=draw_frame, put=put_frame)
+    emit_drive_notes(run.logs)
     let fail_line = first_drive_failure_line(run.logs)
     if run.failure.is_some() || !fail_line.is_empty() {
       let _ = t.film_frame("", 0)
       dispose_offscreen_tester(t)
+      let _ = exit_app_fault_scope(fault_scope, "app stills")
       let msg = if !fail_line.is_empty() {
         fail_line
       } else if !cap_err.v.is_empty() {
@@ -2025,6 +2145,7 @@ pub fn run_app_stills(
     if !cap_err.v.is_empty() {
       let _ = t.film_frame("", 0)
       dispose_offscreen_tester(t)
+      let _ = exit_app_fault_scope(fault_scope, "app stills")
       return Err("app stills capture failed for " + app.id + ": " + cap_err.v)
     }
     let mut missing = ""
@@ -2036,6 +2157,7 @@ pub fn run_app_stills(
     if !missing.is_empty() {
       let _ = t.film_frame("", 0)
       dispose_offscreen_tester(t)
+      let _ = exit_app_fault_scope(fault_scope, "app stills")
       return Err("failed to reach app frame(s) " + missing)
     }
   }
@@ -2047,12 +2169,14 @@ pub fn run_app_stills(
   }
   if !missing_before_check.is_empty() {
     dispose_offscreen_tester(t)
+    let _ = exit_app_fault_scope(fault_scope, "app stills")
     return Err("failed to reach app frame(s) " + missing_before_check)
   }
   match check_app_tester_gates(app, t) {
     Ok(()) => ()
     Err(e) => {
       dispose_offscreen_tester(t)
+      let _ = exit_app_fault_scope(fault_scope, "app stills")
       return Err(e)
     }
   }
@@ -2060,11 +2184,13 @@ pub fn run_app_stills(
     Ok(()) => ()
     Err(e) => {
       dispose_offscreen_tester(t)
+      let _ = exit_app_fault_scope(fault_scope, "app stills")
       return Err(e)
     }
   }
   let clip_text = if !app.copied.is_empty() { t.clipboard() } else { "" }
   dispose_offscreen_tester(t)
+  exit_app_fault_scope(fault_scope, "app stills")?
 
   let last_png_bytes : Option[Bytes] = if !app.last_png.is_empty() {
     Some(film_encode::encode_still_bytes(pw, ph, last_rgba.v, film_encode::EncodeProfile::Png)?)
