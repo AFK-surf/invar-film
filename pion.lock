@@ -51,6 +51,13 @@ rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/flate"
 
 [[package]]
+name = "highlight"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:highlight-v0.3.0"
+rev = "f9fcf99c99706a61e825f6ddcbae7ec69bcdd0c5"
+subdir = "packages/highlight"
+
+[[package]]
 name = "host"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14"
@@ -70,6 +77,13 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:jpeg-v0.1.2"
 rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/jpeg"
+
+[[package]]
+name = "mermaid"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:mermaid-v0.5.0"
+rev = "d5f41bd7bc15d0751ed10b5cdf571af09196b003"
+subdir = "packages/mermaid"
 
 [[package]]
 name = "ordered_collections"
@@ -93,11 +107,39 @@ rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/png"
 
 [[package]]
+name = "qrcode"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:qrcode-v0.2.0"
+rev = "34986d00aaa261b06ebe2aad7199bd8ba38af8b2"
+subdir = "packages/qrcode"
+
+[[package]]
 name = "signals"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14"
 rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14"
 subdir = "packages/signals"
+
+[[package]]
+name = "svg"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14"
+rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14"
+subdir = "packages/svg"
+
+[[package]]
+name = "texmath"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:texmath-v0.3.5"
+rev = "86857435ba5f2d0c6787b61c80177cb40149ad0f"
+subdir = "packages/texmath"
+
+[[package]]
+name = "text"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14"
+rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14"
+subdir = "packages/text"
 
 [[package]]
 name = "thumbhash"

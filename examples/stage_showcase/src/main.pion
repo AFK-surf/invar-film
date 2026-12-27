@@ -1,0 +1,7 @@
+// Standalone CLI entrypoint for `stage_showcase` (reuses `film_host::run_film_cli`).
+
+import "film_host"
+
+pub fn main(w : World) -> Int {
+  film_host::run_film_cli(w, film_spec(), world_args(w))
+}

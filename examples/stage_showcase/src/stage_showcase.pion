@@ -1,0 +1,337 @@
+// Flagship 3x native (2400x1350) showcase of `film_stage` primitives in light & dark themes.
+
+import "film_core"
+import "film_host"
+import "film_stage"
+import "paint"
+import "view"
+
+pub fn param_specs() -> Array[film_core::ParamSpec] {
+  [
+    film_core::choice_param("theme", "Showcase theme palette", "dark", ["dark", "light"]),
+    film_core::color_param("accent", "Primary accent color", "#60A5FA"),
+  ]
+}
+
+fn showcase_card(
+  parent : view::View,
+  x : Double,
+  y : Double,
+  w : Double,
+  h : Double,
+  eyebrow : String,
+  dark : Bool,
+  accent : Int64,
+  content : (view::View, Double, Double) -> Unit,
+) -> Unit {
+  let card_bg = if dark { 0x131A26EEL } else { 0xFFFFFFFFL }
+  let edge = if dark { 0xFFFFFF20L } else { 0x0F172A18L }
+  let sep = if dark { 0xFFFFFF12L } else { 0x0F172A10L }
+  let eye_ink = if dark { 0x94A3B8FFL } else { 0x64748BFFL }
+  let shadow = if dark { 0x00000066L } else { 0x0F172A18L }
+  let header_h = 22.0
+  let inner_w = w - 20.0
+  let inner_h = h - header_h - 14.0
+  let _ = parent.box(fn(card) {
+    let _ = card.over_xy(x, y)
+      .size(w, h)
+      .r(10.0)
+      .bg(card_bg)
+      .border(edge, 0.9)
+      .shadows(view::live([
+        paint::drop_shadow(color=shadow, dy=8.0, blur=20.0),
+      ]))
+      .clip()
+      .as_col()
+    let _ = card.box(fn(hdr) {
+      let _ = hdr.size(w, header_h).pad_xy(10.0, 0.0)
+        .as_row().align_items(view::Along::Middle).justify(view::Lies::Between)
+      let _ = hdr.box(fn(l) {
+        let _ = l.as_row().gap_px(5.0).align_items(view::Along::Middle)
+        let _ = l.box(fn(dot) { let _ = dot.size(4.5, 4.5).r(2.25).bg(accent) })
+        let _ = l.box(fn(tx) { let _ = tx.label(eyebrow, size=7.2, color=eye_ink, weight=700) })
+      })
+    })
+    let _ = card.box(fn(hr) { let _ = hr.size(w, 1.0).bg(sep) })
+    let _ = card.box(fn(body) {
+      let _ = body.size(w, h - header_h - 1.0).pad_xy(10.0, 6.0)
+      content(body, inner_w, inner_h)
+    })
+  })
+}
+
+pub fn build_scene(root : view::View, _t_ns : Int64, params : film_core::ParamValues) -> Unit {
+  let theme = params.get_choice("theme", "dark")
+  let is_dark = theme == "dark"
+  let accent = if params.is_overridden("accent") {
+    params.get_color("accent", if is_dark { 0x60A5FAFFL } else { 0x1D4ED8FFL })
+  } else if is_dark {
+    0x60A5FAFFL
+  } else {
+    0x1D4ED8FFL
+  }
+  let accent_hex = if params.is_overridden("accent") {
+    params.get_color_hex("accent", if is_dark { "#60A5FA" } else { "#1D4ED8" })
+  } else if is_dark {
+    "#60A5FA"
+  } else {
+    "#1D4ED8"
+  }
+  let ink_primary = if is_dark { 0xF8FAFCFFL } else { 0x0F172AFFL }
+  let ink_muted = if is_dark { 0x94A3B8FFL } else { 0x475569FFL }
+  let badge_bg = if is_dark { 0x151D2CEEL } else { 0xFFFFFFEEL }
+  let badge_edge = if is_dark { 0xFFFFFF22L } else { 0x0F172A18L }
+  let tex_hex = if is_dark { "#F1F5F9" } else { "#0F172A" }
+  let pill_bg = if is_dark { 0x0F172AF0L } else { 0xFFFFFFF2L }
+  let pill_edge = if is_dark { 0xFFFFFF28L } else { 0x0F172A1CL }
+
+  let (stage_w, stage_h, _) = film_stage::stage_dimensions(film_stage::StagePreset::Concept3x)
+
+  let _ = film_stage::studio_backdrop(root, stage_w, stage_h, is_dark, accent, fn(stage) {
+    // Editorial Header
+    let _ = stage.box(fn(hdr) {
+      let _ = hdr.over_xy(28.0, 16.0).size(744.0, 44.0)
+        .as_row().justify(view::Lies::Between).align_items(view::Along::End)
+      let _ = hdr.box(fn(left) {
+        let _ = left.as_col().gap_px(1.5)
+        let _ = left.box(fn(ey) {
+          let _ = ey.label("PHASE 2 · FILM_STAGE SHOWCASE", size=7.6, color=accent, weight=700)
+        })
+        let _ = left.box(fn(ttl) {
+          let _ = ttl.label("Stage Composition & Assets", size=20.0, color=ink_primary, weight=700)
+        })
+        let _ = left.box(fn(sub) {
+          let _ = sub.label("Device shell · syntax highlight · Mermaid DAG · TeX math · connectors · HUD", size=8.6, color=ink_muted, weight=400)
+        })
+      })
+      let _ = hdr.box(fn(badges) {
+        let _ = badges.as_row().gap_px(5.0).align_items(view::Along::Middle)
+        let mode_lbl = if is_dark { "DARK · 3×" } else { "LIGHT · 3×" }
+        for b in ["2400×1350", "LGPL ONLY", mode_lbl] {
+          let _ = badges.box(fn(chip) {
+            let _ = chip.pad_xy(7.0, 3.5).r(5.0).bg(badge_bg).border(badge_edge, 0.85)
+            let _ = chip.box(fn(tx) {
+              let _ = tx.label(b, size=7.2, color=ink_primary, weight=700)
+            })
+          })
+        }
+      })
+    })
+
+    // Subtle header rule
+    let _ = stage.box(fn(hr) { let _ = hr.over_xy(28.0, 66.0).size(744.0, 1.0).bg(badge_edge) })
+    let _ = stage.box(fn(mk) { let _ = mk.over_xy(28.0, 65.5).size(52.0, 2.0).bg(accent) })
+
+    // Left Column: macOS Window Frame containing syntax-highlighted Pion code card
+    let sample_code =
+      "// Causal spring camera rig\n" +
+      "pub fn build_rig(t_ns : Int64) -> CameraState {\n" +
+      "  let kfs = [\n" +
+      "    camera_keyframe(0L, 400.0, 225.0, zoom=1.0),\n" +
+      "    camera_keyframe(1_000_000_000L, 520.0, 180.0,\n" +
+      "      zoom=2.4, spring=spring_camera()),\n" +
+      "  ]\n" +
+      "  let scale = recommended_render_scale(\n" +
+      "    3.0, 2.4, 800.0, 450.0)\n" +
+      "  evaluate_camera(t_ns, kfs)\n" +
+      "}"
+    let _ = stage.box(fn(win_slot) {
+      let _ = win_slot.over_xy(28.0, 78.0)
+      let _ = film_stage::mac_window_frame(win_slot, "camera_rig.pion — invar-film", 344.0, 232.0, is_dark, fn(body) {
+        let _ = body.size(344.0, 203.0).pad_xy(10.0, 8.0).as_col().gap_px(6.0)
+        match film_stage::code_card_view(body, "stage_rig.pion", sample_code, "pion", is_dark, 324.0, font_size=7.1, show_line_numbers=true) {
+          Ok(_) => ()
+          Err(e) => {
+            let _ = body.label("Code error: " + e, size=8.0, color=0xEF4444FFL)
+          }
+        }
+        let _ = body.box(fn(meta) {
+          let _ = meta.size(324.0, 19.0).pad_xy(8.0, 0.0).r(5.0)
+            .bg(if is_dark { 0x1E293B88L } else { 0xF1F5F9FFL })
+            .as_row().align_items(view::Along::Middle).justify(view::Lies::Between)
+          let _ = meta.box(fn(ml) {
+            let _ = ml.label("k = 140 · c = 22 · m = 1.2", size=7.1, color=ink_muted, weight=600)
+          })
+          let _ = meta.box(fn(mr) {
+            let _ = mr.label("scale boost: 3.0× → capped 256 MiB", size=6.9, color=accent, weight=700)
+          })
+        })
+      })
+    })
+
+    // Right Column Top: Mermaid Architecture Flowchart
+    let mmd_src = "flowchart LR\n  A[Stage] --> B[Camera]\n  B --> C[Assets]\n  C --> D[Encode]"
+    showcase_card(stage, 412.0, 78.0, 360.0, 134.0, "MERMAID FLOWCHART · NATIVE LABELS", is_dark, accent, fn(body, iw, ih) {
+      match film_stage::mermaid_view(body, mmd_src, iw, ih, is_dark, accent_hex=accent_hex) {
+        Ok(_) => ()
+        Err(e) => { let _ = body.label("Mermaid error: " + e, size=7.5, color=0xEF4444FFL) }
+      }
+    })
+
+    // Right Column Bottom Left: TeX Damped Harmonic Spring Equation
+    showcase_card(stage, 412.0, 226.0, 228.0, 84.0, "TEXMATH · DAMPED SPRING", is_dark, accent, fn(body, iw, ih) {
+      let _ = body.size(iw, ih).as_col().align_items(view::Along::Middle).justify(view::Lies::Middle)
+      let eq = "x(t) = 1 - e^{-\\zeta\\omega_0 t} \\sqrt{1 - \\zeta^2}"
+      match film_stage::tex_view(body, eq, color_hex=tex_hex, font_px=14.0, display_mode=true) {
+        Ok(_) => ()
+        Err(e) => { let _ = body.label("TeX error: " + e, size=7.5, color=0xEF4444FFL) }
+      }
+    })
+
+    // Right Column Bottom Right: Crisp QR Code (leaving a clean 30px channel at x=640..670 for loupe tether)
+    showcase_card(stage, 670.0, 226.0, 102.0, 84.0, "QRCODE · V0.2", is_dark, accent, fn(body, iw, ih) {
+      let _ = body.size(iw, ih).as_row().align_items(view::Along::Middle).justify(view::Lies::Middle)
+      match film_stage::qr_view(body, "https://github.com/AFK-surf/invar-film", 50.0, is_dark, quiet_zone=2) {
+        Ok(_) => ()
+        Err(e) => { let _ = body.label("QR error: " + e, size=7.0, color=0xEF4444FFL) }
+      }
+    })
+
+    // Gentle spotlight framing the Mermaid card to demonstrate even-odd SVG cutout
+    let _ = film_stage::spotlight_mask_view(
+      stage,
+      stage_w,
+      stage_h,
+      412.0,
+      78.0,
+      360.0,
+      134.0,
+      corner_r=10.0,
+      dim_opacity=if is_dark { 0.14 } else { 0.05 },
+      border_hex=accent_hex,
+    )
+
+    // Vector Bezier & Elbow Connectors between left window and right asset panels
+    let c_top = film_stage::connector_spec(
+      372.0,
+      146.0,
+      412.0,
+      146.0,
+      route=film_stage::ConnectorRoute::Bezier,
+      arrows=film_stage::ArrowStyle::End,
+      color_hex=accent_hex,
+      stroke_width=1.8,
+      progress=1.0,
+      label="",
+    )
+    let _ = film_stage::connector_view(stage, c_top, stage_w, stage_h)
+
+    let c_bot = film_stage::connector_spec(
+      372.0,
+      268.0,
+      412.0,
+      268.0,
+      route=film_stage::ConnectorRoute::Elbow,
+      arrows=film_stage::ArrowStyle::Both,
+      color_hex=accent_hex,
+      stroke_width=1.4,
+      dashed=true,
+      progress=1.0,
+      label="ζ",
+      label_bg=pill_bg,
+      label_ink=ink_primary,
+      label_border=pill_edge,
+    )
+    let _ = film_stage::connector_view(stage, c_bot, stage_w, stage_h)
+
+    // Callout badges with dashed leader lines
+    let _ = film_stage::callout_badge_view(
+      stage,
+      28.0,
+      334.0,
+      "1",
+      "Highlight + macOS Shell",
+      is_dark,
+      accent,
+      target_x=176.0,
+      target_y=298.0,
+      accent_hex=accent_hex,
+      canvas_w=stage_w,
+      canvas_h=stage_h,
+    )
+    let _ = film_stage::callout_badge_view(
+      stage,
+      412.0,
+      334.0,
+      "2",
+      "Mermaid + TeX + QR",
+      is_dark,
+      accent,
+      target_x=532.0,
+      target_y=302.0,
+      accent_hex=accent_hex,
+      canvas_w=stage_w,
+      canvas_h=stage_h,
+    )
+
+    // Magnifying Loupe Lens tethered cleanly through the open channel between TeX & QR to the C -> D edge
+    let _ = film_stage::loupe_lens_view(
+      stage,
+      655.0,
+      376.0,
+      33.0,
+      674.0,
+      154.0,
+      "2.5×",
+      is_dark,
+      accent,
+      accent_hex,
+      stage_w,
+      stage_h,
+      fn(lens) {
+        let _ = lens.as_col().align_items(view::Along::Middle).justify(view::Lies::Middle).gap_px(1.0)
+        let _ = lens.box(fn(l1) { let _ = l1.label("C → D", size=11.0, color=accent, weight=700) })
+        let _ = lens.box(fn(l2) { let _ = l2.label("Assets", size=8.2, color=ink_primary, weight=600) })
+      },
+    )
+
+    // Desktop SVG cursor with expanding click ripple positioned in clear code-card margin
+    let _ = film_stage::desktop_cursor_view(stage, 304.0, 232.0, click_progress=0.45, pointer_mode=film_stage::PointerMode::Arrow, size=20.0)
+
+    // Liquid-glass keystroke HUD capsule resting in lower-left/center footer lane
+    let _ = stage.box(fn(hud_slot) {
+      let _ = hud_slot.over_xy(28.0, 372.0).size(344.0, 38.0)
+        .as_row().align_items(view::Along::Middle).justify(view::Lies::Middle)
+      let _ = film_stage::keystroke_hud_view(hud_slot, ["⌘", "K"], enter_progress=1.0, dark=is_dark)
+    })
+
+    // Subtle edge-to-edge footer rule + legend
+    let _ = stage.box(fn(frule) { let _ = frule.over_xy(28.0, 422.0).size(744.0, 1.0).bg(badge_edge) })
+    let _ = stage.box(fn(fr) {
+      let _ = fr.over_xy(28.0, 428.0).size(744.0, 14.0)
+        .as_row().align_items(view::Along::Middle).justify(view::Lies::Between)
+      let _ = fr.box(fn(fl) {
+        let _ = fl.label("Rendered via Metal offscreen · pure Pion · zero Python", size=7.2, color=ink_muted, weight=500)
+      })
+      let _ = fr.box(fn(frt) {
+        let _ = frt.label("invar-film · film_stage showcase", size=7.2, color=ink_muted, weight=600)
+      })
+    })
+  })
+}
+
+pub fn film_spec() -> film_host::FilmSpec {
+  let (w, h, s) = film_stage::stage_dimensions(film_stage::StagePreset::Concept3x)
+  film_host::FilmSpec::{
+    id: "stage_showcase",
+    title: "invar-film Stage Showcase",
+    width: w,
+    height: h,
+    scale: s,
+    fps_num: 30,
+    fps_den: 1,
+    duration_ns: film_core::ns_of_sec(1.0),
+    dark: true,
+    clear_r: 11.0 / 255.0,
+    clear_g: 16.0 / 255.0,
+    clear_b: 24.0 / 255.0,
+    grid: film_core::BeatGrid::new(120.0),
+    cuts: [],
+    holds: [],
+    param_specs: param_specs(),
+    build: build_scene,
+    install_fonts: None,
+    required_glyphs: "⌘→ζ",
+    audio: None,
+  }
+}

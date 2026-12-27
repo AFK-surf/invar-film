@@ -1,0 +1,299 @@
+// External video plate extraction (zero temp files via ffmpeg::Reader + in-memory PNG),
+// composable CPU PostPass image grading pipeline, and typed Scene3DSlot mount protocol.
+
+import "ffmpeg"
+import "film_core"
+import "film_encode"
+import "ui"
+import "view"
+
+pub struct VideoPlate {
+  pub path : String
+  pub key_prefix : String
+  pub width : Int
+  pub height : Int
+  pub duration_us : Int64
+  pub fps_num : Int
+  pub fps_den : Int
+}
+
+fn find_primary_video_stream(info : ffmpeg::MediaInfo) -> Option[ffmpeg::StreamInfo] {
+  for s in info.streams {
+    if s.kind == ffmpeg::StreamKind::Video && !s.attached_picture {
+      return Some(s)
+    }
+  }
+  None
+}
+
+/// Probe and validate an external video file (MP4/MOV/MKV/WebM) for zero-temp-file frame embedding.
+pub fn VideoPlate::open(path : String, key_prefix : String = "plate") -> Result[VideoPlate, String] {
+  if path.is_empty() {
+    return Err("VideoPlate path must not be empty")
+  }
+  let info = match ffmpeg::probe(path) {
+    Ok(v) => v
+    Err(e) => return Err("VideoPlate probe failed for '" + path + "': " + e.message())
+  }
+  let st = match find_primary_video_stream(info) {
+    Some(v) => v
+    None => return Err("VideoPlate found no non-cover video stream in '" + path + "'")
+  }
+  if st.width <= 0 || st.height <= 0 {
+    return Err("VideoPlate stream has invalid dimensions in '" + path + "'")
+  }
+  let stream_dur_us = match st.duration_us {
+    Some(d) => d
+    None => 0L
+  }
+  let dur_us = match info.duration_us {
+    Some(d) => if d > 0L { d } else { stream_dur_us }
+    None => stream_dur_us
+  }
+  if dur_us <= 0L {
+    return Err("VideoPlate stream has zero or unknown duration in '" + path + "'")
+  }
+  let fps_num = if st.fps_num > 0 { st.fps_num } else { 30 }
+  let fps_den = if st.fps_den > 0 { st.fps_den } else { 1 }
+  Ok(VideoPlate::{ path, key_prefix, width: st.width, height: st.height, duration_us: dur_us, fps_num, fps_den })
+}
+
+/// Decode a single RGBA8 frame at timestamp `t_ns` strictly inside `[0, duration_us]`.
+pub fn VideoPlate::extract_frame_rgba(self : VideoPlate, t_ns : Int64) -> Result[(Int, Int, Bytes), String] {
+  if t_ns < 0L {
+    return Err("VideoPlate timestamp must be non-negative")
+  }
+  let target_us = t_ns / 1000L
+  if target_us > self.duration_us {
+    return Err("VideoPlate timestamp " + target_us.to_string() + "us exceeds duration " + self.duration_us.to_string() + "us")
+  }
+  let opts = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: true, audio: false }
+  let r = match ffmpeg::Reader::open(self.path, opts) {
+    Ok(v) => v
+    Err(e) => return Err("VideoPlate open failed: " + e.message())
+  }
+  if target_us > 0L {
+    match r.seek(target_us) {
+      Ok(()) => ()
+      Err(e) => {
+        let _ = r.close()
+        return Err("VideoPlate seek failed: " + e.message())
+      }
+    }
+  }
+  let mut best_w = 0
+  let mut best_h = 0
+  let mut best_rgba = Bytes::new(0)
+  let mut found = false
+  let mut done = false
+  while !done {
+    match r.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => {
+        best_w = vf.width
+        best_h = vf.height
+        best_rgba = vf.rgba
+        found = true
+        let frame_end = if vf.duration_us > 0L { vf.pts_us + vf.duration_us } else { vf.pts_us }
+        if vf.pts_us >= target_us || frame_end > target_us {
+          done = true
+        }
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => {
+        done = true
+      }
+      Err(e) => {
+        let _ = r.close()
+        return Err("VideoPlate decode failed: " + e.message())
+      }
+    }
+  }
+  let _ = r.close()
+  if !found || best_w <= 0 || best_h <= 0 || best_rgba.length() != best_w * best_h * 4 {
+    return Err("VideoPlate decoded no valid video frame at " + target_us.to_string() + "us")
+  }
+  Ok((best_w, best_h, best_rgba))
+}
+
+/// Extract a frame directly to in-memory PNG bytes with zero temporary files.
+pub fn VideoPlate::extract_frame_png(self : VideoPlate, t_ns : Int64) -> Result[(Int, Int, Bytes), String] {
+  let (w, h, rgba) = self.extract_frame_rgba(t_ns)?
+  let png_bytes = film_encode::encode_still_bytes(w, h, rgba, film_encode::EncodeProfile::Png)?
+  Ok((w, h, png_bytes))
+}
+
+/// Register the extracted frame under an in-memory `mem:` image key and mount it inside `parent`.
+pub fn VideoPlate::view(
+  self : VideoPlate,
+  parent : view::View,
+  t_ns : Int64,
+  width : Double,
+  height : Double,
+  corner_r : Double = 0.0,
+) -> Result[view::View, String] {
+  let (_, _, png_bytes) = self.extract_frame_png(t_ns)?
+  let key = "mem:plate:" + self.key_prefix + ":" + (t_ns / 1000L).to_string()
+  ui::add_image(key, png_bytes)
+  let max_px = if self.width > self.height { self.width } else { self.height }
+  let safe_max = if max_px > 2048 { 2048 } else if max_px < 64 { 64 } else { max_px }
+  let node = parent.box(fn(v) {
+    let _ = v.size(width, height).clip()
+    if corner_r > 0.0 {
+      let _ = v.r(corner_r)
+    }
+    let _ = v.image_covers(view::live(true))
+    let _ = v.image(view::live(Some((key, "", safe_max))))
+  })
+  Ok(node)
+}
+
+/// Typed CPU post-processing pass operating on an RGBA8 frame buffer `(width, height, rgba)`.
+pub struct PostPass {
+  pub name : String
+  pub apply : (Int, Int, Bytes) -> Result[Bytes, String]
+}
+
+fn validate_rgba_buffer(width : Int, height : Int, rgba : Bytes, label : String) -> Result[Int, String] {
+  if width <= 0 || height <= 0 {
+    return Err(label + ": dimensions must be positive")
+  }
+  let px = film_core::checked_mul_i64(width.to_int64(), height.to_int64())?
+  let expected = film_core::checked_mul_i64(px, 4L)?
+  if expected > 2147483647L || rgba.length().to_int64() != expected {
+    return Err(label + ": buffer length " + rgba.length().to_string() + " does not match expected " + expected.to_string())
+  }
+  Ok(expected.to_int())
+}
+
+fn clamp_u8(v : Double) -> Byte {
+  let c = if !film_core::is_finite(v) {
+    0
+  } else if v < 0.0 {
+    0
+  } else if v > 255.0 {
+    255
+  } else {
+    (v + 0.5).to_int()
+  }
+  c.to_byte()
+}
+
+/// Radial edge-darkening vignette post pass preserving alpha channel.
+pub fn vignette_pass(strength : Double = 0.28, inner_radius : Double = 0.45) -> PostPass {
+  PostPass::{
+    name: "vignette",
+    apply: fn(w : Int, h : Int, rgba : Bytes) -> Result[Bytes, String] {
+      let n = validate_rgba_buffer(w, h, rgba, "vignette_pass")?
+      if !film_core::is_finite(strength) || strength < 0.0 || strength > 1.0 {
+        return Err("vignette_pass: strength must be in [0.0, 1.0]")
+      }
+      if !film_core::is_finite(inner_radius) || inner_radius < 0.0 || inner_radius >= 1.5 {
+        return Err("vignette_pass: inner_radius must be in [0.0, 1.5)")
+      }
+      let out = Bytes::new(n)
+      let cx = (w - 1).to_double() * 0.5
+      let cy = (h - 1).to_double() * 0.5
+      let inv_x = if cx > 0.0 { 1.0 / cx } else { 0.0 }
+      let inv_y = if cy > 0.0 { 1.0 / cy } else { 0.0 }
+      let span = 1.4142135623730951 - inner_radius
+      for y in 0..<h {
+        let ny = (y.to_double() - cy) * inv_y
+        for x in 0..<w {
+          let nx = (x.to_double() - cx) * inv_x
+          let dist = (nx * nx + ny * ny).sqrt()
+          let t = if dist <= inner_radius {
+            0.0
+          } else {
+            let u = (dist - inner_radius) / span
+            if u > 1.0 { 1.0 } else { u }
+          }
+          // Smoothstep falloff
+          let fall = t * t * (3.0 - 2.0 * t)
+          let gain = 1.0 - strength * fall
+          let i = (y * w + x) * 4
+          out[i] = clamp_u8((rgba[i].to_int() & 0xFF).to_double() * gain)
+          out[i + 1] = clamp_u8((rgba[i + 1].to_int() & 0xFF).to_double() * gain)
+          out[i + 2] = clamp_u8((rgba[i + 2].to_int() & 0xFF).to_double() * gain)
+          out[i + 3] = rgba[i + 3]
+        }
+      }
+      Ok(out)
+    },
+  }
+}
+
+/// Subtle color-temperature warmth and midtone contrast calibration preserving alpha.
+pub fn cinema_grade_pass(contrast : Double = 1.06, warmth : Double = 0.04, saturation : Double = 1.05) -> PostPass {
+  PostPass::{
+    name: "cinema_grade",
+    apply: fn(w : Int, h : Int, rgba : Bytes) -> Result[Bytes, String] {
+      let n = validate_rgba_buffer(w, h, rgba, "cinema_grade_pass")?
+      if !film_core::is_finite(contrast) || contrast <= 0.0 ||
+         !film_core::is_finite(warmth) || warmth < -1.0 || warmth > 1.0 ||
+         !film_core::is_finite(saturation) || saturation < 0.0 {
+        return Err("cinema_grade_pass: invalid grading parameters")
+      }
+      let out = Bytes::new(n)
+      let r_gain = 1.0 + warmth
+      let b_gain = 1.0 - warmth
+      let mut i = 0
+      while i < n {
+        let mut r = (rgba[i].to_int() & 0xFF).to_double() / 255.0
+        let mut g = (rgba[i + 1].to_int() & 0xFF).to_double() / 255.0
+        let mut b = (rgba[i + 2].to_int() & 0xFF).to_double() / 255.0
+        r = (r - 0.5) * contrast + 0.5
+        g = (g - 0.5) * contrast + 0.5
+        b = (b - 0.5) * contrast + 0.5
+        r = r * r_gain
+        b = b * b_gain
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        r = luma + (r - luma) * saturation
+        g = luma + (g - luma) * saturation
+        b = luma + (b - luma) * saturation
+        out[i] = clamp_u8(r * 255.0)
+        out[i + 1] = clamp_u8(g * 255.0)
+        out[i + 2] = clamp_u8(b * 255.0)
+        out[i + 3] = rgba[i + 3]
+        i = i + 4
+      }
+      Ok(out)
+    },
+  }
+}
+
+/// Chain multiple `PostPass` stages sequentially over an RGBA8 frame buffer.
+pub fn apply_post_passes(width : Int, height : Int, rgba : Bytes, passes : Array[PostPass]) -> Result[Bytes, String] {
+  let _ = validate_rgba_buffer(width, height, rgba, "apply_post_passes")?
+  let mut cur = rgba
+  for pass in passes {
+    cur = (pass.apply)(width, height, cur)?
+    let _ = validate_rgba_buffer(width, height, cur, pass.name)?
+  }
+  Ok(cur)
+}
+
+/// Typed mount protocol reserved for `host_gpu3d` / `CustomShader` 3D scene layers.
+pub struct Scene3DSlot {
+  pub id : String
+  pub width : Double
+  pub height : Double
+  pub mount : (view::View, Int64) -> Result[Unit, String]
+}
+
+pub fn mount_scene3d_slot(parent : view::View, slot : Scene3DSlot, t_ns : Int64) -> Result[view::View, String] {
+  if !film_core::is_finite(slot.width) || !film_core::is_finite(slot.height) || slot.width <= 0.0 || slot.height <= 0.0 {
+    return Err("Scene3DSlot '" + slot.id + "' dimensions must be positive and finite")
+  }
+  let mut err_msg = ""
+  let node = parent.box(fn(box) {
+    let _ = box.size(slot.width, slot.height).clip()
+    match (slot.mount)(box, t_ns) {
+      Ok(()) => ()
+      Err(e) => { err_msg = e }
+    }
+  })
+  if !err_msg.is_empty() {
+    return Err(err_msg)
+  }
+  Ok(node)
+}

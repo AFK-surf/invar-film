@@ -1,0 +1,159 @@
+// UI interaction demo overlays: crisp SVG desktop cursor with click ripple,
+// mobile touch ripple indicator, and liquid-glass keystroke HUD capsule.
+
+import "film_core"
+import "paint"
+import "ui_svg"
+import "view"
+
+#derive(Eq)
+pub enum PointerMode {
+  Arrow
+  Pointing
+  IBeam
+}
+
+fn hud_clamp01(v : Double) -> Double {
+  if !film_core::is_finite(v) {
+    0.0
+  } else if v < 0.0 {
+    0.0
+  } else if v > 1.0 {
+    1.0
+  } else {
+    v
+  }
+}
+
+fn hud_fmt(v : Double) -> String {
+  let scaled = if v >= 0.0 { (v * 100.0 + 0.5).to_int() } else { (v * 100.0 - 0.5).to_int() }
+  let neg = scaled < 0
+  let abs_v = if neg { -scaled } else { scaled }
+  let frac = abs_v % 100
+  (if neg { "-" } else { "" }) + (abs_v / 100).to_string() + "." + (if frac < 10 { "0" + frac.to_string() } else { frac.to_string() })
+}
+
+/// Crisp vector desktop cursor positioned with hotspot exactly at `(x, y)` plus optional
+/// expanding click ripple (`click_progress` in `0.0..1.0`, `0.0` = idle).
+pub fn desktop_cursor_view(
+  parent : view::View,
+  x : Double,
+  y : Double,
+  click_progress : Double = 0.0,
+  pointer_mode : PointerMode = PointerMode::Arrow,
+  size : Double = 22.0,
+) -> view::View {
+  let p = hud_clamp01(click_progress)
+  let r_ripple = 4.0 + p * 20.0
+  let op = (1.0 - p) * 0.72
+  let press_scale = if p > 0.0 && p < 0.35 { 0.90 } else { 1.0 }
+  let box_sz = 64.0
+  let half = box_sz * 0.5
+  let shape_svg = match pointer_mode {
+    PointerMode::Arrow =>
+      "<path d=\"M 32 32 L 32 50 L 36.2 46.2 L 39.2 52.8 L 41.8 51.6 L 38.9 45.1 L 44.3 45.1 Z\" " +
+      "fill=\"#0F172A\" stroke=\"#FFFFFF\" stroke-width=\"1.4\" stroke-linejoin=\"round\"/>"
+    PointerMode::Pointing =>
+      "<circle cx=\"32\" cy=\"32\" r=\"6.2\" fill=\"#2563EB\" fill-opacity=\"0.24\" stroke=\"#2563EB\" stroke-width=\"1.5\"/>" +
+      "<circle cx=\"32\" cy=\"32\" r=\"2.4\" fill=\"#FFFFFF\" stroke=\"#0F172A\" stroke-width=\"1.0\"/>"
+    PointerMode::IBeam =>
+      "<path d=\"M 29 24 H 35 M 32 24 V 40 M 29 40 H 35\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"2.8\" stroke-linecap=\"round\"/>" +
+      "<path d=\"M 29 24 H 35 M 32 24 V 40 M 29 40 H 35\" fill=\"none\" stroke=\"#0F172A\" stroke-width=\"1.3\" stroke-linecap=\"round\"/>"
+  }
+  let ripple_svg = if p > 0.005 && p < 0.995 {
+    "<circle cx=\"32\" cy=\"32\" r=\"" + hud_fmt(r_ripple) + "\" fill=\"none\" stroke=\"#38BDF8\" stroke-width=\"1.8\" stroke-opacity=\"" + hud_fmt(op) + "\"/>"
+  } else {
+    ""
+  }
+  let s_factor = size / 22.0 * press_scale
+  let xml = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" width=\"64\" height=\"64\">" +
+    ripple_svg +
+    "<g transform=\"translate(32 32) scale(" + hud_fmt(s_factor) + ") translate(-32 -32)\">" +
+    shape_svg +
+    "</g></svg>"
+  ui_svg::Svg(
+    parent,
+    xml=view::live(xml),
+    width=box_sz,
+    height=box_sz,
+    max_px=256,
+  ).over_xy(x - half, y - half)
+}
+
+/// Mobile touch contact dot with translucent halo and expanding tap ring.
+pub fn touch_ripple_view(
+  parent : view::View,
+  x : Double,
+  y : Double,
+  press_progress : Double = 0.35,
+  accent_hex : String = "#60A5FA",
+) -> view::View {
+  let p = hud_clamp01(press_progress)
+  let ring_r = 10.0 + p * 22.0
+  let ring_op = (1.0 - p) * 0.65
+  let core_op = 0.50 + (1.0 - p) * 0.35
+  let box_sz = 72.0
+  let half = box_sz * 0.5
+  let xml = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 72 72\" width=\"72\" height=\"72\">" +
+    "<circle cx=\"36\" cy=\"36\" r=\"" + hud_fmt(ring_r) + "\" fill=\"none\" stroke=\"" + accent_hex + "\" stroke-width=\"2\" stroke-opacity=\"" + hud_fmt(ring_op) + "\"/>" +
+    "<circle cx=\"36\" cy=\"36\" r=\"10\" fill=\"" + accent_hex + "\" fill-opacity=\"" + hud_fmt(core_op * 0.45) + "\" stroke=\"#FFFFFF\" stroke-opacity=\"0.9\" stroke-width=\"1.5\"/>" +
+    "</svg>"
+  ui_svg::Svg(parent, xml=view::live(xml), width=box_sz, height=box_sz, max_px=256).over_xy(x - half, y - half)
+}
+
+/// Liquid-glass keystroke HUD capsule displaying shortcut keycaps (e.g. `["⌘", "K"]`).
+pub fn keystroke_hud_view(
+  parent : view::View,
+  keys : Array[String],
+  enter_progress : Double = 1.0,
+  dark : Bool = true,
+) -> view::View {
+  let p = hud_clamp01(enter_progress)
+  let shell_bg_fixed = if dark { 0x0F172ACCL } else { 0xFFFFFFDCL }
+  let edge = if dark { 0xFFFFFF2EL } else { 0x0F172A1EL }
+  let chip_bg = if dark { 0x1E293BEEL } else { 0xF1F5F9FFL }
+  let chip_edge = if dark { 0xFFFFFF38L } else { 0x0F172A24L }
+  let ink = if dark { 0xF8FAFCFFL } else { 0x0F172AFFL }
+  let plus_ink = if dark { 0x94A3B8FFL } else { 0x64748BFFL }
+  parent.box(fn(pill) {
+    let _ = pill.pad_xy(10.0, 6.0)
+      .r(12.0)
+      .bg(shell_bg_fixed)
+      .border(edge, 1.0)
+      .alpha(view::live(p))
+      .scale(view::live(0.92 + 0.08 * p))
+      .shadows(view::live([
+        paint::drop_shadow(color=0x00000050L, dy=8.0, blur=20.0),
+        paint::drop_shadow(color=0xFFFFFF18L, dy=-0.5, blur=0.5),
+      ]))
+      .as_row()
+      .gap_px(5.0)
+      .align_items(view::Along::Middle)
+
+    for i in 0..<keys.length() {
+      if i > 0 {
+        let _ = pill.box(fn(sep) {
+          let _ = sep.label("+", size=8.0, color=plus_ink, weight=600)
+        })
+      }
+      let k = keys[i]
+      let _ = pill.box(fn(cap) {
+        let _ = cap.min_w(20.0)
+          .h(20.0)
+          .pad_xy(6.0, 0.0)
+          .r(6.0)
+          .bg(chip_bg)
+          .border(chip_edge, 0.85)
+          .shadows(view::live([
+            paint::drop_shadow(color=0x00000038L, dy=1.5, blur=2.0),
+          ]))
+          .as_row()
+          .align_items(view::Along::Middle)
+          .justify(view::Lies::Middle)
+        let _ = cap.box(fn(tx) {
+          let _ = tx.label(k, size=9.2, color=ink, weight=700)
+        })
+      })
+    }
+  })
+}
