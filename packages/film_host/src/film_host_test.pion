@@ -186,6 +186,40 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
   let b = rgba[mid + 2].to_int() & 0xFF
   assert(r >= 30 && r <= 46 && g >= 92 && g <= 108 && b >= 225, "unexpected center RGB: " + r.to_string() + "," + g.to_string() + "," + b.to_string())
 
+  // P1-03 SSOT final_outputs collision checks against `protected_inputs` (expanded `--beats` & clamped `--at`).
+  let p_beat_json = dir + "/cues_f0.png"
+  let p_clamp_json = dir + "/cues_f29.png"
+  let sentinel_json = "{}"
+  match fs::write_file(w, p_beat_json, sentinel_json.to_bytes()) { Ok(()) => (), Err(_) => { assert(false, "write beat sentinel failed"); return } }
+  match fs::write_file(w, p_clamp_json, sentinel_json.to_bytes()) { Ok(()) => (), Err(_) => { assert(false, "write clamp sentinel failed"); return } }
+  let cue_spec = FilmSpec::{ ..spec, grid: film_core::BeatGrid::new(120.0).with_cue("c0", 0L) }
+  assert(
+    render_film(w, cue_spec, RenderOptions::{
+      ..default_render_options(film_encode::EncodeProfile::Png, dir + "/cues.png", empty_params),
+      beats_mode: true,
+      protected_inputs: [p_beat_json],
+    }).is_err(),
+    "expected --beats collision with protected input cues_f0.png to error",
+  )
+  match fs::read_to_string(w, p_beat_json) {
+    Ok(got) => assert(got == sentinel_json, "cues_f0.png sentinel was modified!")
+    Err(_) => assert(false, "cues_f0.png sentinel was deleted!")
+  }
+  assert(
+    render_film(w, cue_spec, RenderOptions::{
+      ..default_render_options(film_encode::EncodeProfile::Png, dir + "/cues.png", empty_params),
+      stills_frames: [0, 999],
+      protected_inputs: [p_clamp_json],
+    }).is_err(),
+    "expected clamped --at f0,f999 collision with protected input cues_f29.png to error",
+  )
+  match fs::read_to_string(w, p_clamp_json) {
+    Ok(got) => assert(got == sentinel_json, "cues_f29.png sentinel was modified!")
+    Err(_) => assert(false, "cues_f29.png sentinel was deleted!")
+  }
+  let _ = fs::remove_file(w, p_beat_json)
+  let _ = fs::remove_file(w, p_clamp_json)
+
   // Still mode with `--audio-wav` must error before rendering even when spec has an audio track.
   let audio_spec = FilmSpec::{
     ..spec,
@@ -440,6 +474,29 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
     assert(rev_f6[k] == one_f6[k], "f6 rev vs single mismatch at byte " + k.to_string())
     k = k + 1
   }
+  // P1-19: `run_app_stills` unconditionally rejects failing drive scripts without writing/clobbering target,
+  // while long valid scripts cropped to `[0, 6]` still succeed.
+  let bad_still = dir + "/bad_step.png"
+  let bad_sentinel = "KEEP_BAD_STILL"
+  match fs::write_file(w, bad_still, bad_sentinel.to_bytes()) { Ok(()) => (), Err(_) => { assert(false, "write bad_still sentinel failed"); return } }
+  assert(
+    run_app_stills(w, make_stateful_app(), "no_such_step", [1], bad_still, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Png).is_err(),
+    "expected failing drive script to return Err even in run_app_stills",
+  )
+  match fs::read_to_string(w, bad_still) {
+    Ok(got) => assert(got == bad_sentinel, "failing run_app_stills clobbered existing target PNG!")
+    Err(_) => assert(false, "failing run_app_stills deleted existing target PNG!")
+  }
+  let _ = fs::remove_file(w, bad_still)
+
+  let long_still = dir + "/long_crop.png"
+  match run_app_stills(w, make_stateful_app(), "wait 400", [0, 6], long_still, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Png) {
+    Ok(rep) => assert(rep.written_files.length() == 2)
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "expected long valid script crop [0,6] to succeed, got: " + e); return }
+  }
+  let _ = fs::remove_file(w, dir + "/long_crop_f0.png")
+  let _ = fs::remove_file(w, dir + "/long_crop_f6.png")
+
   let _ = fs::remove_file(w, dir + "/stills_rev_f0.png")
   let _ = fs::remove_file(w, dir + "/stills_rev_f6.png")
   let _ = fs::remove_file(w, dir + "/stills_fwd_f0.png")

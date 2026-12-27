@@ -177,6 +177,8 @@ pub struct RenderOptions {
   pub include_audio : Bool
   pub strip_thumb_w : Int
   pub audio_out_wav : String
+  /// Read-only input files (e.g. `--params-json`) checked against the single final output list.
+  pub protected_inputs : Array[String]
 }
 
 pub fn default_render_options(
@@ -198,6 +200,7 @@ pub fn default_render_options(
     include_audio: true,
     strip_thumb_w: 320,
     audio_out_wav: "",
+    protected_inputs: [],
   }
 }
 
@@ -757,8 +760,9 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
       return Err("--speed != 1.0 requires --no-audio (refusing to mux original-speed audio with retimed video)")
     }
   }
-  // Pre-check canonical output collisions (including every still file in multi-frame export).
-  let planned_outputs : Array[String] = []
+  // Single source of truth for final output paths (after `--beats` expansion and `safe_f` clamping).
+  let still_outputs : Array[String] = []
+  let final_outputs : Array[String] = []
   if target_frames.length() > 0 && !opts.strip_mode {
     let img_profile = if opts.profile.is_image() { opts.profile } else { film_encode::EncodeProfile::Png }
     for f in target_frames {
@@ -768,15 +772,16 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
       } else {
         strip_ext(opts.out_path) + "_f" + safe_f.to_string() + "." + img_profile.default_ext()
       }
-      planned_outputs.push(out_file)
+      still_outputs.push(out_file)
+      final_outputs.push(out_file)
     }
   } else {
-    planned_outputs.push(opts.out_path)
+    final_outputs.push(opts.out_path)
   }
   if !opts.audio_out_wav.is_empty() {
-    planned_outputs.push(opts.audio_out_wav)
+    final_outputs.push(opts.audio_out_wav)
   }
-  film_encode::check_no_path_collisions(w, [], planned_outputs)?
+  film_encode::check_no_path_collisions(w, opts.protected_inputs, final_outputs)?
 
   let time_sig = signals::signal(0L)
   let t = open_film_tester(spec, opts.params, time_sig)?
@@ -835,7 +840,8 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
     // Streaming stills/beats: encode & persist each frame immediately so RAM stays bounded.
     let written : Array[String] = []
     let mut skips = 0
-    for f in target_frames {
+    for idx in 0..<target_frames.length() {
+      let f = target_frames[idx]
       let safe_f = if f < 0 { 0 } else if f >= out_total { out_total - 1 } else { f }
       let t_ns = sample_time_for_output_frame_ns(safe_f, spec.fps_num, spec.fps_den, opts.speed)
       let (rgba, skipped) = match render_at_with_tester(t, spec, time_sig, t_ns, source_period_ns, opts.shutter_samples, cfg, pw, ph) {
@@ -843,11 +849,7 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
         Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
       }
       if skipped { skips = skips + 1 }
-      let out_file = if target_frames.length() == 1 && !opts.beats_mode {
-        opts.out_path
-      } else {
-        strip_ext(opts.out_path) + "_f" + safe_f.to_string() + "." + img_profile.default_ext()
-      }
+      let out_file = still_outputs[idx]
       match ensure_parent_dir(w, out_file) {
         Ok(()) => ()
         Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
@@ -1160,6 +1162,7 @@ pub fn run_app_film(
   max_frames : Int = 1800,
   profile : film_encode::EncodeProfile = film_encode::EncodeProfile::High,
   prepare : String = "",
+  protected_inputs : Array[String] = [],
 ) -> Result[RenderReport, String] {
   if fps <= 0 {
     return Err("fps must be positive")
@@ -1167,6 +1170,7 @@ pub fn run_app_film(
   if max_frames <= 0 {
     return Err("max_frames must be positive")
   }
+  film_encode::check_no_path_collisions(w, protected_inputs, [out_path])?
   let pw = checked_pixel_dim(app.width, app.scale, "width")?
   let ph = checked_pixel_dim(app.height, app.scale, "height")?
   let _ = checked_rgba_len(pw, ph)?
@@ -1316,6 +1320,7 @@ pub fn run_app_stills(
   max_frames : Int = 1800,
   profile : film_encode::EncodeProfile = film_encode::EncodeProfile::Png,
   prepare : String = "",
+  protected_inputs : Array[String] = [],
 ) -> Result[RenderReport, String] {
   if fps <= 0 || max_frames <= 0 {
     return Err("fps and max_frames must be positive")
@@ -1329,7 +1334,7 @@ pub fn run_app_stills(
   let _ = checked_rgba_len(pw, ph)?
 
   let req_frames : Array[Int] = []
-  let planned_outputs : Array[String] = []
+  let final_outputs : Array[String] = []
   let mut max_req = 0
   for f in frames {
     let sf = if f < 0 { 0 } else { f }
@@ -1342,10 +1347,10 @@ pub fn run_app_stills(
     } else {
       strip_ext(out_path) + "_f" + sf.to_string() + "." + img_profile.default_ext()
     }
-    planned_outputs.push(out_file)
+    final_outputs.push(out_file)
   }
-  film_encode::check_no_path_collisions(w, [], planned_outputs)?
-  if max_req + 1 > max_frames {
+  film_encode::check_no_path_collisions(w, protected_inputs, final_outputs)?
+  if max_req >= max_frames {
     return Err("requested frame " + max_req.to_string() + " exceeds max_frames=" + max_frames.to_string())
   }
 
@@ -1407,36 +1412,42 @@ pub fn run_app_stills(
     true
   }
 
-  if script.is_empty() {
+  if script.is_empty() || max_req == 0 {
     t.frame_at(0.0)
     if !(draw_frame(t) && put_frame(0)) {
       t.dispose(keep_glyph_atlas=true)
       return Err("app stills capture failed for " + app.id + ": " + cap_err.v)
     }
   } else {
-    let run = t.film(script, fps=fps.to_double(), max=max_req + 1, draw=draw_frame, put=put_frame)
-    let passed = match run.failure {
-      Some(_) => false
-      None => drive_logs_passed(run.logs)
-    }
-    // Note: stopping early at `max_req + 1` may fail `max` when script is longer than `max_req`;
-    // only fail if we did not capture all requested frames or if a real error occurred.
-    let mut missing = ""
-    for rf in req_frames {
-      if !has_captured(rf) {
-        missing = if missing.is_empty() { rf.to_string() } else { missing + ", " + rf.to_string() }
+    let run = t.film(script, fps=fps.to_double(), max=max_req, draw=draw_frame, put=put_frame)
+    let fail_line = first_drive_failure_line(run.logs)
+    if run.failure.is_some() || !fail_line.is_empty() {
+      let _ = t.film_frame("", 0)
+      t.dispose(keep_glyph_atlas=true)
+      let msg = if !fail_line.is_empty() {
+        fail_line
+      } else if !cap_err.v.is_empty() {
+        cap_err.v
+      } else {
+        "drive script failed"
       }
+      return Err("app stills script failed for " + app.id + ": " + msg)
     }
     if !cap_err.v.is_empty() {
       let _ = t.film_frame("", 0)
       t.dispose(keep_glyph_atlas=true)
       return Err("app stills capture failed for " + app.id + ": " + cap_err.v)
     }
+    let mut missing = ""
+    for rf in req_frames {
+      if !has_captured(rf) {
+        missing = if missing.is_empty() { rf.to_string() } else { missing + ", " + rf.to_string() }
+      }
+    }
     if !missing.is_empty() {
       let _ = t.film_frame("", 0)
       t.dispose(keep_glyph_atlas=true)
-      let detail = first_drive_failure_line(run.logs)
-      return Err("failed to reach app frame(s) " + missing + (if !passed && !detail.is_empty() { ": " + detail } else { "" }))
+      return Err("failed to reach app frame(s) " + missing)
     }
   }
   t.dispose(keep_glyph_atlas=true)
@@ -1454,7 +1465,7 @@ pub fn run_app_stills(
     if found_idx < 0 {
       return Err("missing captured RGBA for app frame " + sf.to_string())
     }
-    let out_file = planned_outputs[idx]
+    let out_file = final_outputs[idx]
     ensure_parent_dir(w, out_file)?
     let encoded = film_encode::encode_still_bytes(pw, ph, captured_buf[found_idx], img_profile)?
     match fs::write_file(w, out_file, encoded) {
