@@ -331,7 +331,6 @@ fn patch_native_host_for_offscreen(cur : hostapi::Host) -> Unit {
     st_close(id)
     (native.st_close)(id)
   }
-  cur.st_pixels = native.st_pixels
   hostapi::set_host(cur)
   ui::images_reset()
   let wait_now = native.now
