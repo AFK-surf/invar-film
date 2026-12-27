@@ -4,9 +4,242 @@
 import "ffmpeg"
 import "film_core"
 import "film_encode"
+import "film_host"
 import "fs"
+import "hostapi"
 import "png"
 import "webp"
+
+pub let max_canvas_bytes_i64 : Int64 = 268435456L // 256 MiB
+pub let max_i32_i64 : Int64 = 2147483647L
+
+pub fn fps_exact_eq(n1 : Int, d1 : Int, n2 : Int, d2 : Int) -> Bool {
+  if n1 <= 0 || d1 <= 0 || n2 <= 0 || d2 <= 0 {
+    return false
+  }
+  n1.to_int64() * d2.to_int64() == n2.to_int64() * d1.to_int64()
+}
+
+pub fn frame_interval_us(fps_num : Int, fps_den : Int) -> Double {
+  if fps_num <= 0 || fps_den <= 0 {
+    return 0.0
+  }
+  (fps_den.to_double() * 1000000.0) / fps_num.to_double()
+}
+
+pub fn check_cfr_interval_ok(prev_pts_us : Int64, cur_pts_us : Int64, fps_num : Int, fps_den : Int) -> Bool {
+  if cur_pts_us <= prev_pts_us {
+    return false
+  }
+  let expected = frame_interval_us(fps_num, fps_den)
+  if expected <= 0.0 {
+    return false
+  }
+  let delta = (cur_pts_us - prev_pts_us).to_double()
+  (delta - expected).abs() <= 1500.0
+}
+
+pub fn check_canvas_budget_i64(w_i64 : Int64, h_i64 : Int64, label : String) -> Result[(Int, Int), String] {
+  if w_i64 <= 0L || h_i64 <= 0L {
+    return Err(label + " dimensions must be positive")
+  }
+  if w_i64 > max_i32_i64 || h_i64 > max_i32_i64 {
+    return Err(label + " dimensions exceed Int32 limit")
+  }
+  let px = film_core::checked_mul_i64(w_i64, h_i64)?
+  let bytes = film_core::checked_mul_i64(px, 4L)?
+  if bytes > max_canvas_bytes_i64 || bytes > max_i32_i64 {
+    return Err(
+      label + " RGBA buffer (" + bytes.to_string() + " bytes) exceeds 256 MiB budget",
+    )
+  }
+  Ok((w_i64.to_int(), h_i64.to_int()))
+}
+
+pub fn checked_spec_pixel_dim(logical : Double, scale : Double, label : String) -> Result[Int, String] {
+  if !film_core::is_finite(logical) || logical <= 0.0 ||
+     !film_core::is_finite(scale) || scale <= 0.0 {
+    return Err(label + " and scale must be finite and positive")
+  }
+  let px_d = logical * scale + 0.5
+  if !film_core::is_finite(px_d) || px_d < 1.0 || px_d > 32768.0 {
+    return Err(label + " pixel dimension out of bounds [1, 32768]")
+  }
+  Ok(px_d.to_int())
+}
+
+pub fn validate_spec_geometry(spec : film_host::FilmSpec) -> Result[(Int, Int, Int), String] {
+  let pw = checked_spec_pixel_dim(spec.width, spec.scale, "width")?
+  let ph = checked_spec_pixel_dim(spec.height, spec.scale, "height")?
+  let _ = check_canvas_budget_i64(pw.to_int64(), ph.to_int64(), "spec canvas")?
+  if spec.fps_num <= 0 || spec.fps_den <= 0 {
+    return Err("fps_num and fps_den must be positive")
+  }
+  if spec.duration_ns <= 0L {
+    return Err("duration_ns must be positive")
+  }
+  let total = film_core::checked_total_frames(spec.duration_ns, spec.fps_num, spec.fps_den)?
+  Ok((pw, ph, total))
+}
+
+fn glyph_approx_eq(a : Double, b : Double) -> Bool {
+  let d = a - b
+  (if d < 0.0 { -d } else { d }) < 1.0e-4
+}
+
+fn glyph_sig_matches(a : FixedArray[Double], b : FixedArray[Double]) -> Bool {
+  glyph_approx_eq(a[2], b[2]) &&
+  glyph_approx_eq(a[3], b[3]) &&
+  glyph_approx_eq(a[4], b[4]) &&
+  glyph_approx_eq(a[5], b[5]) &&
+  glyph_approx_eq(a[6], b[6])
+}
+
+fn format_hex_cp(cp : Int) -> String {
+  let digits = "0123456789ABCDEF"
+  if cp <= 0 {
+    return "0000"
+  }
+  let rev : Array[String] = []
+  let mut v = cp
+  while v > 0 {
+    let d = v & 0xF
+    rev.push(digits.slice(d, d + 1))
+    v = v >> 4
+  }
+  while rev.length() < 4 {
+    rev.push("0")
+  }
+  let mut out = ""
+  let mut i = rev.length() - 1
+  while i >= 0 {
+    out = out + rev[i]
+    i = i - 1
+  }
+  out
+}
+
+/// CPU glyph coverage verification mirroring `film_host`'s offscreen setup.
+pub fn check_required_glyphs(required : String) -> Result[Unit, String] {
+  if required.is_empty() {
+    return Ok(())
+  }
+  let ref1 = FixedArray::make(14, 0.0)
+  let ref2 = FixedArray::make(14, 0.0)
+  let r1 = hostapi::glyph_ink_bbox("\u{FFFF}", 24.0, 400, 0, ref1)
+  let r2 = hostapi::glyph_ink_bbox("\u{FFFE}", 24.0, 400, 0, ref2)
+  let has_tofu_sig =
+    r1 > 0 &&
+    r2 > 0 &&
+    (ref1[5] - ref1[3]) > 0.0 &&
+    (ref1[6] - ref1[4]) > 0.0 &&
+    glyph_sig_matches(ref1, ref2)
+
+  let missing : Array[String] = []
+  let out = FixedArray::make(14, 0.0)
+  let len = required.length()
+  let mut i = 0
+  while i < len {
+    let b0 = required.code_unit_at(i) & 0xFF
+    let step = if b0 < 0x80 {
+      1
+    } else if b0 < 0xE0 && i + 1 < len {
+      2
+    } else if b0 < 0xF0 && i + 2 < len {
+      3
+    } else if i + 3 < len {
+      4
+    } else {
+      len - i
+    }
+    if step == 1 && b0 <= 32 {
+      i = i + 1
+      continue
+    }
+    let ch = required.slice(i, i + step)
+    let n = hostapi::glyph_ink_bbox(ch, 24.0, 400, 0, out)
+    let ink_w = out[5] - out[3]
+    let ink_h = out[6] - out[4]
+    let is_tofu = has_tofu_sig && n > 0 && glyph_sig_matches(out, ref1)
+    if n <= 0 || ink_w <= 0.0 || ink_h <= 0.0 || is_tofu {
+      let cp = if step == 1 {
+        b0
+      } else if step == 2 {
+        ((b0 & 0x1F) << 6) | (required.code_unit_at(i + 1) & 0x3F)
+      } else if step == 3 {
+        ((b0 & 0x0F) << 12) |
+        ((required.code_unit_at(i + 1) & 0x3F) << 6) |
+        (required.code_unit_at(i + 2) & 0x3F)
+      } else {
+        ((b0 & 0x07) << 18) |
+        ((required.code_unit_at(i + 1) & 0x3F) << 12) |
+        ((required.code_unit_at(i + 2) & 0x3F) << 6) |
+        (required.code_unit_at(i + 3) & 0x3F)
+      }
+      missing.push("U+" + format_hex_cp(cp))
+    }
+    i = i + step
+  }
+  if missing.length() > 0 {
+    let mut joined = ""
+    for k in 0..<missing.length() {
+      if k > 0 { joined = joined + ", " }
+      joined = joined + missing[k]
+    }
+    return Err("missing required glyph(s): " + joined)
+  }
+  Ok(())
+}
+
+fn read_u16_le_c(b : Bytes, pos : Int) -> Int {
+  (b[pos].to_int() & 0xFF) | ((b[pos + 1].to_int() & 0xFF) << 8)
+}
+
+fn read_u32_le_i64_c(b : Bytes, pos : Int) -> Int64 {
+  (b[pos].to_int() & 0xFF).to_int64() |
+  ((b[pos + 1].to_int() & 0xFF).to_int64() << 8) |
+  ((b[pos + 2].to_int() & 0xFF).to_int64() << 16) |
+  ((b[pos + 3].to_int() & 0xFF).to_int64() << 24)
+}
+
+/// Inspect the RIFF WAVE `fmt ` chunk channel count (returns `1` or `2`, errors on `3+`).
+pub fn read_wav_channel_count(data : Bytes) -> Result[Int, String] {
+  let total_len = data.length().to_int64()
+  if total_len < 44L {
+    return Err("WAV too short")
+  }
+  if data[0].to_int() != 82 || data[1].to_int() != 73 || data[2].to_int() != 70 || data[3].to_int() != 70 ||
+     data[8].to_int() != 87 || data[9].to_int() != 65 || data[10].to_int() != 86 || data[11].to_int() != 69 {
+    return Err("not a RIFF WAVE file")
+  }
+  let riff_size = read_u32_le_i64_c(data, 4)
+  if riff_size < 36L || 8L + riff_size > total_len {
+    return Err("invalid RIFF payload size")
+  }
+  let riff_end = 8L + riff_size
+  let mut pos = 12L
+  while pos + 8L <= riff_end {
+    let pi = pos.to_int()
+    let sz = read_u32_le_i64_c(data, pi + 4)
+    if sz < 0L || pos + 8L + sz > riff_end {
+      return Err("invalid WAV chunk size")
+    }
+    if data[pi].to_int() == 102 && data[pi + 1].to_int() == 109 &&
+       data[pi + 2].to_int() == 116 && data[pi + 3].to_int() == 32 {
+      if sz < 16L {
+        return Err("WAV fmt chunk too small")
+      }
+      let ch = read_u16_le_c(data, pi + 10)
+      if ch < 1 || ch > 2 {
+        return Err("unsupported WAV channel count " + ch.to_string() + " (expected mono or stereo)")
+      }
+      return Ok(ch)
+    }
+    let pad = if (sz & 1L) == 1L { 1L } else { 0L }
+    pos = pos + 8L + sz + pad
+  }
+  Err("WAV missing fmt chunk")
+}
 
 pub fn find_primary_video_stream(info : ffmpeg::MediaInfo) -> Result[ffmpeg::StreamInfo, String] {
   match info.video {
@@ -39,7 +272,10 @@ pub fn has_audio_stream(info : ffmpeg::MediaInfo) -> Bool {
   false
 }
 
-pub fn read_f32_le(b : Bytes, off : Int) -> Double {
+pub fn read_f32_le(b : Bytes, off : Int) -> Result[Double, String] {
+  if off < 0 || off + 4 > b.length() {
+    return Err("audio PCM buffer truncated at offset " + off.to_string())
+  }
   let bits = (b[off].to_int() & 0xFF) |
              ((b[off + 1].to_int() & 0xFF) << 8) |
              ((b[off + 2].to_int() & 0xFF) << 16) |
@@ -48,11 +284,11 @@ pub fn read_f32_le(b : Bytes, off : Int) -> Double {
   let exp = (bits >> 23) & 0xFF
   let mant = bits & 0x7FFFFF
   if exp == 0 {
-    if mant == 0 { 0.0 } else { sign * mant.to_double() * (2.0).pow(-149.0) }
+    if mant == 0 { Ok(0.0) } else { Ok(sign * mant.to_double() * (2.0).pow(-149.0)) }
   } else if exp == 255 {
-    0.0
+    Err("audio PCM contains non-finite float32 sample (NaN/Inf)")
   } else {
-    sign * (1.0 + mant.to_double() / 8388608.0) * (2.0).pow((exp - 127).to_double())
+    Ok(sign * (1.0 + mant.to_double() / 8388608.0) * (2.0).pow((exp - 127).to_double()))
   }
 }
 
@@ -542,13 +778,19 @@ pub fn blit_scaled_rgba(
   if tw <= 0 || th <= 0 || sw <= 0 || sh <= 0 {
     return
   }
+  let dw64 = dw.to_int64()
+  let sw64 = sw.to_int64()
+  let sh64 = sh.to_int64()
+  let tw64 = tw.to_int64()
+  let th64 = th.to_int64()
   for ty in 0..<th {
     let oy = dy + ty
     if oy < 0 || oy >= dh {
       continue
     }
-    let sy0 = (ty * sh) / th
-    let mut sy1 = ((ty + 1) * sh) / th
+    let ty64 = ty.to_int64()
+    let sy0 = ((ty64 * sh64) / th64).to_int()
+    let mut sy1 = (((ty64 + 1L) * sh64) / th64).to_int()
     if sy1 <= sy0 { sy1 = sy0 + 1 }
     if sy1 > sh { sy1 = sh }
     for tx in 0..<tw {
@@ -556,28 +798,29 @@ pub fn blit_scaled_rgba(
       if ox < 0 || ox >= dw {
         continue
       }
-      let sx0 = (tx * sw) / tw
-      let mut sx1 = ((tx + 1) * sw) / tw
+      let tx64 = tx.to_int64()
+      let sx0 = ((tx64 * sw64) / tw64).to_int()
+      let mut sx1 = (((tx64 + 1L) * sw64) / tw64).to_int()
       if sx1 <= sx0 { sx1 = sx0 + 1 }
       if sx1 > sw { sx1 = sw }
-      let mut sr = 0
-      let mut sg = 0
-      let mut sb = 0
-      let mut n = 0
+      let mut sr = 0L
+      let mut sg = 0L
+      let mut sb = 0L
+      let mut n = 0L
       for sy in sy0..<sy1 {
-        let row = sy * sw * 4
+        let row = sy.to_int64() * sw64 * 4L
         for sx in sx0..<sx1 {
-          let off = row + sx * 4
-          sr = sr + (src[off].to_int() & 0xFF)
-          sg = sg + (src[off + 1].to_int() & 0xFF)
-          sb = sb + (src[off + 2].to_int() & 0xFF)
-          n = n + 1
+          let off = (row + sx.to_int64() * 4L).to_int()
+          sr = sr + (src[off].to_int() & 0xFF).to_int64()
+          sg = sg + (src[off + 1].to_int() & 0xFF).to_int64()
+          sb = sb + (src[off + 2].to_int() & 0xFF).to_int64()
+          n = n + 1L
         }
       }
-      let doff = (oy * dw + ox) * 4
-      dst[doff] = (sr / n).to_byte()
-      dst[doff + 1] = (sg / n).to_byte()
-      dst[doff + 2] = (sb / n).to_byte()
+      let doff = ((oy.to_int64() * dw64 + ox.to_int64()) * 4L).to_int()
+      dst[doff] = (sr / n).to_int().to_byte()
+      dst[doff + 1] = (sg / n).to_int().to_byte()
+      dst[doff + 2] = (sb / n).to_int().to_byte()
       dst[doff + 3] = (255).to_byte()
     }
   }
