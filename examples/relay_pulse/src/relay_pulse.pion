@@ -181,6 +181,18 @@ pub fn build_audio(params : film_core::ParamValues) -> film_audio::AudioBuffer {
   let mut mix = film_audio::AudioBuffer::silence(dur_ns)
   mix.mix_at(0L, ducked_bed, 1.0)
   mix.mix_at(0L, triggers, 1.0)
+  // Smooth 20ms raised-cosine head fade-in and tail fade-out so AAC MDCT pre-echo stays well below -40 dBFS.
+  let n_mix = mix.frames()
+  let fade_n = ((mix.sample_rate.to_double() * 0.020) + 0.5).to_int()
+  let eff_fade = if fade_n * 2 > n_mix { n_mix / 2 } else { fade_n }
+  for i in 0..<eff_fade {
+    let w = 0.5 * (1.0 - (pi * i.to_double() / eff_fade.to_double()).cos())
+    mix.left[i] = mix.left[i] * w
+    mix.right[i] = mix.right[i] * w
+    let j = n_mix - 1 - i
+    mix.left[j] = mix.left[j] * w
+    mix.right[j] = mix.right[j] * w
+  }
   mix
 }
 
@@ -231,12 +243,13 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
   ).clip()
 
   // Warm ambient color bloom behind the frosted glass deck (shows true Metal blur/refraction!)
-  let bloom_size = 380.0 + 70.0 * energy + 90.0 * hit_flash
+  // Keep geometry cleanly inside 960x540 and below the top chrome bar hairline even at peak hit.
+  let bloom_size = 330.0 + 44.0 * energy + 46.0 * hit_flash
   let _ = root.box(fn(b) {
-    let _ = b.over_xy(480.0 - bloom_size * 0.5, 255.0 - bloom_size * 0.5)
+    let _ = b.over_xy(480.0 - bloom_size * 0.5, 268.0 - bloom_size * 0.5)
       .size(bloom_size, bloom_size)
       .r(bloom_size * 0.5)
-      .bg(with_alpha(accent, (68.0 + 62.0 * energy + 70.0 * hit_flash).to_int()))
+      .bg(with_alpha(accent, (54.0 + 36.0 * energy + 40.0 * hit_flash).to_int()))
       .blur_is(72.0)
   })
   // Secondary cool slate rim glow opposite the accent bloom for depth contrast
@@ -265,13 +278,13 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
         let _ = dot.size(8.0, 8.0).r(4.0).bg(accent)
       })
       let _ = left.box(fn(t) { let _ = t.label("INVAR FILM", size=12.0, color=0xF3F5F8FFL, weight=700) })
-      let _ = left.box(fn(sep) { let _ = sep.label("·", size=12.0, color=0x64748BFFL, weight=600) })
-      let _ = left.box(fn(sub) { let _ = sub.label("01 / " + title, size=11.0, color=0x94A3B8FFL, weight=500) })
+      let _ = left.box(fn(sep) { let _ = sep.label("·", size=12.0, color=0x8A9BB0FFL, weight=600) })
+      let _ = left.box(fn(sub) { let _ = sub.label("01 / " + title, size=11.0, color=0xA3B2C6FFL, weight=500) })
     })
     let _ = bar.box(fn(right) {
       let _ = right.as_row().align_items(view::Along::Middle).gap_px(14.0)
       let _ = right.box(fn(t1) { let _ = t1.label("120 BPM", size=11.0, color=0xCBD5E1FFL, weight=600) })
-      let _ = right.box(fn(t2) { let _ = t2.label("60 FPS · 1920×1080", size=11.0, color=0x94A3B8FFL, weight=500) })
+      let _ = right.box(fn(t2) { let _ = t2.label("60 FPS · 1920×1080", size=11.0, color=0xA3B2C6FFL, weight=500) })
       let _ = right.box(fn(pill) {
         let _ = pill.pad_xy(8.0, 3.0).r(999.0).bg(0xFFFFFF12L).border(0xFFFFFF22L, 1.0)
         let _ = pill.box(fn(lbl) { let _ = lbl.label("TARGET -16 LUFS", size=9.5, color=0xE2E8F0FFL, weight=600) })
@@ -283,7 +296,7 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
     let _ = rule.over_xy(48.0, 62.0).size(864.0, 1.0).bg(0xFFFFFF14L)
   })
 
-  let accent_text = film_core::lerp_linear_rgba(accent, 0xFFFFFFFFL, 0.28)
+  let accent_text = film_core::lerp_linear_rgba(accent, 0xFFFFFFFFL, 0.48)
   // Scaled hero deck container centered around (480, 244)
   let deck_w = 560.0
   let deck_h = 296.0
@@ -299,7 +312,7 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
         .r(24.0)
         .glass(view::live(Some(paint::Glass::frosted(
           blur=28.0,
-          tint=0x11182766L,
+          tint=0x0E15228CL,
           solid=0x121824D8L,
           saturation=1.25,
           rim_edge=0.22,
@@ -330,7 +343,7 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
           let _ = row_tc.box(fn(bc) {
             let _ = bc.as_row().align_items(view::Along::End).gap_px(4.0)
             let _ = bc.box(fn(n) { let _ = n.label(fmt_2d(clamped_beat), size=34.0, color=0xFFFFFFFFL, weight=700) })
-            let _ = bc.box(fn(d) { let _ = d.label("/ 12", size=12.0, color=0x64748BFFL, weight=600) })
+            let _ = bc.box(fn(d) { let _ = d.label("/ 12", size=12.0, color=0xB8C4D4FFL, weight=600) })
           })
           let _ = row_tc.box(fn(tc) { let _ = tc.label(fmt_timecode(t_ns), size=12.0, color=accent_text, weight=600) })
         })
@@ -345,7 +358,7 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
         let _ = col_r.box(fn(ey) { let _ = ey.label(phase_long, size=10.5, color=accent_text, weight=700) })
         let _ = col_r.box(fn(h1) { let _ = h1.label(title, size=32.0, color=0xFFFFFFFFL, weight=700) })
         let _ = col_r.box(fn(desc) {
-          let _ = desc.label("Same-clock BeatGrid motion & audio mastered through pure Pion.", size=12.5, color=0xCBD5E1FFL, weight=400)
+          let _ = desc.label("Same-clock BeatGrid motion & audio mastered through pure Pion.", size=12.5, color=0xD2DCE8FFL, weight=400)
         })
 
         // Animated progress track with accent fill
@@ -363,9 +376,9 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
           let names = ["SYNC", "GLASS", "LOUDNESS"]
           for i in 0..<3 {
             let p_on = film_core::stagger_window(t_ns, i, film_core::ns_of_ms(200.0), film_core::ns_of_ms(320.0), film_core::ns_of_ms(280.0))
-            let bg_c = if p_on > 0.5 { with_alpha(accent, 52) } else { 0xFFFFFF0CL }
-            let bd_c = if p_on > 0.5 { with_alpha(accent, 145) } else { 0xFFFFFF1AL }
-            let fg_c = if p_on > 0.5 { 0xFFFFFFFFL } else { 0x94A3B8FFL }
+            let bg_c = if p_on > 0.5 { with_alpha(accent, 52) } else { 0xFFFFFF0FL }
+            let bd_c = if p_on > 0.5 { with_alpha(accent, 145) } else { 0xFFFFFF24L }
+            let fg_c = if p_on > 0.5 { 0xFFFFFFFFL } else { 0xB8C4D4FFL }
             let _ = pills.box(fn(pl) {
               let _ = pl.pad_xy(10.0, 5.0).r(8.0).bg(bg_c).border(bd_c, 1.0)
               let _ = pl.box(fn(lbl) { let _ = lbl.label(names[i], size=9.5, color=fg_c, weight=700) })

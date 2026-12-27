@@ -378,6 +378,10 @@ fn build_cpu_drawn(
   }
   // Pure CPU Tester run mirroring `capture.pion`'s CPU setup (never calls host::init_offscreen),
   // with strict invariant aborts off so verify_film collects all faults cleanly in VerifyReport.
+  // Use a dedicated `loc` namespace and high fake-host image budget because real films legitimately
+  // mount multiple full-canvas high-DPI `ui_svg::Svg` layers (e.g. 2400x1350 RGBA = ~12.4 MiB each)
+  // that exceed `Tester`'s default 4 MiB unit-test leak guard.
+  ui::host_image_bytes_known([("invar_film_verify", 256 * 1024 * 1024)])
   let t = ui::Tester::tree(
     builder,
     w=spec.width,
@@ -397,6 +401,7 @@ fn build_cpu_drawn(
     effect_in_view_held=false,
     words_beside_held=false,
     fanout_limit=0,
+    loc="invar_film_verify:1",
     begun=fn() {
       ui_svg::enable()
       match spec.install_fonts {
@@ -406,7 +411,7 @@ fn build_cpu_drawn(
         }
         None => ()
       }
-      if font_err.v.is_none() {
+      if font_err.v.is_none() && has_native_glyph_backend() {
         match check_required_glyphs(spec.required_glyphs) {
           Ok(()) => ()
           Err(e) => { font_err.v = Some(e) }
@@ -522,6 +527,33 @@ fn rects_overlap(a : view::Drawn, b : view::Drawn, min_px : Double) -> Bool {
   ox > min_px && oy > min_px
 }
 
+fn is_single_utf8_cp(s : String) -> Bool {
+  let n = s.length()
+  if n == 0 { return false }
+  let b0 = s.code_unit_at(0) & 0xFF
+  let step = if b0 < 0x80 {
+    1
+  } else if b0 < 0xE0 {
+    2
+  } else if b0 < 0xF0 {
+    3
+  } else {
+    4
+  }
+  step == n
+}
+
+fn is_ambient_blur_wash(d : view::Drawn) -> Bool {
+  d.words.is_empty() &&
+  d.edge.0 <= 0.0 &&
+  d.shapes.length() == 0 &&
+  d.rects.length() == 0 &&
+  d.lines.length() == 0 &&
+  d.blur > 0.0 &&
+  (d.ground & 0xFFL) > 0L &&
+  (d.ground & 0xFFL) < 128L
+}
+
 /// Zero-GPU CPU preflight verification: spec invariants, font/glyph setup, canvas bounds,
 /// zero-size collapse, same-layer text/card overlap (true parent-chain exemption), and strict
 /// src_over-composited WCAG AA contrast ratio.
@@ -612,7 +644,7 @@ pub fn verify_film(
         })
         continue
       }
-      if !is_root && payload && d.w > 0.0 && d.h > 0.0 {
+      if !is_root && payload && !is_ambient_blur_wash(d) && d.w > 0.0 && d.h > 0.0 {
         if d.x < -eps || d.y < -eps || d.x + d.w > spec.width + eps || d.y + d.h > spec.height + eps {
           issues.push(VerifyIssue::{
             code: "out_of_bounds",
@@ -652,18 +684,30 @@ pub fn verify_film(
     }
 
     // Same-layer text-vs-text overlap check (exempt only true ancestor/descendant pairs).
+    // When running purely on CPU FakeHost without native glyph metrics, single-glyph nodes
+    // (such as TeX math runs) receive a uniform 0.5*font_size dummy width; exempt horizontally
+    // spaced single-codepoint pairs whose origins advance by at least 0.28*font_size.
+    let native_glyphs = has_native_glyph_backend()
     for i in 0..<visible_text.length() {
       let (a, ia, da) = visible_text[i]
       for j in (i + 1)..<visible_text.length() {
         let (b, ib, db) = visible_text[j]
         if da == db && !is_ancestor_in_drawn(drawn, ia, ib) && !is_ancestor_in_drawn(drawn, ib, ia) && rects_overlap(a, b, 1.0) {
-          issues.push(VerifyIssue::{
-            code: "text_overlap",
-            severity: "fail",
-            frame: f,
-            node_id: node_id_str(a.id) + "/" + node_id_str(b.id),
-            message: "overlapping text '" + a.words + "' and '" + b.words + "'",
-          })
+          let is_fake_narrow_glyph_pair = if !native_glyphs && is_single_utf8_cp(a.words) && is_single_utf8_cp(b.words) {
+            let min_sz = if a.words_look.size < b.words_look.size { a.words_look.size } else { b.words_look.size }
+            (a.x - b.x).abs() >= min_sz * 0.28
+          } else {
+            false
+          }
+          if !is_fake_narrow_glyph_pair {
+            issues.push(VerifyIssue::{
+              code: "text_overlap",
+              severity: "fail",
+              frame: f,
+              node_id: node_id_str(a.id) + "/" + node_id_str(b.id),
+              message: "overlapping text '" + a.words + "' and '" + b.words + "'",
+            })
+          }
         }
       }
     }

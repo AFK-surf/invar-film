@@ -819,7 +819,7 @@ pub fn code_card_view(
   let title_ink = if dark { 0xCBD5E1FFL } else { 0x334155FFL }
   let badge_bg = if dark { 0x1E293BFFL } else { 0xE2E8F0FFL }
   let badge_ink = if dark { 0x93C5FDFFL } else { 0x1E40AFFFL }
-  let gutter_ink = if dark { 0x475569FFL } else { 0x94A3B8FFL }
+  let gutter_ink = if dark { 0x8A9BB0FFL } else { 0x5B6B80FFL }
   let plain_ink = if dark { 0xE2E8F0FFL } else { 0x1E293BFFL }
   let look = view::WordsLook::of(font_size, line=font_size * 1.48, wrap=false)
   let ln_look = view::WordsLook::of(font_size * 0.9, line=font_size * 1.48, wrap=false)

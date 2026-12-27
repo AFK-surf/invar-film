@@ -726,3 +726,206 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
   let _ = fs::remove_file(w, s_vid)
   let _ = fs::remove_dir(w, dir)
 }
+
+test "AppSpec parity: settle_ms, capture_last, and post_capture_check" (w : World) {
+  if !gpu_backend_available() {
+    return
+  }
+  let dir = match film_encode::make_temp_dir(w, "film-host-parity") {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
+  let cleanup_hooks = fn(hooks : Array[Int]) {
+    for h in hooks {
+      ui::remove_before_frame(h)
+    }
+    hooks.clear()
+  }
+
+  // 1. Parameter contract rejections for settle_ms and capture_last.
+  let base_app = app_spec(
+    "parity_base",
+    160.0,
+    90.0,
+    fn(root : view::View) {
+      let _ = root.w(160.0).h(90.0).bg(0x111827FFL)
+    },
+    scale=1.0,
+    dark=true,
+  )
+  let dummy_out = dir + "/dummy.png"
+  assert(run_app_stills(w, base_app, "", [0], dummy_out, fps=30, max_frames=30, settle_ms=-1.0).is_err())
+  assert(run_app_stills(w, base_app, "", [0], dummy_out, fps=30, max_frames=30, settle_ms=0.0 / 0.0).is_err())
+  assert(run_app_stills(w, base_app, "", [0], dummy_out, fps=30, max_frames=30, settle_ms=1.0 / 0.0).is_err())
+  assert(run_app_stills(w, base_app, "wait 50", [0], dummy_out, fps=30, max_frames=30, settle_ms=100.0).is_err())
+  assert(run_app_stills(w, base_app, "wait 50", [0], dummy_out, fps=30, max_frames=30, capture_last=true).is_err())
+
+  // 2. settle_ms advances Tester clock via run_shown when script is empty.
+  let make_settle_app = fn(hooks : Array[Int]) {
+    let start_ms = signals::ref_new(-1.0)
+    let settled = signals::signal(false)
+    app_spec(
+      "settle_app",
+      160.0,
+      90.0,
+      fn(root : view::View) {
+        let h = ui::on_before_frame(fn() {
+          let cur = ui::frame_target_ms()
+          if start_ms.v < 0.0 {
+            start_ms.v = cur
+          }
+          settled.set((cur - start_ms.v) >= 120.0)
+        })
+        hooks.push(h)
+        let _ = root.w(160.0).h(90.0).bg(0x111827FFL)
+        root.switch_by(fn() { if settled.get() { 1 } else { 0 } }, fn(v : view::View, k : Int) {
+          let col = if k == 1 { 0x2563EBFFL } else { 0xEF4444FFL }
+          let _ = v.box(fn(bx : view::View) {
+            let _ = bx.over_xy(20.0, 15.0).size(120.0, 60.0).bg(col)
+          })
+        })
+      },
+      scale=1.0,
+      dark=true,
+    )
+  }
+  let p_s0 = dir + "/settle_0.png"
+  let p_s150 = dir + "/settle_150.png"
+  let hooks : Array[Int] = []
+  match run_app_stills(w, make_settle_app(hooks), "", [0], p_s0, fps=30, max_frames=30, settle_ms=0.0) {
+    Ok(_) => cleanup_hooks(hooks)
+    Err(e) => { cleanup_hooks(hooks); let _ = fs::remove_dir(w, dir); assert(false, "settle_ms=0 failed: " + e); return }
+  }
+  match run_app_stills(w, make_settle_app(hooks), "", [0], p_s150, fps=30, max_frames=30, settle_ms=150.0) {
+    Ok(_) => cleanup_hooks(hooks)
+    Err(e) => { cleanup_hooks(hooks); let _ = fs::remove_file(w, p_s0); let _ = fs::remove_dir(w, dir); assert(false, "settle_ms=150 failed: " + e); return }
+  }
+  let (_, _, b_s0) = match film_encode::decode_first_video_frame_rgba(p_s0) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let (_, _, b_s150) = match film_encode::decode_first_video_frame_rgba(p_s150) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let cpx = (45 * 160 + 80) * 4
+  let s0_r = b_s0[cpx].to_int() & 0xFF
+  let s0_g = b_s0[cpx + 1].to_int() & 0xFF
+  let s0_b = b_s0[cpx + 2].to_int() & 0xFF
+  let s150_r = b_s150[cpx].to_int() & 0xFF
+  let s150_g = b_s150[cpx + 1].to_int() & 0xFF
+  let s150_b = b_s150[cpx + 2].to_int() & 0xFF
+  assert(s0_r > 200 && s0_b < 80, "expected settle_ms=0 red, got rgb=(" + s0_r.to_string() + "," + s0_g.to_string() + "," + s0_b.to_string() + ")")
+  assert(s150_b > 200 && s150_r < 80, "expected settle_ms=150 blue, got rgb=(" + s150_r.to_string() + "," + s150_g.to_string() + "," + s150_b.to_string() + ")")
+  let _ = fs::remove_file(w, p_s0)
+  let _ = fs::remove_file(w, p_s150)
+
+  // 3. capture_last runs full script and publishes final settled frame to out_path (matches run_app_film last frame).
+  let make_tap_app = fn() {
+    let clicks = signals::signal(0)
+    app_spec(
+      "capture_last_app",
+      160.0,
+      90.0,
+      fn(root : view::View) {
+        let _ = root.w(160.0).h(90.0).bg(0x111827FFL)
+        let _ = root.box(fn(bx : view::View) {
+          let _ = bx.over_xy(0.0, 0.0).size(160.0, 90.0).words("Pad").on_press(fn() {
+            clicks.set(clicks.get() + 1)
+          })
+          bx.switch_by(fn() { clicks.get() }, fn(v : view::View, k : Int) {
+            let col = if k > 0 { 0xEF4444FFL } else { 0x10B981FFL }
+            let _ = v.box(fn(c : view::View) {
+              let _ = c.over_xy(40.0, 20.0).size(80.0, 50.0).bg(col)
+            })
+          })
+        })
+      },
+      scale=1.0,
+      dark=true,
+      pointing=Some(ui::Pointing::Mouse),
+    )
+  }
+  let cl_script = "wait 80\ntap Pad\nwait 120"
+  let cl_png = dir + "/cap_last.png"
+  let cl_vid = dir + "/cap_last_ref.mkv"
+  match run_app_stills(w, make_tap_app(), cl_script, [], cl_png, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Png, capture_last=true) {
+    Ok(rep) => assert(rep.written_files.length() == 1 && rep.out_path == cl_png)
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "capture_last failed: " + e); return }
+  }
+  match run_app_film(w, make_tap_app(), cl_script, cl_vid, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Lossless) {
+    Ok(_) => ()
+    Err(e) => { let _ = fs::remove_file(w, cl_png); let _ = fs::remove_dir(w, dir); assert(false, "capture_last ref film failed: " + e); return }
+  }
+  let (_, _, cl_b) = match film_encode::decode_first_video_frame_rgba(cl_png) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let (_, _, ref_last_b) = match film_encode::decode_last_video_frame_rgba(cl_vid) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert((cl_b[cpx].to_int() & 0xFF) > 200 && (cl_b[cpx + 1].to_int() & 0xFF) < 100, "expected capture_last frame red post-tap")
+  assert(cl_b.length() == ref_last_b.length())
+  let mut k = 0
+  while k < cl_b.length() {
+    assert(cl_b[k] == ref_last_b[k], "capture_last mismatch vs run_app_film last frame at byte " + k.to_string())
+    k = k + 1
+  }
+  let _ = fs::remove_file(w, cl_png)
+  let _ = fs::remove_file(w, cl_vid)
+
+  // 4. post_capture_check: Ok publishes cleanly; Err preserves existing target bytes & leaves zero temp dirs/files.
+  let gate_dir = dir + "/post_gate"
+  match fs::create_dir(w, gate_dir) {
+    Ok(true) => ()
+    _ => { let _ = fs::remove_dir(w, dir); assert(false, "failed to create post_gate"); return }
+  }
+  let g_png = gate_dir + "/still.png"
+  let g_last = gate_dir + "/last.png"
+  let g_mp4 = gate_dir + "/film.mp4"
+  let ok_calls = signals::ref_new(0)
+  let app_ok = AppSpec::{
+    ..base_app,
+    last_png: g_last,
+    post_capture_check: Some(fn() {
+      ok_calls.v = ok_calls.v + 1
+      Ok(())
+    }),
+  }
+  match run_app_stills(w, app_ok, "wait 60", [], g_png, fps=30, max_frames=20, capture_last=true) {
+    Ok(rep) => assert(rep.written_files.length() == 2)
+    Err(e) => { assert(false, "post_capture_check Ok stills failed: " + e); return }
+  }
+  assert(ok_calls.v == 1, "expected post_capture_check called once for stills")
+  match run_app_film(w, app_ok, "wait 60", g_mp4, fps=30, max_frames=20, profile=film_encode::EncodeProfile::Draft) {
+    Ok(rep) => assert(rep.written_files.length() == 2)
+    Err(e) => { assert(false, "post_capture_check Ok film failed: " + e); return }
+  }
+  assert(ok_calls.v == 2, "expected post_capture_check called once for film")
+  let orig_png = match fs::read_file(w, g_png) { Ok(b) => b, Err(_) => { assert(false, "read g_png failed"); return } }
+  let orig_last = match fs::read_file(w, g_last) { Ok(b) => b, Err(_) => { assert(false, "read g_last failed"); return } }
+  let orig_mp4 = match fs::read_file(w, g_mp4) { Ok(b) => b, Err(_) => { assert(false, "read g_mp4 failed"); return } }
+
+  let app_fail = AppSpec::{
+    ..base_app,
+    last_png: g_last,
+    post_capture_check: Some(fn() { Err("still moving") }),
+  }
+  match run_app_stills(w, app_fail, "wait 60", [], g_png, fps=30, max_frames=20, capture_last=true) {
+    Ok(_) => assert(false, "expected failing post_capture_check to reject stills")
+    Err(e) => assert(e.contains("still moving"), "expected 'still moving' in error, got: " + e)
+  }
+  match run_app_film(w, app_fail, "wait 60", g_mp4, fps=30, max_frames=20, profile=film_encode::EncodeProfile::Draft) {
+    Ok(_) => assert(false, "expected failing post_capture_check to reject film")
+    Err(e) => assert(e.contains("still moving"), "expected 'still moving' in error, got: " + e)
+  }
+  let app_empty_err = AppSpec::{
+    ..base_app,
+    post_capture_check: Some(fn() { Err("") }),
+  }
+  assert(run_app_stills(w, app_empty_err, "", [0], g_png, fps=30, max_frames=20).is_err(), "Err(\"\") must not be swallowed")
+
+  let after_png = match fs::read_file(w, g_png) { Ok(b) => b, Err(_) => { assert(false, "g_png disappeared"); return } }
+  let after_last = match fs::read_file(w, g_last) { Ok(b) => b, Err(_) => { assert(false, "g_last disappeared"); return } }
+  let after_mp4 = match fs::read_file(w, g_mp4) { Ok(b) => b, Err(_) => { assert(false, "g_mp4 disappeared"); return } }
+  assert(after_png == orig_png, "failing post_capture_check clobbered g_png!")
+  assert(after_last == orig_last, "failing post_capture_check clobbered g_last!")
+  assert(after_mp4 == orig_mp4, "failing post_capture_check clobbered g_mp4!")
+  let entries = match fs::read_dir_names_unsorted(w, gate_dir) { Ok(ns) => ns, Err(_) => { assert(false, "list gate_dir failed"); return } }
+  assert(entries.length() == 3, "expected exactly 3 files in post_gate (no leaked temps), got " + entries.length().to_string())
+
+  let _ = fs::remove_file(w, g_png)
+  let _ = fs::remove_file(w, g_last)
+  let _ = fs::remove_file(w, g_mp4)
+  let _ = fs::remove_dir(w, gate_dir)
+  let _ = fs::remove_dir(w, dir)
+}
