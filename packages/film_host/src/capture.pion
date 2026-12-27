@@ -1204,6 +1204,152 @@ fn check_app_tester_gates(app : AppSpec, t : ui::Tester) -> Result[Unit, String]
   Ok(())
 }
 
+struct StagedOutput {
+  tmp_dir : String
+  tmp_path : String
+  backup_path : String
+  dest_path : String
+}
+
+fn check_no_dir_targets(w : World, paths : Array[String]) -> Result[Unit, String] {
+  for p in paths {
+    if !p.is_empty() {
+      match fs::try_stat(w, p) {
+        Ok(Some(m)) => {
+          match m.kind {
+            fs::FileKind::Dir => return Err("output path is a directory: " + p)
+            _ => ()
+          }
+        }
+        Ok(None) => ()
+        Err(_) => return Err("failed to stat output path: " + p)
+      }
+    }
+  }
+  Ok(())
+}
+
+fn cleanup_staged_outputs(w : World, staged : Array[StagedOutput]) -> Unit {
+  for s in staged {
+    let _ = fs::remove_file(w, s.tmp_path)
+    let _ = fs::remove_file(w, s.backup_path)
+    let _ = fs::remove_dir(w, s.tmp_dir)
+  }
+}
+
+fn stage_output_bytes(
+  w : World,
+  dest_path : String,
+  bytes : Bytes,
+  label : String,
+) -> Result[StagedOutput, String] {
+  ensure_parent_dir(w, dest_path)?
+  let tmp_dir = film_encode::make_temp_dir_in(w, parent_dir_of(dest_path), label)?
+  let tmp_path = tmp_dir + "/payload.tmp"
+  let backup_path = tmp_dir + "/backup.prev"
+  match fs::write_file(w, tmp_path, bytes) {
+    Ok(()) => Ok(StagedOutput::{ tmp_dir, tmp_path, backup_path, dest_path })
+    Err(_) => {
+      let _ = fs::remove_file(w, tmp_path)
+      let _ = fs::remove_dir(w, tmp_dir)
+      Err("failed to write staged output for " + dest_path)
+    }
+  }
+}
+
+fn rollback_published_outputs(w : World, staged : Array[StagedOutput], backed_up : Array[Bool], count : Int) -> Unit {
+  let mut j = count - 1
+  while j >= 0 {
+    let s = staged[j]
+    if backed_up[j] {
+      let _ = fs::rename(w, s.backup_path, s.dest_path)
+    } else {
+      let _ = fs::remove_file(w, s.dest_path)
+    }
+    j = j - 1
+  }
+}
+
+fn publish_staged_outputs(w : World, staged : Array[StagedOutput]) -> Result[Unit, String] {
+  let dests : Array[String] = []
+  for s in staged {
+    dests.push(s.dest_path)
+  }
+  match check_no_dir_targets(w, dests) {
+    Ok(()) => ()
+    Err(e) => {
+      cleanup_staged_outputs(w, staged)
+      return Err(e)
+    }
+  }
+  let backed_up : Array[Bool] = []
+  for i in 0..<staged.length() {
+    let s = staged[i]
+    let existing = match fs::try_lstat(w, s.dest_path) {
+      Ok(v) => v
+      Err(_) => {
+        rollback_published_outputs(w, staged, backed_up, i)
+        cleanup_staged_outputs(w, staged)
+        return Err("failed to inspect output target before publish: " + s.dest_path)
+      }
+    }
+    let mut has_backup = false
+    let mut moved_backup = false
+    match existing {
+      Some(m) => {
+        match m.kind {
+          fs::FileKind::Dir => {
+            rollback_published_outputs(w, staged, backed_up, i)
+            cleanup_staged_outputs(w, staged)
+            return Err("output path is a directory: " + s.dest_path)
+          }
+          fs::FileKind::File => {
+            match fs::hard_link(w, s.dest_path, s.backup_path) {
+              Ok(()) => { has_backup = true }
+              Err(_) => {
+                match fs::rename(w, s.dest_path, s.backup_path) {
+                  Ok(()) => { has_backup = true; moved_backup = true }
+                  Err(_) => {
+                    rollback_published_outputs(w, staged, backed_up, i)
+                    cleanup_staged_outputs(w, staged)
+                    return Err("failed to back up existing output: " + s.dest_path)
+                  }
+                }
+              }
+            }
+          }
+          _ => {
+            match fs::rename(w, s.dest_path, s.backup_path) {
+              Ok(()) => { has_backup = true; moved_backup = true }
+              Err(_) => {
+                rollback_published_outputs(w, staged, backed_up, i)
+                cleanup_staged_outputs(w, staged)
+                return Err("failed to back up existing output: " + s.dest_path)
+              }
+            }
+          }
+        }
+      }
+      None => ()
+    }
+    match fs::rename(w, s.tmp_path, s.dest_path) {
+      Ok(()) => backed_up.push(has_backup)
+      Err(_) => {
+        if moved_backup {
+          let _ = fs::rename(w, s.backup_path, s.dest_path)
+        } else if has_backup {
+          let _ = fs::remove_file(w, s.backup_path)
+        }
+        rollback_published_outputs(w, staged, backed_up, i)
+        cleanup_staged_outputs(w, staged)
+        return Err("failed to publish staged output to " + s.dest_path)
+      }
+    }
+  }
+  cleanup_staged_outputs(w, staged)
+  Ok(())
+}
+
 fn append_app_side_outputs(app : AppSpec, out : Array[String]) -> Unit {
   if !app.last_png.is_empty() {
     out.push(app.last_png)
@@ -1213,28 +1359,33 @@ fn append_app_side_outputs(app : AppSpec, out : Array[String]) -> Unit {
   }
 }
 
-fn write_app_side_outputs(
+fn stage_app_side_outputs(
   w : World,
   app : AppSpec,
   last_png_bytes : Option[Bytes],
   clipboard_text : String,
-  written : Array[String],
+  staged : Array[StagedOutput],
+  final_names : Array[String],
 ) -> Result[Unit, String] {
   match last_png_bytes {
     Some(b) => {
-      ensure_parent_dir(w, app.last_png)?
-      match fs::write_file(w, app.last_png, b) {
-        Ok(()) => written.push(app.last_png)
-        Err(_) => return Err("failed to write last_png: " + app.last_png)
+      match stage_output_bytes(w, app.last_png, b, "app-last-png") {
+        Ok(s) => {
+          staged.push(s)
+          final_names.push(app.last_png)
+        }
+        Err(e) => return Err(e)
       }
     }
     None => ()
   }
   if !app.copied.is_empty() {
-    ensure_parent_dir(w, app.copied)?
-    match fs::write_file(w, app.copied, clipboard_text.to_bytes()) {
-      Ok(()) => written.push(app.copied)
-      Err(_) => return Err("failed to write copied clipboard text: " + app.copied)
+    match stage_output_bytes(w, app.copied, clipboard_text.to_bytes(), "app-copied") {
+      Ok(s) => {
+        staged.push(s)
+        final_names.push(app.copied)
+      }
+      Err(e) => return Err(e)
     }
   }
   Ok(())
@@ -1264,6 +1415,7 @@ pub fn run_app_film(
   let final_outputs : Array[String] = [out_path]
   append_app_side_outputs(app, final_outputs)
   film_encode::check_no_path_collisions(w, protected_inputs, final_outputs)?
+  check_no_dir_targets(w, final_outputs)?
   let pw = checked_pixel_dim(app.width, app.scale, "width")?
   let ph = checked_pixel_dim(app.height, app.scale, "height")?
   let _ = checked_rgba_len(pw, ph)?
@@ -1400,18 +1552,23 @@ pub fn run_app_film(
     }
   }
   t.dispose(keep_glyph_atlas=true)
-  match fs::rename(w, tmp_path, out_path) {
-    Ok(()) => {
-      let _ = fs::remove_dir(w, tmp_dir)
-    }
-    Err(_) => {
-      let _ = fs::remove_file(w, tmp_path)
-      let _ = fs::remove_dir(w, tmp_dir)
-      return Err("failed to rename temp video to " + out_path)
+  let staged : Array[StagedOutput] = [
+    StagedOutput::{
+      tmp_dir,
+      tmp_path,
+      backup_path: tmp_dir + "/backup.prev",
+      dest_path: out_path,
+    },
+  ]
+  let written_files : Array[String] = [out_path]
+  match stage_app_side_outputs(w, app, last_png_bytes, clip_text, staged, written_files) {
+    Ok(()) => ()
+    Err(e) => {
+      cleanup_staged_outputs(w, staged)
+      return Err(e)
     }
   }
-  let written_files : Array[String] = [out_path]
-  write_app_side_outputs(w, app, last_png_bytes, clip_text, written_files)?
+  publish_staged_outputs(w, staged)?
   Ok(RenderReport::{
     out_path,
     written_files,
@@ -1471,6 +1628,7 @@ pub fn run_app_stills(
   }
   append_app_side_outputs(app, final_outputs)
   film_encode::check_no_path_collisions(w, protected_inputs, final_outputs)?
+  check_no_dir_targets(w, final_outputs)?
   if max_req >= max_frames {
     return Err("requested frame " + max_req.to_string() + " exceeds max_frames=" + max_frames.to_string())
   }
@@ -1585,6 +1743,7 @@ pub fn run_app_stills(
   } else {
     None
   }
+  let staged : Array[StagedOutput] = []
   let written : Array[String] = []
   for idx in 0..<req_frames.length() {
     let sf = req_frames[idx]
@@ -1596,17 +1755,36 @@ pub fn run_app_stills(
       }
     }
     if found_idx < 0 {
+      cleanup_staged_outputs(w, staged)
       return Err("missing captured RGBA for app frame " + sf.to_string())
     }
     let out_file = final_outputs[idx]
-    ensure_parent_dir(w, out_file)?
-    let encoded = film_encode::encode_still_bytes(pw, ph, captured_buf[found_idx], img_profile)?
-    match fs::write_file(w, out_file, encoded) {
-      Ok(()) => written.push(out_file)
-      Err(_) => return Err("failed to write app still: " + out_file)
+    let encoded = match film_encode::encode_still_bytes(pw, ph, captured_buf[found_idx], img_profile) {
+      Ok(b) => b
+      Err(e) => {
+        cleanup_staged_outputs(w, staged)
+        return Err(e)
+      }
+    }
+    match stage_output_bytes(w, out_file, encoded, "app-still") {
+      Ok(s) => {
+        staged.push(s)
+        written.push(out_file)
+      }
+      Err(e) => {
+        cleanup_staged_outputs(w, staged)
+        return Err(e)
+      }
     }
   }
-  write_app_side_outputs(w, app, last_png_bytes, clip_text, written)?
+  match stage_app_side_outputs(w, app, last_png_bytes, clip_text, staged, written) {
+    Ok(()) => ()
+    Err(e) => {
+      cleanup_staged_outputs(w, staged)
+      return Err(e)
+    }
+  }
+  publish_staged_outputs(w, staged)?
   Ok(RenderReport::{
     out_path: written[0],
     written_files: written,

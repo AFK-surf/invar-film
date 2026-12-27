@@ -4,12 +4,40 @@
 import "ffmpeg"
 import "film_core"
 import "film_encode"
+import "signals"
 import "ui"
 import "view"
+
+let next_plate_instance_id : signals::Ref[Int64] = signals::ref_new(1L)
+
+fn plate_hex_digit(d : Int) -> String {
+  let digits = "0123456789abcdef"
+  let i = d & 0xF
+  digits.slice(i, i + 1)
+}
+
+fn fnv1a_hex(s : String) -> String {
+  let mut h : Int64 = -3750763034362895579L // 0xcbf29ce484222325
+  let prime : Int64 = 1099511628211L
+  for i in 0..<s.length() {
+    let b = (s.code_unit_at(i) & 0xFF).to_int64()
+    h = (h ^ b) * prime
+  }
+  let sb = StringBuilder::new()
+  let mut shift = 60
+  while shift >= 0 {
+    sb.write_string(plate_hex_digit(((h >> shift) & 0xFL).to_int()))
+    shift = shift - 4
+  }
+  sb.to_string()
+}
 
 pub struct VideoPlate {
   pub path : String
   pub key_prefix : String
+  pub instance_id : Int64
+  path_hash : String
+  last_key : signals::Ref[String]
   pub width : Int
   pub height : Int
   pub duration_us : Int64
@@ -55,7 +83,35 @@ pub fn VideoPlate::open(path : String, key_prefix : String = "plate") -> Result[
   }
   let fps_num = if st.fps_num > 0 { st.fps_num } else { 30 }
   let fps_den = if st.fps_den > 0 { st.fps_den } else { 1 }
-  Ok(VideoPlate::{ path, key_prefix, width: st.width, height: st.height, duration_us: dur_us, fps_num, fps_den })
+  let instance_id = next_plate_instance_id.v
+  next_plate_instance_id.v = instance_id + 1L
+  let path_hash = fnv1a_hex(path)
+  Ok(VideoPlate::{
+    path,
+    key_prefix,
+    instance_id,
+    path_hash,
+    last_key: signals::ref_new(""),
+    width: st.width,
+    height: st.height,
+    duration_us: dur_us,
+    fps_num,
+    fps_den,
+  })
+}
+
+/// Return the currently registered in-memory `mem:` image key for this plate, or `""`.
+pub fn VideoPlate::active_key(self : VideoPlate) -> String {
+  self.last_key.v
+}
+
+/// Release the currently registered in-memory frame from `ui`'s image cache.
+pub fn VideoPlate::release(self : VideoPlate) -> Unit {
+  let prev = self.last_key.v
+  if !prev.is_empty() {
+    ui::forget_image(prev)
+    self.last_key.v = ""
+  }
 }
 
 /// Decode a single RGBA8 frame at timestamp `t_ns` strictly inside `[0, duration_us]`.
@@ -109,9 +165,10 @@ pub fn VideoPlate::extract_frame_rgba(self : VideoPlate, t_ns : Int64) -> Result
     }
   }
   let _ = r.close()
-  if !found || best_w <= 0 || best_h <= 0 || best_rgba.length() != best_w * best_h * 4 {
+  if !found {
     return Err("VideoPlate decoded no valid video frame at " + target_us.to_string() + "us")
   }
+  let _ = validate_rgba_buffer(best_w, best_h, best_rgba, "VideoPlate")?
   Ok((best_w, best_h, best_rgba))
 }
 
@@ -122,7 +179,8 @@ pub fn VideoPlate::extract_frame_png(self : VideoPlate, t_ns : Int64) -> Result[
   Ok((w, h, png_bytes))
 }
 
-/// Register the extracted frame under an in-memory `mem:` image key and mount it inside `parent`.
+/// Register the extracted frame under a source- and instance-scoped `mem:` image key,
+/// releasing any previously registered frame key for this plate, and mount it inside `parent`.
 pub fn VideoPlate::view(
   self : VideoPlate,
   parent : view::View,
@@ -132,8 +190,13 @@ pub fn VideoPlate::view(
   corner_r : Double = 0.0,
 ) -> Result[view::View, String] {
   let (_, _, png_bytes) = self.extract_frame_png(t_ns)?
-  let key = "mem:plate:" + self.key_prefix + ":" + (t_ns / 1000L).to_string()
+  let key = "mem:plate:" + self.key_prefix + ":" + self.path_hash + ":" + self.instance_id.to_string() + ":" + (t_ns / 1000L).to_string()
+  let prev = self.last_key.v
   ui::add_image(key, png_bytes)
+  if !prev.is_empty() && prev != key {
+    ui::forget_image(prev)
+  }
+  self.last_key.v = key
   let max_px = if self.width > self.height { self.width } else { self.height }
   let safe_max = if max_px > 2048 { 2048 } else if max_px < 64 { 64 } else { max_px }
   let node = parent.box(fn(v) {
@@ -284,16 +347,16 @@ pub fn mount_scene3d_slot(parent : view::View, slot : Scene3DSlot, t_ns : Int64)
   if !film_core::is_finite(slot.width) || !film_core::is_finite(slot.height) || slot.width <= 0.0 || slot.height <= 0.0 {
     return Err("Scene3DSlot '" + slot.id + "' dimensions must be positive and finite")
   }
-  let mut err_msg = ""
+  let mut err_opt : Option[String] = None
   let node = parent.box(fn(box) {
     let _ = box.size(slot.width, slot.height).clip()
     match (slot.mount)(box, t_ns) {
       Ok(()) => ()
-      Err(e) => { err_msg = e }
+      Err(e) => { err_opt = Some(e) }
     }
   })
-  if !err_msg.is_empty() {
-    return Err(err_msg)
+  match err_opt {
+    Some(e) => Err(e)
+    None => Ok(node)
   }
-  Ok(node)
 }

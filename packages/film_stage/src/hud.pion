@@ -33,6 +33,31 @@ fn hud_fmt(v : Double) -> String {
   (if neg { "-" } else { "" }) + (abs_v / 100).to_string() + "." + (if frac < 10 { "0" + frac.to_string() } else { frac.to_string() })
 }
 
+fn hud_is_safe_color(c : String) -> Bool {
+  let n = c.length()
+  if n == 0 || n > 32 {
+    return false
+  }
+  if c.code_unit_at(0) == 35 {
+    if n != 4 && n != 5 && n != 7 && n != 9 {
+      return false
+    }
+    for i in 1..<n {
+      let b = c.code_unit_at(i)
+      let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+      if !ok { return false }
+    }
+    return true
+  }
+  for i in 0..<n {
+    let b = c.code_unit_at(i)
+    if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) {
+      return false
+    }
+  }
+  true
+}
+
 /// Crisp vector desktop cursor positioned with hotspot exactly at `(x, y)` plus optional
 /// expanding click ripple (`click_progress` in `0.0..1.0`, `0.0` = idle).
 pub fn desktop_cursor_view(
@@ -44,11 +69,14 @@ pub fn desktop_cursor_view(
   size : Double = 22.0,
 ) -> view::View {
   let p = hud_clamp01(click_progress)
+  let safe_size = if !film_core::is_finite(size) || size <= 0.0 { 22.0 } else { size }
   let r_ripple = 4.0 + p * 20.0
   let op = (1.0 - p) * 0.72
   let press_scale = if p > 0.0 && p < 0.35 { 0.90 } else { 1.0 }
-  let box_sz = 64.0
-  let half = box_sz * 0.5
+  let shape_half = 28.0 * (safe_size / 22.0)
+  let half = if shape_half > 32.0 { shape_half } else { 32.0 }
+  let box_sz = half * 2.0
+  let hs = hud_fmt(half)
   let shape_svg = match pointer_mode {
     PointerMode::Arrow =>
       "<path d=\"M 32 32 L 32 50 L 36.2 46.2 L 39.2 52.8 L 41.8 51.6 L 38.9 45.1 L 44.3 45.1 Z\" " +
@@ -61,22 +89,25 @@ pub fn desktop_cursor_view(
       "<path d=\"M 29 24 H 35 M 32 24 V 40 M 29 40 H 35\" fill=\"none\" stroke=\"#0F172A\" stroke-width=\"1.3\" stroke-linecap=\"round\"/>"
   }
   let ripple_svg = if p > 0.005 && p < 0.995 {
-    "<circle cx=\"32\" cy=\"32\" r=\"" + hud_fmt(r_ripple) + "\" fill=\"none\" stroke=\"#38BDF8\" stroke-width=\"1.8\" stroke-opacity=\"" + hud_fmt(op) + "\"/>"
+    "<circle cx=\"" + hs + "\" cy=\"" + hs + "\" r=\"" + hud_fmt(r_ripple) + "\" fill=\"none\" stroke=\"#38BDF8\" stroke-width=\"1.8\" stroke-opacity=\"" + hud_fmt(op) + "\"/>"
   } else {
     ""
   }
-  let s_factor = size / 22.0 * press_scale
-  let xml = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" width=\"64\" height=\"64\">" +
+  let s_factor = safe_size / 22.0 * press_scale
+  let bs = hud_fmt(box_sz)
+  let xml = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + bs + " " + bs + "\" width=\"" + bs + "\" height=\"" + bs + "\">" +
     ripple_svg +
-    "<g transform=\"translate(32 32) scale(" + hud_fmt(s_factor) + ") translate(-32 -32)\">" +
+    "<g transform=\"translate(" + hs + " " + hs + ") scale(" + hud_fmt(s_factor) + ") translate(-32 -32)\">" +
     shape_svg +
     "</g></svg>"
+  let max_px_raw = (box_sz * 4.0 + 0.5).to_int()
+  let max_px = if max_px_raw < 256 { 256 } else if max_px_raw > 1024 { 1024 } else { max_px_raw }
   ui_svg::Svg(
     parent,
     xml=view::live(xml),
     width=box_sz,
     height=box_sz,
-    max_px=256,
+    max_px=max_px,
   ).over_xy(x - half, y - half)
 }
 
@@ -94,9 +125,10 @@ pub fn touch_ripple_view(
   let core_op = 0.50 + (1.0 - p) * 0.35
   let box_sz = 72.0
   let half = box_sz * 0.5
+  let safe_accent = if hud_is_safe_color(accent_hex) { accent_hex } else { "#60A5FA" }
   let xml = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 72 72\" width=\"72\" height=\"72\">" +
-    "<circle cx=\"36\" cy=\"36\" r=\"" + hud_fmt(ring_r) + "\" fill=\"none\" stroke=\"" + accent_hex + "\" stroke-width=\"2\" stroke-opacity=\"" + hud_fmt(ring_op) + "\"/>" +
-    "<circle cx=\"36\" cy=\"36\" r=\"10\" fill=\"" + accent_hex + "\" fill-opacity=\"" + hud_fmt(core_op * 0.45) + "\" stroke=\"#FFFFFF\" stroke-opacity=\"0.9\" stroke-width=\"1.5\"/>" +
+    "<circle cx=\"36\" cy=\"36\" r=\"" + hud_fmt(ring_r) + "\" fill=\"none\" stroke=\"" + safe_accent + "\" stroke-width=\"2\" stroke-opacity=\"" + hud_fmt(ring_op) + "\"/>" +
+    "<circle cx=\"36\" cy=\"36\" r=\"10\" fill=\"" + safe_accent + "\" fill-opacity=\"" + hud_fmt(core_op * 0.45) + "\" stroke=\"#FFFFFF\" stroke-opacity=\"0.9\" stroke-width=\"1.5\"/>" +
     "</svg>"
   ui_svg::Svg(parent, xml=view::live(xml), width=box_sz, height=box_sz, max_px=256).over_xy(x - half, y - half)
 }
