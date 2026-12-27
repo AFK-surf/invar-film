@@ -1,0 +1,25 @@
+[package]
+name = "film_verify"
+version = "0.1.0"
+license = "MIT"
+description = "CPU layout verification, contact sheets, pixel/video diff, A/B lab synthesis, WCAG/audio QA gates, determinism proofs, catalog, and JSON project NLE"
+
+[dependencies]
+film_core = { path = "../film_core" }
+film_audio = { path = "../film_audio" }
+film_encode = { path = "../film_encode" }
+film_host = { path = "../film_host" }
+ffmpeg = { git = "https://github.com/AFK-surf/pion-native.git", tag = "ffmpeg-v0.39.0", subdir = "packages/ffmpeg" }
+png = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "png-v0.1.6", subdir = "packages/png" }
+webp = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "webp-v0.2.6", subdir = "packages/webp" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/signals" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/ui" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/view" }
+json = { std = true }
+fs = { std = true }
+os = { std = true }
+rand = { std = true }
+
+[link.macos]
+flags = ["-Wl,-objc_stubs_small"]
+frameworks = ["Foundation", "Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit"]

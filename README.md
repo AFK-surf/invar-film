@@ -10,8 +10,8 @@ A deterministic, pure-Pion motion graphics, architecture diagram, and interactiv
 ## Architecture
 
 ```
-film_core  →  film_audio  →  film_encode  →  film_host  →  invar_film_cli
-(pure math)   (48kHz DSP)    (LGPL FFmpeg)   (Metal/GLES3) (native CLI)
+film_core  →  film_audio  →  film_encode  →  film_host  →  film_verify  →  invar_film_cli
+(pure math)   (48kHz DSP)    (LGPL FFmpeg)   (Metal/GLES3) (QA/diff/NLE)  (native CLI)
 ```
 
 | Package | Role |
@@ -20,7 +20,8 @@ film_core  →  film_audio  →  film_encode  →  film_host  →  invar_film_cl
 | `packages/film_audio` | 48 kHz stereo `AudioBuffer`, 6 zero-DC procedural synths, sidechain ducking, WAV I/O, BS.1770-4 loudness & true-peak mastering. |
 | `packages/film_encode` | LGPL FFmpeg encoder probing & fallback chains, H.264/ProRes 4444/VP9 alpha/GIF profiles, pure-Pion PNG/WebP stills, lossless `Remuxer` join. |
 | `packages/film_host` | Offscreen GPU backend (`FilmSpec` stateless + `AppSpec` interactive), 180° shutter blur, frame dedup, slow-mo sampling, contact strips. |
-| `packages/invar_film_cli` | `invar-film` binary: `doctor`, `calib`, `init`, `params`, `render`, `join`. |
+| `packages/film_verify` | Zero-GPU CPU layout verifier, `inspect`/`state-diff`, 0.5× `scout`, `frames`/`sheet` contact sheets, pixel/video `diff`, A/B `lab`, WCAG 2.3.1 & audio `qa`, `proof`, `catalog`, multi-clip JSON `project` NLE. |
+| `packages/invar_film_cli` | `invar-film` binary: `doctor`, `calib`, `init`, `params`, `render`, `join`, `verify`, `inspect`, `state-diff`, `scout`, `frames`, `sheet`, `diff`, `lab`, `qa`, `proof`, `catalog`, `project`. |
 
 ## Quick Start
 
@@ -32,6 +33,8 @@ pionc test --json packages/film_core
 pionc test --json packages/film_audio
 pionc test --json packages/film_encode
 pionc test --json packages/film_host
+pionc test --json packages/film_verify
+pionc test --json packages/invar_film_cli
 
 # Build the CLI
 pionc build --release -o out/invar-film packages/invar_film_cli
@@ -66,6 +69,31 @@ pionc build --release -o out/invar-film packages/invar_film_cli
 ./out/invar-film render architecture_blueprint --profile png --out out/architecture_blueprint.png
 ./out/invar-film render architecture_blueprint --profile webp --out out/architecture_blueprint.webp
 ./out/invar-film render architecture_blueprint --set theme=dark --profile png --out out/architecture_blueprint_dark.png
+```
+
+### Studio Verification, Diff, Lab, QA, Proof, Catalog & Project CLI
+
+```sh
+# Zero-GPU CPU preflight & layout inspection
+./out/invar-film verify relay_pulse --json
+./out/invar-film inspect relay_pulse --frame f90 --json
+./out/invar-film state-diff relay_pulse --from f0 --to f90 --json
+
+# Fast 0.5x beat scout, frame extraction, and contact sheet with audio peak strip
+./out/invar-film scout relay_pulse --out-dir out/scout --json
+./out/invar-film frames out/relay_pulse.mp4 --at f0,f90,f180 --out-dir out/frames
+./out/invar-film sheet out/relay_pulse.mp4 --cols 3 --audio-wav out/mix.wav --out out/sheet.png
+
+# Pixel/video diff, A/B side-by-side lab MP4, and automated WCAG 2.3.1 / audio QA
+./out/invar-film diff before.png after.png --heatmap out/heat.png --json
+./out/invar-film diff before.mp4 after.mp4 --video --json
+./out/invar-film lab before.mp4 after.mp4 --out out/ab_lab.mp4
+./out/invar-film qa out/relay_pulse.mp4 --audio-wav out/mix.wav --json
+
+# Determinism proof receipt, machine-readable catalog, and multi-clip JSON NLE
+./out/invar-film proof relay_pulse --out out/proof.json
+./out/invar-film catalog qa --json
+./out/invar-film project timeline.json --out out/final.mp4
 ```
 
 ## License

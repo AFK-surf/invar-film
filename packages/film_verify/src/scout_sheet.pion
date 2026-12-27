@@ -1,0 +1,539 @@
+// Fast 0.5x scout rendering, exact video frame extraction, and contact sheet generation
+// with per-cell timestamp/frame bars and optional bottom audio peak envelope waveform.
+
+import "ffmpeg"
+import "film_audio"
+import "film_core"
+import "film_encode"
+import "film_host"
+import "fs"
+
+pub struct ScoutReport {
+  pub spec_id : String
+  pub out_dir : String
+  pub json_path : String
+  pub scout_width : Int
+  pub scout_height : Int
+  pub full_width : Int
+  pub full_height : Int
+  pub fps_num : Int
+  pub fps_den : Int
+  pub total_frames : Int
+  pub duration_ms : Double
+  pub sampled_frames : Array[Int]
+  pub image_paths : Array[String]
+}
+
+pub struct SheetReport {
+  pub video_path : String
+  pub out_png : String
+  pub width : Int
+  pub height : Int
+  pub cols : Int
+  pub rows : Int
+  pub frame_count : Int
+  pub sampled_frames : Array[Int]
+  pub has_audio_waveform : Bool
+}
+
+pub fn SheetReport::to_json(self : SheetReport) -> String {
+  "{" +
+  "\"video_path\":" + json_esc(self.video_path) + "," +
+  "\"out_png\":" + json_esc(self.out_png) + "," +
+  "\"width\":" + self.width.to_string() + "," +
+  "\"height\":" + self.height.to_string() + "," +
+  "\"cols\":" + self.cols.to_string() + "," +
+  "\"rows\":" + self.rows.to_string() + "," +
+  "\"frame_count\":" + self.frame_count.to_string() + "," +
+  "\"sampled_frames\":" + json_int_array(self.sampled_frames) + "," +
+  "\"has_audio_waveform\":" + (if self.has_audio_waveform { "true" } else { "false" }) +
+  "}"
+}
+
+pub fn ScoutReport::to_json(self : ScoutReport) -> String {
+  "{" +
+  "\"spec_id\":" + json_esc(self.spec_id) + "," +
+  "\"out_dir\":" + json_esc(self.out_dir) + "," +
+  "\"json_path\":" + json_esc(self.json_path) + "," +
+  "\"scout_width\":" + self.scout_width.to_string() + "," +
+  "\"scout_height\":" + self.scout_height.to_string() + "," +
+  "\"full_width\":" + self.full_width.to_string() + "," +
+  "\"full_height\":" + self.full_height.to_string() + "," +
+  "\"fps_num\":" + self.fps_num.to_string() + "," +
+  "\"fps_den\":" + self.fps_den.to_string() + "," +
+  "\"total_frames\":" + self.total_frames.to_string() + "," +
+  "\"duration_ms\":" + fmt_fixed(self.duration_ms, 2) + "," +
+  "\"sampled_frames\":" + json_int_array(self.sampled_frames) + "," +
+  "\"image_paths\":" + json_str_array(self.image_paths) +
+  "}"
+}
+
+fn push_unique_int(arr : Array[Int], v : Int) -> Unit {
+  for x in arr {
+    if x == v { return }
+  }
+  arr.push(v)
+}
+
+fn sort_ints(arr : Array[Int]) -> Array[Int] {
+  let out : Array[Int] = []
+  for x in arr { out.push(x) }
+  let n = out.length()
+  for i in 1..<n {
+    let key = out[i]
+    let mut j = i - 1
+    while j >= 0 && out[j] > key {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = key
+  }
+  out
+}
+
+fn scout_beat_frames(spec : film_host::FilmSpec) -> Array[Int] {
+  let total = spec.total_frames()
+  let last = if total > 0 { total - 1 } else { 0 }
+  let raw : Array[Int] = [0]
+  let clamp_f = fn(t_ns : Int64) -> Int {
+    let f = film_core::frame_index_at(t_ns, spec.fps_num, spec.fps_den)
+    if f < 0 { 0 } else if f > last { last } else { f }
+  }
+  for c in spec.grid.cues {
+    push_unique_int(raw, clamp_f(c.time_ns))
+  }
+  for cw in spec.cuts {
+    push_unique_int(raw, clamp_f(cw.start_ns))
+  }
+  for hw in spec.holds {
+    push_unique_int(raw, clamp_f(hw.start_ns))
+  }
+  if total > 2 {
+    push_unique_int(raw, total / 2)
+  }
+  push_unique_int(raw, last)
+  let sorted = sort_ints(raw)
+  if sorted.length() <= 12 {
+    return sorted
+  }
+  // Cap scout stills at 12 representative beats.
+  let capped : Array[Int] = []
+  for i in 0..<12 {
+    let idx = (i * (sorted.length() - 1)) / 11
+    push_unique_int(capped, sorted[idx])
+  }
+  capped
+}
+
+/// Fast 0.5x low-resolution preview render of key beats plus a structured `scout.json` summary.
+pub fn scout_film(
+  w : World,
+  spec : film_host::FilmSpec,
+  params : film_core::ParamValues,
+  out_dir : String,
+  protected_inputs : Array[String] = [],
+) -> Result[ScoutReport, String] {
+  if out_dir.trim().is_empty() {
+    return Err("scout output directory must not be empty")
+  }
+  let frames = scout_beat_frames(spec)
+  let json_path = join_path(out_dir, "scout.json")
+  let image_paths : Array[String] = []
+  for f in frames {
+    image_paths.push(join_path(out_dir, "scout_f" + f.to_string() + ".png"))
+  }
+  let outputs : Array[String] = [json_path]
+  for p in image_paths { outputs.push(p) }
+  film_encode::check_no_path_collisions(w, protected_inputs, outputs)?
+  match fs::create_dir_all(w, out_dir) {
+    Ok(_) => ()
+    Err(_) => return Err("failed to create scout output directory: " + out_dir)
+  }
+  let half_scale = if spec.scale * 0.5 < 0.5 { 0.5 } else { spec.scale * 0.5 }
+  let scout_spec = film_host::FilmSpec::{ ..spec, scale: half_scale }
+  let sw = scout_spec.pixel_width()
+  let sh = scout_spec.pixel_height()
+  for i in 0..<frames.length() {
+    let f = frames[i]
+    let t_ns = film_core::frame_time_ns(f, spec.fps_num, spec.fps_den)
+    let rgba = film_host::render_still_rgba(scout_spec, t_ns, params)?
+    let png_bytes = film_encode::encode_png_bytes(sw, sh, rgba)?
+    atomic_write_bytes(w, image_paths[i], png_bytes)?
+  }
+  let cuts_sb = StringBuilder::new()
+  cuts_sb.write_string("[")
+  for i in 0..<spec.cuts.length() {
+    if i > 0 { cuts_sb.write_string(",") }
+    let cw = spec.cuts[i]
+    cuts_sb.write_string("{\"label\":" + json_esc(cw.label) + ",\"start_ms\":" + fmt_fixed(film_core::ms_of_ns(cw.start_ns), 2) + ",\"end_ms\":" + fmt_fixed(film_core::ms_of_ns(cw.end_ns), 2) + "}")
+  }
+  cuts_sb.write_string("]")
+  let holds_sb = StringBuilder::new()
+  holds_sb.write_string("[")
+  for i in 0..<spec.holds.length() {
+    if i > 0 { holds_sb.write_string(",") }
+    let hw = spec.holds[i]
+    holds_sb.write_string("{\"label\":" + json_esc(hw.label) + ",\"start_ms\":" + fmt_fixed(film_core::ms_of_ns(hw.start_ns), 2) + ",\"end_ms\":" + fmt_fixed(film_core::ms_of_ns(hw.end_ns), 2) + "}")
+  }
+  holds_sb.write_string("]")
+  let cues_sb = StringBuilder::new()
+  cues_sb.write_string("[")
+  for i in 0..<spec.grid.cues.length() {
+    if i > 0 { cues_sb.write_string(",") }
+    let cm = spec.grid.cues[i]
+    cues_sb.write_string("{\"name\":" + json_esc(cm.name) + ",\"time_ms\":" + fmt_fixed(film_core::ms_of_ns(cm.time_ns), 2) + ",\"frame\":" + film_core::frame_index_at(cm.time_ns, spec.fps_num, spec.fps_den).to_string() + "}")
+  }
+  cues_sb.write_string("]")
+  let dur_ms = film_core::ms_of_ns(spec.duration_ns)
+  let rep = ScoutReport::{
+    spec_id: spec.id,
+    out_dir,
+    json_path,
+    scout_width: sw,
+    scout_height: sh,
+    full_width: spec.pixel_width(),
+    full_height: spec.pixel_height(),
+    fps_num: spec.fps_num,
+    fps_den: spec.fps_den,
+    total_frames: spec.total_frames(),
+    duration_ms: dur_ms,
+    sampled_frames: frames,
+    image_paths,
+  }
+  let full_json =
+    "{" +
+    "\"spec_id\":" + json_esc(spec.id) + "," +
+    "\"title\":" + json_esc(spec.title) + "," +
+    "\"full_width\":" + rep.full_width.to_string() + "," +
+    "\"full_height\":" + rep.full_height.to_string() + "," +
+    "\"scout_width\":" + sw.to_string() + "," +
+    "\"scout_height\":" + sh.to_string() + "," +
+    "\"fps_num\":" + spec.fps_num.to_string() + "," +
+    "\"fps_den\":" + spec.fps_den.to_string() + "," +
+    "\"total_frames\":" + rep.total_frames.to_string() + "," +
+    "\"duration_ms\":" + fmt_fixed(dur_ms, 2) + "," +
+    "\"cues\":" + cues_sb.to_string() + "," +
+    "\"cuts\":" + cuts_sb.to_string() + "," +
+    "\"holds\":" + holds_sb.to_string() + "," +
+    "\"sampled_frames\":" + json_int_array(frames) + "," +
+    "\"image_paths\":" + json_str_array(image_paths) + "," +
+    "\"param_schema\":" + film_core::schema_json(spec.param_specs) +
+    "}\n"
+  atomic_write_bytes(w, json_path, full_json.to_bytes())?
+  Ok(rep)
+}
+
+fn count_video_packets(path : String, stream_idx : Int) -> Result[Int, String] {
+  let pr = match ffmpeg::PacketReader::open(ffmpeg::Source::File(path), stream=Some(stream_idx), data=false) {
+    Ok(r) => r
+    Err(e) => return Err("failed to open packet reader for '" + path + "': " + e.message())
+  }
+  let mut count = 0
+  while true {
+    match pr.next() {
+      Ok(Some(_)) => count = count + 1
+      Ok(None) => break
+      Err(e) => {
+        let _ = pr.close()
+        return Err("packet scan failed for '" + path + "': " + e.message())
+      }
+    }
+  }
+  let _ = pr.close()
+  Ok(count)
+}
+
+/// Extract exact frames (e.g. `"f0,f15,f30"`) from any video into lossless PNG files.
+pub fn extract_video_frames(
+  w : World,
+  video_path : String,
+  frames_spec : String,
+  out_dir : String,
+) -> Result[Array[String], String] {
+  let parsed = film_host::parse_frame_list(frames_spec)?
+  let targets : Array[Int] = []
+  for f in parsed { push_unique_int(targets, f) }
+  let sorted = sort_ints(targets)
+  let outputs : Array[String] = []
+  for f in sorted {
+    outputs.push(join_path(out_dir, "frame_" + f.to_string() + ".png"))
+  }
+  film_encode::check_no_path_collisions(w, [video_path], outputs)?
+  match fs::create_dir_all(w, out_dir) {
+    Ok(_) => ()
+    Err(_) => return Err("failed to create frames output directory: " + out_dir)
+  }
+  let ro = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: true, audio: false }
+  let reader = match ffmpeg::Reader::open(video_path, ro) {
+    Ok(r) => r
+    Err(e) => return Err("failed to open video '" + video_path + "': " + e.message())
+  }
+  let mut idx = 0
+  let mut next_t = 0
+  let written : Array[String] = []
+  while next_t < sorted.length() {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => {
+        if idx == sorted[next_t] {
+          let png_bytes = match film_encode::encode_png_bytes(vf.width, vf.height, vf.rgba) {
+            Ok(b) => b
+            Err(e) => { let _ = reader.close(); return Err(e) }
+          }
+          match atomic_write_bytes(w, outputs[next_t], png_bytes) {
+            Ok(()) => written.push(outputs[next_t])
+            Err(e) => { let _ = reader.close(); return Err(e) }
+          }
+          next_t = next_t + 1
+        }
+        idx = idx + 1
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => {
+        let _ = reader.close()
+        return Err("video decode failed for '" + video_path + "': " + e.message())
+      }
+    }
+  }
+  let _ = reader.close()
+  if next_t < sorted.length() {
+    return Err(
+      "requested frame " + sorted[next_t].to_string() +
+      " out of range (video has " + idx.to_string() + " frames)",
+    )
+  }
+  Ok(written)
+}
+
+fn load_audio_for_waveform(w : World, path : String) -> Result[film_audio::AudioBuffer, String] {
+  if ends_with_ci(path, ".wav") {
+    match fs::read_file(w, path) {
+      Ok(bytes) => return film_audio::AudioBuffer::from_wav_bytes(bytes)
+      Err(_) => return Err("failed to read audio WAV: " + path)
+    }
+  }
+  let ro = ffmpeg::ReadOptions::{
+    ..ffmpeg::read_options(),
+    video: false,
+    audio: true,
+    sample_format: ffmpeg::SampleFormat::F32,
+  }
+  let reader = match ffmpeg::Reader::open(path, ro) {
+    Ok(r) => r
+    Err(e) => return Err("failed to open audio '" + path + "': " + e.message())
+  }
+  let left : Array[Double] = []
+  let right : Array[Double] = []
+  let mut sr = 48000
+  while true {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Audio(af))) => {
+        if af.sample_rate > 0 { sr = af.sample_rate }
+        let ch = if af.channels > 0 { af.channels } else { 1 }
+        for s in 0..<af.samples {
+          let l = read_f32_le(af.pcm, s * ch * 4)
+          let r = if ch >= 2 { read_f32_le(af.pcm, (s * ch + 1) * 4) } else { l }
+          left.push(l)
+          right.push(r)
+        }
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => {
+        let _ = reader.close()
+        return Err("failed to decode audio '" + path + "': " + e.message())
+      }
+    }
+  }
+  let _ = reader.close()
+  Ok(film_audio::AudioBuffer::{ sample_rate: sr, left, right })
+}
+
+fn draw_waveform_strip(
+  canvas : Bytes,
+  cw : Int,
+  ch : Int,
+  x0 : Int,
+  y0 : Int,
+  strip_w : Int,
+  strip_h : Int,
+  buf : film_audio::AudioBuffer,
+) -> Unit {
+  fill_rect_rgba(canvas, cw, ch, x0, y0, strip_w, strip_h, 16, 21, 31, 255)
+  fill_rect_rgba(canvas, cw, ch, x0, y0, strip_w, 1, 46, 56, 76, 255)
+  fill_rect_rgba(canvas, cw, ch, x0, y0 + strip_h - 1, strip_w, 1, 46, 56, 76, 255)
+  fill_rect_rgba(canvas, cw, ch, x0, y0, 1, strip_h, 46, 56, 76, 255)
+  fill_rect_rgba(canvas, cw, ch, x0 + strip_w - 1, y0, 1, strip_h, 46, 56, 76, 255)
+  let label_h = 18
+  let plot_y = y0 + label_h
+  let plot_h = strip_h - label_h - 8
+  let mid_y = plot_y + plot_h / 2
+  fill_rect_rgba(canvas, cw, ch, x0 + 1, mid_y, strip_w - 2, 1, 40, 50, 68, 255)
+  let lufs = match film_audio::try_measure_lufs(buf) { Ok(v) => v, Err(_) => -120.0 }
+  let tp = match film_audio::try_true_peak_dbtp(buf) { Ok(v) => v, Err(_) => -120.0 }
+  let dur_s = film_core::sec_of_ns(buf.duration_ns())
+  let header = "AUDIO PEAK  " + fmt_fixed(dur_s, 2) + "S  " + fmt_fixed(lufs, 1) + " LUFS  TP " + fmt_fixed(tp, 1) + " DBTP"
+  draw_text_5x7(canvas, cw, ch, x0 + 10, y0 + 6, header, 1, 148, 163, 184)
+  let n = buf.frames()
+  if n <= 0 || plot_h <= 2 || strip_w <= 4 {
+    return
+  }
+  let inner_w = strip_w - 2
+  let half_h = (plot_h / 2).to_double()
+  for px in 0..<inner_w {
+    let i0 = ((px.to_int64() * n.to_int64()) / inner_w.to_int64()).to_int()
+    let mut i1 = (((px + 1).to_int64() * n.to_int64()) / inner_w.to_int64()).to_int()
+    if i1 <= i0 { i1 = i0 + 1 }
+    if i1 > n { i1 = n }
+    let mut peak = 0.0
+    for i in i0..<i1 {
+      let al = if buf.left[i] < 0.0 { -buf.left[i] } else { buf.left[i] }
+      let ar = if buf.right[i] < 0.0 { -buf.right[i] } else { buf.right[i] }
+      let a = if al > ar { al } else { ar }
+      if a > peak { peak = a }
+    }
+    let clamped = if peak > 1.0 { 1.0 } else { peak }
+    let bar_half = (clamped * half_h + 0.5).to_int()
+    let (cr, cg, cb) = if peak >= 0.891 {
+      (239, 68, 68) // >= -1.0 dBFS clipping risk
+    } else if peak >= 0.707 {
+      (245, 158, 11)
+    } else {
+      (56, 189, 248)
+    }
+    let h = if bar_half < 1 { 1 } else { bar_half * 2 }
+    let by = mid_y - h / 2
+    fill_rect_rgba(canvas, cw, ch, x0 + 1 + px, by, 1, h, cr, cg, cb, 255)
+  }
+}
+
+/// Build a studio contact sheet PNG from evenly spaced frames of `video_path`,
+/// with per-cell frame/timecode bars and an optional bottom audio peak envelope strip.
+pub fn build_contact_sheet(
+  w : World,
+  video_path : String,
+  cols : Int,
+  out_png : String,
+  audio_wav : String = "",
+  num_frames : Int = 6,
+) -> Result[SheetReport, String] {
+  let inputs : Array[String] = [video_path]
+  if !audio_wav.is_empty() { inputs.push(audio_wav) }
+  film_encode::check_no_path_collisions(w, inputs, [out_png])?
+  let info = match ffmpeg::probe(video_path) {
+    Ok(mi) => mi
+    Err(e) => return Err("failed to probe video '" + video_path + "': " + e.message())
+  }
+  let vstream = find_primary_video_stream(info)?
+  let total_frames = count_video_packets(video_path, vstream.index)?
+  if total_frames <= 0 {
+    return Err("video contains no frames: " + video_path)
+  }
+  let want = if num_frames < 1 { 1 } else if num_frames > total_frames { total_frames } else { num_frames }
+  let targets : Array[Int] = []
+  if want == 1 {
+    targets.push(0)
+  } else {
+    for i in 0..<want {
+      let f = (i * (total_frames - 1)) / (want - 1)
+      push_unique_int(targets, f)
+    }
+  }
+  let actual_n = targets.length()
+  let grid_cols = if cols <= 0 {
+    if actual_n < 3 { actual_n } else { 3 }
+  } else if cols > actual_n {
+    actual_n
+  } else {
+    cols
+  }
+  let grid_rows = (actual_n + grid_cols - 1) / grid_cols
+  let cell_w = 384
+  let cell_h_raw = (cell_w.to_double() * vstream.height.to_double() / vstream.width.to_double() + 0.5).to_int()
+  let cell_h = if cell_h_raw < 64 { 64 } else { cell_h_raw }
+  let caption_h = 26
+  let header_h = 38
+  let gap = 14
+  let wave_h = if !audio_wav.is_empty() { 92 } else { 0 }
+  let sheet_w = gap + grid_cols * (cell_w + gap)
+  let sheet_h = header_h + gap + grid_rows * (cell_h + caption_h + gap) + (if wave_h > 0 { wave_h + gap } else { 0 })
+  let canvas = Bytes::new(sheet_w * sheet_h * 4)
+  fill_rect_rgba(canvas, sheet_w, sheet_h, 0, 0, sheet_w, sheet_h, 11, 14, 20, 255)
+  fill_rect_rgba(canvas, sheet_w, sheet_h, 0, 0, sheet_w, header_h, 18, 24, 36, 255)
+  fill_rect_rgba(canvas, sheet_w, sheet_h, 0, header_h - 1, sheet_w, 1, 46, 56, 76, 255)
+  let fps_d = if vstream.fps_num > 0 && vstream.fps_den > 0 {
+    vstream.fps_num.to_double() / vstream.fps_den.to_double()
+  } else {
+    30.0
+  }
+  let dur_ms = (total_frames.to_double() * 1000.0) / fps_d
+  let title = base_name(video_path) + "  " + vstream.width.to_string() + "X" + vstream.height.to_string() +
+    "  " + fmt_fixed(fps_d, 1) + "FPS  " + total_frames.to_string() + "F  " + fmt_fixed(dur_ms / 1000.0, 2) + "S"
+  draw_text_5x7(canvas, sheet_w, sheet_h, gap, 14, title, 1, 226, 232, 240)
+
+  let ro = ffmpeg::ReadOptions::{
+    ..ffmpeg::read_options(),
+    video: true,
+    audio: false,
+    width: cell_w,
+    height: cell_h,
+  }
+  let reader = match ffmpeg::Reader::open(video_path, ro) {
+    Ok(r) => r
+    Err(e) => return Err("failed to open video '" + video_path + "': " + e.message())
+  }
+  let mut idx = 0
+  let mut next_t = 0
+  let sampled : Array[Int] = []
+  while next_t < actual_n {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => {
+        if idx == targets[next_t] {
+          let row = next_t / grid_cols
+          let col = next_t % grid_cols
+          let cx = gap + col * (cell_w + gap)
+          let cy = header_h + gap + row * (cell_h + caption_h + gap)
+          fill_rect_rgba(canvas, sheet_w, sheet_h, cx - 1, cy - 1, cell_w + 2, cell_h + caption_h + 2, 46, 56, 76, 255)
+          blit_scaled_rgba(canvas, sheet_w, sheet_h, cx, cy, cell_w, cell_h, vf.rgba, vf.width, vf.height)
+          fill_rect_rgba(canvas, sheet_w, sheet_h, cx, cy + cell_h, cell_w, caption_h, 20, 26, 38, 255)
+          let ms = (idx.to_double() * 1000.0) / fps_d
+          let cap = "#F" + idx.to_string() + "  " + format_timecode_ms(ms)
+          draw_text_5x7(canvas, sheet_w, sheet_h, cx + 10, cy + cell_h + 9, cap, 1, 226, 232, 240)
+          sampled.push(idx)
+          next_t = next_t + 1
+        }
+        idx = idx + 1
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => {
+        let _ = reader.close()
+        return Err("video decode failed while building contact sheet: " + e.message())
+      }
+    }
+  }
+  let _ = reader.close()
+  if sampled.length() == 0 {
+    return Err("decoded zero frames from video: " + video_path)
+  }
+  let mut has_wave = false
+  if !audio_wav.is_empty() {
+    let abuf = load_audio_for_waveform(w, audio_wav)?
+    let wy = header_h + gap + grid_rows * (cell_h + caption_h + gap)
+    draw_waveform_strip(canvas, sheet_w, sheet_h, gap, wy, sheet_w - gap * 2, wave_h, abuf)
+    has_wave = true
+  }
+  let png_bytes = film_encode::encode_png_bytes(sheet_w, sheet_h, canvas)?
+  atomic_write_bytes(w, out_png, png_bytes)?
+  Ok(SheetReport::{
+    video_path,
+    out_png,
+    width: sheet_w,
+    height: sheet_h,
+    cols: grid_cols,
+    rows: grid_rows,
+    frame_count: total_frames,
+    sampled_frames: sampled,
+    has_audio_waveform: has_wave,
+  })
+}

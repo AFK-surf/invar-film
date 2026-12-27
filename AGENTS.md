@@ -4,13 +4,14 @@ Rules and engineering conventions for `AFK-surf/invar-film`.
 
 ## Architecture & Dependency DAG
 
-Five strictly layered pure-Pion packages (lower layers must never import upper layers):
+Six strictly layered pure-Pion packages (lower layers must never import upper layers):
 
 1. `packages/film_core` — deterministic `Int64` nanosecond clock, `BeatGrid`, `Seq`/`CutWindow`/`HoldWindow`, easing & analytical springs, linear-light color math, and typed `FilmParams` schema/validation. Zero GPU, host, or FFmpeg dependencies.
 2. `packages/film_audio` — 48 kHz stereo `Float64` `AudioBuffer` (strict-zero silence), zero-DC procedural synths, sidechain ducking, RIFF WAV I/O, and BS.1770-4 loudness measurement & true-peak mastering. Zero GPU or FFmpeg dependencies.
 3. `packages/film_encode` — LGPL FFmpeg 9.0.3 (`ffmpeg-v0.39.0`) encoder probing, fallback chains, `VideoWriter`, lossless `Remuxer` clip joining with single-pass audio muxing, pure-Pion PNG/WebP still export, and color/alpha roundtrip verification. Zero GPU/host dependencies (runs cleanly on headless Linux).
 4. `packages/film_host` — GPU offscreen capture engine (`drawn_pixels_of` over Invar Metal / EGL-GLES3, explicit `--transparent` fails loudly until straight-alpha readback lands), stateless `FilmSpec` (streaming premultiplied 180° shutter linear-light motion blur, interval cut/hold gating, hold-interval GPU render skip, unified `--speed`), stateful `AppSpec` (`ui::Tester::tree` + `t.film` encoded via `film_encode::VideoWriter`, zero system `ffmpeg`), and shared `run_film_cli` / `run_app_cli` entrypoints reused by `invar_film_cli` and `init`-generated projects.
-5. `packages/invar_film_cli` — native `invar-film` binary (`doctor`, `calib`, `init`, `params`, `render`, `join`).
+5. `packages/film_verify` — CPU layout verification (`verify`, `inspect`, `state-diff`), 0.5× beat `scout`, frame extraction (`frames`), contact sheets with audio peak waveform (`sheet`), lossless image/video `diff` (+ compressed packet SHA-256), side-by-side A/B `lab` MP4, WCAG 2.3.1 flicker & audio `qa` gate, cold double-run determinism `proof`, discoverable `catalog`, and multi-clip linear-light crossfade JSON `project` NLE.
+6. `packages/invar_film_cli` — native `invar-film` binary (`doctor`, `calib`, `init`, `params`, `render`, `join`, `verify`, `inspect`, `state-diff`, `scout`, `frames`, `sheet`, `diff`, `lab`, `qa`, `proof`, `catalog`, `project`).
 
 ## Non-Negotiable Rules
 
@@ -30,7 +31,8 @@ pionc test --json packages/film_core      # < 1s
 pionc test --json packages/film_audio     # < 2s
 pionc test --json packages/film_encode    # headless FFmpeg + white=255 + Remuxer
 pionc test --json packages/film_host      # Metal / GLES3 offscreen capture
-pionc test --json packages/invar_film_cli # init sentinel & template checks
+pionc test --json packages/film_verify    # CPU layout, diff, lab, QA, sheet, proof, project
+pionc test --json packages/invar_film_cli # init sentinel, template & CLI helper checks
 pionc build --release -o out/invar-film packages/invar_film_cli
 ```
 
