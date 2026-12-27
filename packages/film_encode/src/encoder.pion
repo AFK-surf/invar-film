@@ -650,76 +650,16 @@ pub fn encode_still_bytes(
   }
 }
 
-fn split_path_segments(path : String) -> Array[String] {
-  let out : Array[String] = []
-  let mut start = 0
-  let len = path.length()
-  while start <= len {
-    let mut slash = start
-    while slash < len && path.code_unit_at(slash) != 47 {
-      slash = slash + 1
-    }
-    if slash > start {
-      let seg = path.slice(start, slash)
-      if seg == "." {
-        ()
-      } else if seg == ".." {
-        if out.length() > 0 {
-          let _ = out.pop()
-        }
-      } else {
-        out.push(seg)
-      }
-    }
-    start = slash + 1
-  }
-  out
-}
-
-fn join_abs_segments(segs : Array[String], count : Int) -> String {
-  if count <= 0 {
-    return "/"
-  }
-  let mut out = ""
-  for i in 0..<count {
-    out = out + "/" + segs[i]
-  }
-  out
-}
-
-/// Strictly canonicalize `raw` by resolving the longest existing ancestor directory with
-/// `fs::canonicalize_existing` and lexically normalizing any non-existing tail segments.
-/// Never silently falls back to the raw input string on failure.
+/// Strictly canonicalize `raw` via Pion's native `fs::canonicalize` (resolves symlinks
+/// before folding `.`/`..` and supports non-existing tail segments). Never falls back to raw.
 pub fn resolve_canonical_path(w : World, raw : String) -> Result[String, String] {
   if raw.is_empty() {
     return Err("path must not be empty")
   }
-  let abs_raw = if raw.starts_with("/") {
-    raw
-  } else {
-    match fs::canonicalize_existing(w, ".") {
-      Ok(cwd) => if cwd == "/" { "/" + raw } else { cwd + "/" + raw }
-      Err(_) => return Err("failed to resolve current working directory for path '" + raw + "'")
-    }
+  match fs::canonicalize(w, raw) {
+    Ok(canon) => Ok(canon)
+    Err(_) => Err("unable to resolve canonical path for '" + raw + "'")
   }
-  let segs = split_path_segments(abs_raw)
-  let mut k = segs.length()
-  while k >= 0 {
-    let prefix = join_abs_segments(segs, k)
-    match fs::canonicalize_existing(w, prefix) {
-      Ok(canon_prefix) => {
-        let mut out = canon_prefix
-        for i in k..<segs.length() {
-          out = if out == "/" { "/" + segs[i] } else { out + "/" + segs[i] }
-        }
-        return Ok(out)
-      }
-      Err(_) => {
-        k = k - 1
-      }
-    }
-  }
-  Err("unable to resolve canonical path for '" + raw + "'")
 }
 
 /// Reject any canonical path collision between any real input path and any output path.
@@ -1059,7 +999,7 @@ pub fn join_clips(
   check_no_path_collisions(w, all_inputs, [out_path])?
 
   let mut video_total_us = 0L
-  let mut max_frame_us = 33333L
+  let mut max_frame_us = 0L
   let mut first_v_idx = -1
   let clips : Array[ffmpeg::Clip] = []
   for p in inputs {
@@ -1074,6 +1014,9 @@ pub fn join_clips(
       max_frame_us = frame_us
     }
     clips.push(ffmpeg::clip(p))
+  }
+  if max_frame_us <= 0L {
+    max_frame_us = 33333L
   }
   let is_mp4_like = ends_with_ci(out_path, ".mp4") || ends_with_ci(out_path, ".mov") || ends_with_ci(out_path, ".m4v")
   let is_webm = ends_with_ci(out_path, ".webm")

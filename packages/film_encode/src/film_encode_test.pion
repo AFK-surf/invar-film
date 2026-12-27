@@ -453,6 +453,65 @@ test "chunked clips join losslessly with Remuxer, guard collisions, and reject m
   }
   assert(join_clips(w, [v100], Some(wav200), out100).is_err(), "expected 100ms video + 200ms WAV to be rejected")
 
+  // P1-03 symlink escape guard: `link -> media/sub`, `link/../a.mp4` resolves to `media/a.mp4`.
+  let media_dir = dir + "/media"
+  let sub_dir = media_dir + "/sub"
+  let _ = fs::create_dir(w, media_dir)
+  let _ = fs::create_dir(w, sub_dir)
+  let sym_a = media_dir + "/a.mp4"
+  let sym_b = media_dir + "/b.mp4"
+  let sym_link = dir + "/link"
+  match fs::copy_file(w, c1, sym_a) { Ok(_) => (), Err(_) => { assert(false, "copy sym_a failed"); return } }
+  match fs::copy_file(w, c2, sym_b) { Ok(_) => (), Err(_) => { assert(false, "copy sym_b failed"); return } }
+  match fs::symlink_dir(w, sub_dir, sym_link) {
+    Ok(()) => {
+      let orig_a = match fs::read_file(w, sym_a) { Ok(b) => b, Err(_) => { assert(false, "read sym_a failed"); return } }
+      assert(join_clips(w, [sym_a, sym_b], None, sym_link + "/../a.mp4").is_err(), "expected symlink/../a.mp4 collision to be rejected")
+      let after_a = match fs::read_file(w, sym_a) { Ok(b) => b, Err(_) => { assert(false, "re-read sym_a failed"); return } }
+      assert(orig_a.length() == after_a.length(), "sym_a modified on rejected symlink collision")
+      let _ = fs::remove_file(w, sym_link)
+    }
+    Err(_) => ()
+  }
+  let _ = fs::remove_file(w, sym_a)
+  let _ = fs::remove_file(w, sym_b)
+  let _ = fs::remove_dir(w, sub_dir)
+  let _ = fs::remove_dir(w, media_dir)
+
+  // P1-14 tight 60fps & 120fps raw-PCM WAV bounds:
+  // 100ms video + 133.333ms (6400 samples @ 48kHz) WAV must FAIL; + 110ms WAV must PASS.
+  let buf_6400 = film_audio::AudioBuffer::silence(133333333L)
+  assert(buf_6400.frames() == 6400, "expected 6400 samples @ 48kHz, got " + buf_6400.frames().to_string())
+  let wav_133 = dir + "/a133.wav"
+  let wav_110 = dir + "/a110.wav"
+  match write_wav_file(w, wav_133, buf_6400) { Ok(()) => (), Err(e) => { assert(false, e); return } }
+  match write_wav_file(w, wav_110, film_audio::AudioBuffer::silence(film_core::ns_of_ms_i64(110L))) { Ok(()) => (), Err(e) => { assert(false, e); return } }
+  for fps_chk in [60, 120] {
+    let v_chk = dir + "/v100_" + fps_chk.to_string() + ".mp4"
+    let o_bad = dir + "/o_bad_" + fps_chk.to_string() + ".mp4"
+    let o_ok = dir + "/o_ok_" + fps_chk.to_string() + ".mp4"
+    let n_f = fps_chk / 10 // 100ms: 6 frames @ 60fps, 12 frames @ 120fps
+    let wc = match open_video_writer(v_chk, width, height, fps_chk, 1, EncodeProfile::High, 0) {
+      Ok(v) => v
+      Err(e) => { assert(false, e); return }
+    }
+    for fi in 0..<n_f {
+      fill_frame_code(fbuf, width, height, fi)
+      match wc.write_frame(fbuf) { Ok(()) => (), Err(e) => { wc.close(); assert(false, e); return } }
+    }
+    match wc.finish() { Ok(()) => (), Err(e) => { assert(false, e); return } }
+    assert(join_clips(w, [v_chk], Some(wav_133), o_bad).is_err(), "expected 100ms@" + fps_chk.to_string() + "fps + 133.333ms WAV to be rejected")
+    match join_clips(w, [v_chk], Some(wav_110), o_ok, index_first=true) {
+      Ok(()) => ()
+      Err(e) => assert(false, "expected 100ms@" + fps_chk.to_string() + "fps + 110ms WAV to pass, got: " + e)
+    }
+    let _ = fs::remove_file(w, v_chk)
+    let _ = fs::remove_file(w, o_bad)
+    let _ = fs::remove_file(w, o_ok)
+  }
+  let _ = fs::remove_file(w, wav_133)
+  let _ = fs::remove_file(w, wav_110)
+
   // P1-14 discarded longer old audio track: 200ms video + 800ms embedded audio, replaced with 200ms WAV MUST pass!
   let v200_long_a = dir + "/v200_long_a.mp4"
   let wav200_ok = dir + "/a200_ok.wav"
