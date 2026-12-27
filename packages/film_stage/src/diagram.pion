@@ -569,8 +569,9 @@ pub fn spotlight_mask_view(
   Ok(ui_svg::Svg(parent, xml=view::live(xml), width=canvas_w, height=canvas_h, max_px=2400).over_xy(0.0, 0.0))
 }
 
-/// Circular magnifying loupe lens frame with tether line to its source coordinate and zoom badge.
-pub fn loupe_lens_view(
+/// Validated circular magnifying loupe lens frame returning `Err` on invalid radius,
+/// non-finite coordinates/canvas dimensions, or unsafe accent color.
+pub fn try_loupe_lens_view(
   parent : view::View,
   cx : Double,
   cy : Double,
@@ -584,17 +585,29 @@ pub fn loupe_lens_view(
   canvas_w : Double,
   canvas_h : Double,
   content : (view::View) -> Unit,
-) -> view::View {
+) -> Result[view::View, String] {
+  if !film_core::is_finite(canvas_w) || !film_core::is_finite(canvas_h) || canvas_w <= 0.0 || canvas_h <= 0.0 {
+    return Err("loupe canvas dimensions must be positive and finite")
+  }
+  if !film_core::is_finite(radius) || radius <= 0.0 {
+    return Err("loupe radius must be positive and finite")
+  }
+  if !film_core::is_finite(cx) || !film_core::is_finite(cy) ||
+     !film_core::is_finite(source_x) || !film_core::is_finite(source_y) {
+    return Err("loupe coordinates must be finite")
+  }
+  if !is_safe_color(accent_hex) {
+    return Err("loupe accent_hex is not a valid safe CSS color")
+  }
   let d = radius * 2.0
   let lens_bg = if dark { 0x0F172AFFL } else { 0xFFFFFFFFL }
-  let safe_hex = if is_safe_color(accent_hex) { accent_hex } else { "#3B82F6" }
   let tether_xml = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + fmt2(canvas_w) + " " + fmt2(canvas_h) +
     "\" width=\"" + fmt2(canvas_w) + "\" height=\"" + fmt2(canvas_h) + "\">" +
-    "<circle cx=\"" + fmt2(source_x) + "\" cy=\"" + fmt2(source_y) + "\" r=\"7\" fill=\"none\" stroke=\"" + safe_hex + "\" stroke-width=\"1.2\" stroke-dasharray=\"2.5 2\"/>" +
+    "<circle cx=\"" + fmt2(source_x) + "\" cy=\"" + fmt2(source_y) + "\" r=\"7\" fill=\"none\" stroke=\"" + accent_hex + "\" stroke-width=\"1.2\" stroke-dasharray=\"2.5 2\"/>" +
     "<line x1=\"" + fmt2(source_x) + "\" y1=\"" + fmt2(source_y) + "\" x2=\"" + fmt2(cx) + "\" y2=\"" + fmt2(cy) +
-    "\" stroke=\"" + safe_hex + "\" stroke-width=\"1.1\" stroke-opacity=\"0.75\"/>" +
+    "\" stroke=\"" + accent_hex + "\" stroke-width=\"1.1\" stroke-opacity=\"0.75\"/>" +
     "</svg>"
-  parent.box(fn(layer) {
+  let node = parent.box(fn(layer) {
     let _ = layer.over_xy(0.0, 0.0).size(canvas_w, canvas_h)
     let _ = ui_svg::Svg(layer, xml=view::live(tether_xml), width=canvas_w, height=canvas_h, max_px=2400).over_xy(0.0, 0.0)
     let _ = layer.box(fn(lens) {
@@ -626,4 +639,28 @@ pub fn loupe_lens_view(
       })
     }
   })
+  Ok(node)
+}
+
+/// Circular magnifying loupe lens frame with tether line to its source coordinate and zoom badge.
+pub fn loupe_lens_view(
+  parent : view::View,
+  cx : Double,
+  cy : Double,
+  radius : Double,
+  source_x : Double,
+  source_y : Double,
+  zoom_label : String,
+  dark : Bool,
+  accent : Int64,
+  accent_hex : String,
+  canvas_w : Double,
+  canvas_h : Double,
+  content : (view::View) -> Unit,
+) -> view::View {
+  let safe_hex = if is_safe_color(accent_hex) { accent_hex } else { "#3B82F6" }
+  match try_loupe_lens_view(parent, cx, cy, radius, source_x, source_y, zoom_label, dark, accent, safe_hex, canvas_w, canvas_h, content) {
+    Ok(v) => v
+    Err(_) => parent.box(fn(_empty) {})
+  }
 }
