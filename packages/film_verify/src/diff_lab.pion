@@ -51,6 +51,8 @@ pub struct VideoDiffReport {
   pub after_width : Int
   pub after_height : Int
   pub resolution_match : Bool
+  pub fps_match : Bool
+  pub pts_match : Bool
   pub frame_count_match : Bool
   pub changed_frames : Int
   pub max_channel_delta : Int
@@ -86,6 +88,8 @@ pub fn VideoDiffReport::to_json(self : VideoDiffReport) -> String {
   "\"after_width\":" + self.after_width.to_string() + "," +
   "\"after_height\":" + self.after_height.to_string() + "," +
   "\"resolution_match\":" + (if self.resolution_match { "true" } else { "false" }) + "," +
+  "\"fps_match\":" + (if self.fps_match { "true" } else { "false" }) + "," +
+  "\"pts_match\":" + (if self.pts_match { "true" } else { "false" }) + "," +
   "\"frame_count_match\":" + (if self.frame_count_match { "true" } else { "false" }) + "," +
   "\"changed_frames\":" + self.changed_frames.to_string() + "," +
   "\"max_channel_delta\":" + self.max_channel_delta.to_string() + "," +
@@ -236,7 +240,47 @@ fn hash_video_packets_sha256(path : String, stream_idx : Int) -> Result[String, 
   Ok(sha.finish_hex())
 }
 
-/// Compare two videos frame-by-frame and hash their raw compressed video packet payloads via SHA-256.
+fn diff_is_worse(a : VideoFrameDiff, b : VideoFrameDiff) -> Bool {
+  if a.mean_abs_delta != b.mean_abs_delta {
+    a.mean_abs_delta > b.mean_abs_delta
+  } else if a.max_channel_delta != b.max_channel_delta {
+    a.max_channel_delta > b.max_channel_delta
+  } else {
+    a.changed_pixels > b.changed_pixels
+  }
+}
+
+fn push_top_worst(worst : Array[VideoFrameDiff], cand : VideoFrameDiff) -> Unit {
+  if worst.length() < 20 {
+    worst.push(cand)
+  } else {
+    let mut min_idx = 0
+    for i in 1..<worst.length() {
+      if diff_is_worse(worst[min_idx], worst[i]) {
+        min_idx = i
+      }
+    }
+    if diff_is_worse(cand, worst[min_idx]) {
+      worst[min_idx] = cand
+    } else {
+      return
+    }
+  }
+  // Keep descending order by error severity.
+  let n = worst.length()
+  for i in 1..<n {
+    let key = worst[i]
+    let mut j = i - 1
+    while j >= 0 && diff_is_worse(key, worst[j]) {
+      worst[j + 1] = worst[j]
+      j = j - 1
+    }
+    worst[j + 1] = key
+  }
+}
+
+/// Compare two videos frame-by-frame (enforcing matching dimensions and checking exact rational
+/// fps and per-frame PTS) and hash their raw compressed video packet payloads via SHA-256.
 pub fn diff_videos(
   _w : World,
   before_vid : String,
@@ -252,10 +296,17 @@ pub fn diff_videos(
   }
   let bs = find_primary_video_stream(b_info)?
   let a_st = find_primary_video_stream(a_info)?
+  let res_match = bs.width == a_st.width && bs.height == a_st.height
+  if !res_match {
+    return Err(
+      "video dimension mismatch: before=" + bs.width.to_string() + "x" + bs.height.to_string() +
+      " after=" + a_st.width.to_string() + "x" + a_st.height.to_string(),
+    )
+  }
+  let fps_match = fps_exact_eq(bs.fps_num, bs.fps_den, a_st.fps_num, a_st.fps_den)
   let b_hash = hash_video_packets_sha256(before_vid, bs.index)?
   let a_hash = hash_video_packets_sha256(after_vid, a_st.index)?
   let packets_identical = b_hash == a_hash
-  let res_match = bs.width == a_st.width && bs.height == a_st.height
 
   let ro = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: true, audio: false }
   let rb = match ffmpeg::Reader::open(before_vid, ro) {
@@ -272,11 +323,22 @@ pub fn diff_videos(
   let mut global_max = 0
   let mut sum_mean = 0.0
   let mut compared = 0
+  let mut pts_match = true
+  let mut prev_b_pts = 0L
+  let mut prev_a_pts = 0L
+  let mut have_prev_pts = false
+  let mut err_msg = ""
   let worst : Array[VideoFrameDiff] = []
 
   while true {
-    let fb = loop_next_video_frame(rb)?
-    let fa = loop_next_video_frame(ra)?
+    let fb = match loop_next_video_frame(rb) {
+      Ok(v) => v
+      Err(e) => { err_msg = e; break }
+    }
+    let fa = match loop_next_video_frame(ra) {
+      Ok(v) => v
+      Err(e) => { err_msg = e; break }
+    }
     match (fb, fa) {
       (None, None) => break
       (Some(_), None) => b_frames = b_frames + 1
@@ -285,43 +347,58 @@ pub fn diff_videos(
         let f_idx = b_frames
         b_frames = b_frames + 1
         a_frames = a_frames + 1
-        if res_match && vb.width == va.width && vb.height == va.height {
-          let px = vb.width * vb.height
-          let mut f_changed = 0
-          let mut f_max = 0
-          let mut f_sum = 0L
-          for p in 0..<px {
-            let off = p * 4
-            let dr = iabs((va.rgba[off].to_int() & 0xFF) - (vb.rgba[off].to_int() & 0xFF))
-            let dg = iabs((va.rgba[off + 1].to_int() & 0xFF) - (vb.rgba[off + 1].to_int() & 0xFF))
-            let db = iabs((va.rgba[off + 2].to_int() & 0xFF) - (vb.rgba[off + 2].to_int() & 0xFF))
-            let da = iabs((va.rgba[off + 3].to_int() & 0xFF) - (vb.rgba[off + 3].to_int() & 0xFF))
-            let mx = imax(imax(dr, dg), imax(db, da))
-            f_sum = f_sum + (dr + dg + db + da).to_int64()
-            if mx > 0 {
-              f_changed = f_changed + 1
-              if mx > f_max { f_max = mx }
-            }
+        if vb.width != va.width || vb.height != va.height ||
+           vb.width != bs.width || vb.height != bs.height {
+          err_msg = "decoded frame dimension mismatch at frame " + f_idx.to_string()
+          break
+        }
+        if vb.pts_us != va.pts_us {
+          pts_match = false
+        }
+        if have_prev_pts {
+          if vb.pts_us - prev_b_pts != va.pts_us - prev_a_pts {
+            pts_match = false
           }
-          let f_mean = if px > 0 { f_sum.to_double() / (px.to_int64() * 4L).to_double() } else { 0.0 }
-          sum_mean = sum_mean + f_mean
-          compared = compared + 1
-          if f_changed > 0 {
-            changed_frames = changed_frames + 1
-            if f_max > global_max { global_max = f_max }
-            if worst.length() < 20 {
-              worst.push(VideoFrameDiff::{ frame: f_idx, changed_pixels: f_changed, max_channel_delta: f_max, mean_abs_delta: f_mean })
-            }
+        }
+        prev_b_pts = vb.pts_us
+        prev_a_pts = va.pts_us
+        have_prev_pts = true
+        let px = vb.width * vb.height
+        let mut f_changed = 0
+        let mut f_max = 0
+        let mut f_sum = 0L
+        for p in 0..<px {
+          let off = p * 4
+          let dr = iabs((va.rgba[off].to_int() & 0xFF) - (vb.rgba[off].to_int() & 0xFF))
+          let dg = iabs((va.rgba[off + 1].to_int() & 0xFF) - (vb.rgba[off + 1].to_int() & 0xFF))
+          let db = iabs((va.rgba[off + 2].to_int() & 0xFF) - (vb.rgba[off + 2].to_int() & 0xFF))
+          let da = iabs((va.rgba[off + 3].to_int() & 0xFF) - (vb.rgba[off + 3].to_int() & 0xFF))
+          let mx = imax(imax(dr, dg), imax(db, da))
+          f_sum = f_sum + (dr + dg + db + da).to_int64()
+          if mx > 0 {
+            f_changed = f_changed + 1
+            if mx > f_max { f_max = mx }
           }
+        }
+        let f_mean = if px > 0 { f_sum.to_double() / (px.to_int64() * 4L).to_double() } else { 0.0 }
+        sum_mean = sum_mean + f_mean
+        compared = compared + 1
+        if f_changed > 0 {
+          changed_frames = changed_frames + 1
+          if f_max > global_max { global_max = f_max }
+          push_top_worst(worst, VideoFrameDiff::{ frame: f_idx, changed_pixels: f_changed, max_channel_delta: f_max, mean_abs_delta: f_mean })
         }
       }
     }
   }
   let _ = rb.close()
   let _ = ra.close()
+  if !err_msg.is_empty() {
+    return Err(err_msg)
+  }
   let count_match = b_frames == a_frames
   let mean_abs = if compared > 0 { sum_mean / compared.to_double() } else { 0.0 }
-  let frames_identical = res_match && count_match && changed_frames == 0
+  let frames_identical = res_match && fps_match && pts_match && count_match && changed_frames == 0
   Ok(VideoDiffReport::{
     before_path: before_vid,
     after_path: after_vid,
@@ -332,6 +409,8 @@ pub fn diff_videos(
     after_width: a_st.width,
     after_height: a_st.height,
     resolution_match: res_match,
+    fps_match,
+    pts_match,
     frame_count_match: count_match,
     changed_frames,
     max_channel_delta: global_max,
@@ -391,18 +470,19 @@ pub fn build_ab_lab_video(
       " after=" + a_st.width.to_string() + "x" + a_st.height.to_string(),
     )
   }
-  let b_fps = if bs.fps_num > 0 && bs.fps_den > 0 { bs.fps_num.to_double() / bs.fps_den.to_double() } else { 0.0 }
-  let a_fps = if a_st.fps_num > 0 && a_st.fps_den > 0 { a_st.fps_num.to_double() / a_st.fps_den.to_double() } else { 0.0 }
-  if b_fps <= 0.0 || a_fps <= 0.0 || (b_fps - a_fps).abs() > 0.01 {
-    return Err("lab video frame rates must match: before=" + fmt_fixed(b_fps, 3) + " after=" + fmt_fixed(a_fps, 3))
+  if !fps_exact_eq(bs.fps_num, bs.fps_den, a_st.fps_num, a_st.fps_den) {
+    return Err(
+      "lab video frame rates must match exactly: before=" +
+      bs.fps_num.to_string() + "/" + bs.fps_den.to_string() +
+      " after=" + a_st.fps_num.to_string() + "/" + a_st.fps_den.to_string(),
+    )
   }
   let vw = bs.width
   let vh = bs.height
   if (vh & 1) != 0 {
     return Err("lab video height must be even for yuv420p encoding, got " + vh.to_string())
   }
-  let out_w = vw * 2
-  let out_h = vh
+  let (out_w, out_h) = check_canvas_budget_i64(vw.to_int64() * 2L, vh.to_int64(), "lab output")?
   ensure_parent_dir(w, out_mp4)?
   let tmp_dir = film_encode::make_temp_dir_in(w, parent_dir(out_mp4), "fv-lab")?
   let tmp_out = tmp_dir + "/lab.mp4"
@@ -427,6 +507,9 @@ pub fn build_ab_lab_video(
   let row_bytes = vw * 4
   let mut count = 0
   let mut err_msg = ""
+  let mut prev_b_pts = 0L
+  let mut prev_a_pts = 0L
+  let mut have_prev_pts = false
   while true {
     let fb = match loop_next_video_frame(rb) {
       Ok(v) => v
@@ -443,6 +526,25 @@ pub fn build_ab_lab_video(
         break
       }
       (Some(vb), Some(va)) => {
+        if vb.width != vw || vb.height != vh || va.width != vw || va.height != vh {
+          err_msg = "lab decoded frame dimensions changed at frame " + count.to_string()
+          break
+        }
+        if vb.pts_us != va.pts_us {
+          err_msg = "lab video PTS mismatch at frame " + count.to_string() +
+            ": before=" + vb.pts_us.to_string() + "us after=" + va.pts_us.to_string() + "us"
+          break
+        }
+        if have_prev_pts {
+          if !check_cfr_interval_ok(prev_b_pts, vb.pts_us, bs.fps_num, bs.fps_den) ||
+             !check_cfr_interval_ok(prev_a_pts, va.pts_us, a_st.fps_num, a_st.fps_den) {
+            err_msg = "lab video requires constant frame rate timeline (VFR or PTS gap at frame " + count.to_string() + ")"
+            break
+          }
+        }
+        prev_b_pts = vb.pts_us
+        prev_a_pts = va.pts_us
+        have_prev_pts = true
         for y in 0..<out_h {
           let src_row = y * row_bytes
           let dst_l = y * out_w * 4

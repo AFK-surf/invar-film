@@ -4,6 +4,7 @@ import "film_core"
 import "film_host"
 import "signals"
 import "ui"
+import "ui_svg"
 import "view"
 
 pub struct VerifyIssue {
@@ -242,14 +243,19 @@ fn sort_frames(arr : Array[Int]) -> Array[Int] {
 }
 
 pub fn default_sample_frames(spec : film_host::FilmSpec) -> Array[Int] {
-  let total = spec.total_frames()
+  let total = match film_core::checked_total_frames(spec.duration_ns, spec.fps_num, spec.fps_den) {
+    Ok(t) => t
+    Err(_) => return []
+  }
   if total <= 0 {
-    return [0]
+    return []
   }
   let last = total - 1
   let clamp_f = fn(t_ns : Int64) -> Int {
-    let f = film_core::frame_index_at(t_ns, spec.fps_num, spec.fps_den)
-    if f < 0 { 0 } else if f > last { last } else { f }
+    match film_core::checked_frame_index_at(t_ns, spec.fps_num, spec.fps_den) {
+      Ok(f) => if f < 0 { 0 } else if f > last { last } else { f }
+      Err(_) => if t_ns < 0L { 0 } else { last }
+    }
   }
   let raw : Array[Int] = [0]
   for c in spec.grid.cues {
@@ -270,22 +276,37 @@ pub fn default_sample_frames(spec : film_host::FilmSpec) -> Array[Int] {
 fn check_spec_invariants(
   spec : film_host::FilmSpec,
   issues : Array[VerifyIssue],
-) -> Unit {
+) -> (Bool, Int) {
+  let mut geom_ok = true
   let fail = fn(code : String, msg : String) {
     issues.push(VerifyIssue::{ code, severity: "fail", frame: -1, node_id: "spec", message: msg })
   }
   if !film_core::is_finite(spec.width) || spec.width <= 0.0 ||
      !film_core::is_finite(spec.height) || spec.height <= 0.0 {
     fail("spec_dims", "width and height must be finite and positive")
+    geom_ok = false
   }
   if !film_core::is_finite(spec.scale) || spec.scale <= 0.0 {
     fail("spec_scale", "scale must be finite and positive")
+    geom_ok = false
   }
   if spec.fps_num <= 0 || spec.fps_den <= 0 {
     fail("spec_fps", "fps_num and fps_den must be positive")
+    geom_ok = false
   }
   if spec.duration_ns <= 0L {
     fail("spec_duration", "duration_ns must be positive")
+    geom_ok = false
+  }
+  let mut total = 0
+  if geom_ok {
+    match validate_spec_geometry(spec) {
+      Ok((_, _, t)) => total = t
+      Err(e) => {
+        fail("spec_geometry", e)
+        geom_ok = false
+      }
+    }
   }
   if !film_core::is_finite(spec.clear_r) || spec.clear_r < 0.0 || spec.clear_r > 1.0 ||
      !film_core::is_finite(spec.clear_g) || spec.clear_g < 0.0 || spec.clear_g > 1.0 ||
@@ -334,21 +355,29 @@ fn check_spec_invariants(
     }
     prev_hold = hw.start_ns
   }
+  (geom_ok, total)
 }
 
 fn build_cpu_drawn(
   spec : film_host::FilmSpec,
   params : film_core::ParamValues,
   t_ns : Int64,
-) -> Array[(view::Drawn, Int, Bool)] {
+) -> Result[(Array[(view::Drawn, Int, Bool)], Array[Int]), String] {
   let time_sig = signals::signal(t_ns)
+  let font_err : signals::Ref[Option[String]] = signals::ref_new(None)
   let builder = fn(root : view::View) {
     let _ = root.w(spec.width).h(spec.height)
-    let build = spec.build
-    build(root, time_sig.get(), params)
+    root.pick(
+      fn() { time_sig.get() },
+      fn(slot : view::View, cur_t : Int64) {
+        let _ = slot.w(spec.width).h(spec.height)
+        (spec.build)(slot, cur_t, params)
+      },
+      at_once=true,
+    )
   }
-  // Pure CPU Tester run (never calls host::init_offscreen), with strict invariant aborts off
-  // so verify_film can collect and return all faults cleanly in VerifyReport.
+  // Pure CPU Tester run mirroring `capture.pion`'s CPU setup (never calls host::init_offscreen),
+  // with strict invariant aborts off so verify_film collects all faults cleanly in VerifyReport.
   let t = ui::Tester::tree(
     builder,
     w=spec.width,
@@ -368,30 +397,75 @@ fn build_cpu_drawn(
     effect_in_view_held=false,
     words_beside_held=false,
     fanout_limit=0,
+    begun=fn() {
+      ui_svg::enable()
+      match spec.install_fonts {
+        Some(f) => match f() {
+          Ok(()) => ()
+          Err(e) => { font_err.v = Some(e) }
+        }
+        None => ()
+      }
+      if font_err.v.is_none() {
+        match check_required_glyphs(spec.required_glyphs) {
+          Ok(()) => ()
+          Err(e) => { font_err.v = Some(e) }
+        }
+      }
+    },
   )
   let drawn = match ui::view_tree() {
     Some(tr) => tr.drawn_held()
     None => []
   }
-  t.dispose()
-  drawn
+  t.dispose(keep_glyph_atlas=false)
+  match font_err.v {
+    Some(e) => return Err("font setup failed: " + e)
+    None => ()
+  }
+  // `drawn_held().1` is `parent_idx` (index in `drawn`, or `-1` for root), NOT depth.
+  let depths : Array[Int] = []
+  for i in 0..<drawn.length() {
+    let (_, parent_idx, _) = drawn[i]
+    let d = if parent_idx >= 0 && parent_idx < i { depths[parent_idx] + 1 } else { 0 }
+    depths.push(d)
+  }
+  Ok((drawn, depths))
 }
 
-fn clear_rgba_u32(spec : film_host::FilmSpec) -> Int64 {
-  let to_u8 = fn(v : Double) -> Int {
-    let c = if v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v }
-    (c * 255.0 + 0.5).to_int()
+fn is_ancestor_in_drawn(
+  drawn : Array[(view::Drawn, Int, Bool)],
+  anc_idx : Int,
+  desc_idx : Int,
+) -> Bool {
+  let mut p = drawn[desc_idx].1
+  while p >= 0 && p < drawn.length() {
+    if p == anc_idx {
+      return true
+    }
+    let next = drawn[p].1
+    if next == p {
+      break
+    }
+    p = next
   }
-  film_core::pack_rgba8(to_u8(spec.clear_r), to_u8(spec.clear_g), to_u8(spec.clear_b), 255)
+  false
 }
 
-fn blend_fg_over_bg(fg : Int64, bg : Int64) -> Int64 {
-  let (fr, fg_g, fb, fa) = film_core::unpack_rgba8(fg)
-  if fa >= 255 {
-    return fg
+fn clamp01_d(x : Double) -> Double {
+  if x <= 0.0 { 0.0 } else if x >= 1.0 { 1.0 } else { x }
+}
+
+fn src_over_rgba_alpha(fg : Int64, eff_alpha : Double, bg : Int64) -> Int64 {
+  let a = clamp01_d(eff_alpha)
+  if a <= 0.0 {
+    return bg
   }
+  if a >= 0.999999 {
+    return fg | 0xFFL
+  }
+  let (fr, fg_g, fb, _) = film_core::unpack_rgba8(fg)
   let (br, bg_g, bb, _) = film_core::unpack_rgba8(bg)
-  let a = fa.to_double() / 255.0
   let inv = 1.0 - a
   film_core::pack_rgba8(
     (fr.to_double() * a + br.to_double() * inv + 0.5).to_int(),
@@ -401,25 +475,41 @@ fn blend_fg_over_bg(fg : Int64, bg : Int64) -> Int64 {
   )
 }
 
+fn clear_rgba_u32(spec : film_host::FilmSpec) -> Int64 {
+  let to_u8 = fn(v : Double) -> Int {
+    let c = clamp01_d(v)
+    (c * 255.0 + 0.5).to_int()
+  }
+  film_core::pack_rgba8(to_u8(spec.clear_r), to_u8(spec.clear_g), to_u8(spec.clear_b), 255)
+}
+
+fn blend_fg_over_bg(fg : Int64, bg : Int64, node_alpha : Double) -> Int64 {
+  let fa = (fg & 0xFFL).to_double() / 255.0
+  src_over_rgba_alpha(fg, fa * clamp01_d(node_alpha), bg)
+}
+
 fn effective_bg_at(
   drawn : Array[(view::Drawn, Int, Bool)],
   idx : Int,
   fallback_bg : Int64,
 ) -> Int64 {
   let (node, _, _) = drawn[idx]
-  if (node.ground & 0xFFL) >= 240L {
-    return node.ground | 0xFFL
-  }
   let cx = node.x + node.w * 0.5
   let cy = node.y + node.h * 0.5
   let mut bg = fallback_bg
   for j in 0..<idx {
     let (cand, _, _) = drawn[j]
-    if cand.alpha > 0.9 && (cand.ground & 0xFFL) >= 240L && cand.w > 0.0 && cand.h > 0.0 {
+    let ga = (cand.ground & 0xFFL).to_double() / 255.0
+    let eff_a = ga * clamp01_d(cand.alpha)
+    if eff_a > 0.001 && cand.w > 0.0 && cand.h > 0.0 {
       if cx >= cand.x && cx <= cand.x + cand.w && cy >= cand.y && cy <= cand.y + cand.h {
-        bg = cand.ground | 0xFFL
+        bg = src_over_rgba_alpha(cand.ground, eff_a, bg)
       }
     }
+  }
+  let own_a = ((node.ground & 0xFFL).to_double() / 255.0) * clamp01_d(node.alpha)
+  if own_a > 0.001 {
+    bg = src_over_rgba_alpha(node.ground, own_a, bg)
   }
   bg
 }
@@ -432,23 +522,27 @@ fn rects_overlap(a : view::Drawn, b : view::Drawn, min_px : Double) -> Bool {
   ox > min_px && oy > min_px
 }
 
-fn rect_contains(outer : view::Drawn, inner : view::Drawn) -> Bool {
-  inner.x >= outer.x - 0.5 &&
-  inner.y >= outer.y - 0.5 &&
-  inner.x + inner.w <= outer.x + outer.w + 0.5 &&
-  inner.y + inner.h <= outer.y + outer.h + 0.5
-}
-
-/// Zero-GPU CPU preflight verification: spec invariants, canvas bounds, zero-size collapse,
-/// same-layer text/card overlap, and WCAG AA contrast ratio.
+/// Zero-GPU CPU preflight verification: spec invariants, font/glyph setup, canvas bounds,
+/// zero-size collapse, same-layer text/card overlap (true parent-chain exemption), and strict
+/// src_over-composited WCAG AA contrast ratio.
 pub fn verify_film(
   spec : film_host::FilmSpec,
   params : film_core::ParamValues,
   sample_frames : Array[Int] = [],
 ) -> VerifyReport {
   let issues : Array[VerifyIssue] = []
-  check_spec_invariants(spec, issues)
-  let total = spec.total_frames()
+  let (geom_ok, total) = check_spec_invariants(spec, issues)
+  if !geom_ok || total <= 0 {
+    return VerifyReport::{
+      ok: false,
+      spec_id: spec.id,
+      width: if film_core::is_finite(spec.width) { spec.width } else { 0.0 },
+      height: if film_core::is_finite(spec.height) { spec.height } else { 0.0 },
+      total_frames: 0,
+      checked_frames: [],
+      issues,
+    }
+  }
   let frames = if sample_frames.length() > 0 {
     sort_frames(sample_frames)
   } else {
@@ -459,7 +553,7 @@ pub fn verify_film(
   let checked : Array[Int] = []
 
   for f in frames {
-    if total > 0 && (f < 0 || f >= total) {
+    if f < 0 || f >= total {
       issues.push(VerifyIssue::{
         code: "frame_out_of_range",
         severity: "fail",
@@ -469,21 +563,43 @@ pub fn verify_film(
       })
       continue
     }
-    checked.push(f)
-    if spec.width <= 0.0 || spec.height <= 0.0 || spec.fps_num <= 0 || spec.fps_den <= 0 {
-      continue
+    let t_ns = match film_core::checked_frame_time_ns(f, spec.fps_num, spec.fps_den) {
+      Ok(ns) => ns
+      Err(e) => {
+        issues.push(VerifyIssue::{
+          code: "frame_time_overflow",
+          severity: "fail",
+          frame: f,
+          node_id: "spec",
+          message: e,
+        })
+        continue
+      }
     }
-    let t_ns = film_core::frame_time_ns(f, spec.fps_num, spec.fps_den)
-    let drawn = build_cpu_drawn(spec, params, t_ns)
-    let visible_text : Array[(view::Drawn, Int)] = []
-    let visible_cards : Array[(view::Drawn, Int)] = []
+    checked.push(f)
+    let (drawn, depths) = match build_cpu_drawn(spec, params, t_ns) {
+      Ok(pair) => pair
+      Err(e) => {
+        issues.push(VerifyIssue::{
+          code: "font_setup",
+          severity: "fail",
+          frame: f,
+          node_id: "spec",
+          message: e,
+        })
+        continue
+      }
+    }
+    let visible_text : Array[(view::Drawn, Int, Int)] = []
+    let visible_cards : Array[(view::Drawn, Int, Int)] = []
 
     for i in 0..<drawn.length() {
-      let (d, depth, _) = drawn[i]
+      let (d, _, _) = drawn[i]
+      let depth = depths[i]
       if d.alpha <= 0.001 { continue }
       let nid = node_id_str(d.id)
       let payload = has_visible_payload(d)
-      let is_root = depth == 0 && d.x.abs() <= eps && d.y.abs() <= eps &&
+      let is_root = depth <= 1 && d.words.is_empty() && d.x.abs() <= eps && d.y.abs() <= eps &&
         (d.w - spec.width).abs() <= eps && (d.h - spec.height).abs() <= eps
 
       if payload && (d.w <= 0.0 || d.h <= 0.0) {
@@ -510,16 +626,16 @@ pub fn verify_film(
         }
       }
       if !d.words.is_empty() && d.w > 0.0 && d.h > 0.0 {
-        visible_text.push((d, depth))
+        visible_text.push((d, i, depth))
         if (d.ink & 0xFFL) > 0L {
           let bg = effective_bg_at(drawn, i, bg_clear)
-          let fg = blend_fg_over_bg(d.ink, bg)
+          let fg = blend_fg_over_bg(d.ink, bg, d.alpha)
           let ratio = ui::contrast_ratio(fg, bg)
           let sz = d.words_look.size
           let wt = d.words_look.weight
           let is_large = sz >= 24.0 || (sz >= 18.66 && wt >= 700)
           let min_ratio = if is_large { 3.0 } else { 4.5 }
-          if ratio + 0.01 < min_ratio {
+          if ratio < min_ratio {
             issues.push(VerifyIssue::{
               code: "contrast_aa",
               severity: "fail",
@@ -531,16 +647,16 @@ pub fn verify_film(
           }
         }
       } else if (d.ground & 0xFFL) >= 240L && d.w >= 24.0 && d.h >= 24.0 && !is_root && d.shapes.length() == 0 && d.lines.length() == 0 {
-        visible_cards.push((d, depth))
+        visible_cards.push((d, i, depth))
       }
     }
 
-    // Same-layer text-vs-text overlap check.
+    // Same-layer text-vs-text overlap check (exempt only true ancestor/descendant pairs).
     for i in 0..<visible_text.length() {
-      let (a, da) = visible_text[i]
+      let (a, ia, da) = visible_text[i]
       for j in (i + 1)..<visible_text.length() {
-        let (b, db) = visible_text[j]
-        if da == db && rects_overlap(a, b, 1.0) {
+        let (b, ib, db) = visible_text[j]
+        if da == db && !is_ancestor_in_drawn(drawn, ia, ib) && !is_ancestor_in_drawn(drawn, ib, ia) && rects_overlap(a, b, 1.0) {
           issues.push(VerifyIssue::{
             code: "text_overlap",
             severity: "fail",
@@ -552,12 +668,12 @@ pub fn verify_film(
       }
     }
 
-    // Same-layer distinct opaque card overlap check (skip parent/child containment).
+    // Same-layer distinct opaque card overlap check (exempt only true ancestor/descendant pairs).
     for i in 0..<visible_cards.length() {
-      let (a, da) = visible_cards[i]
+      let (a, ia, da) = visible_cards[i]
       for j in (i + 1)..<visible_cards.length() {
-        let (b, db) = visible_cards[j]
-        if da == db && !rect_contains(a, b) && !rect_contains(b, a) && rects_overlap(a, b, 1.0) {
+        let (b, ib, db) = visible_cards[j]
+        if da == db && !is_ancestor_in_drawn(drawn, ia, ib) && !is_ancestor_in_drawn(drawn, ib, ia) && rects_overlap(a, b, 1.0) {
           issues.push(VerifyIssue::{
             code: "card_overlap",
             severity: "fail",
@@ -594,19 +710,19 @@ pub fn inspect_layout(
   params : film_core::ParamValues,
   frame_idx : Int,
 ) -> Result[LayoutDump, String] {
-  let total = spec.total_frames()
-  if frame_idx < 0 || (total > 0 && frame_idx >= total) {
+  let (_, _, total) = validate_spec_geometry(spec)?
+  if frame_idx < 0 || frame_idx >= total {
     return Err("frame index " + frame_idx.to_string() + " out of range [0, " + (total - 1).to_string() + "]")
   }
-  let t_ns = film_core::frame_time_ns(frame_idx, spec.fps_num, spec.fps_den)
-  let drawn = build_cpu_drawn(spec, params, t_ns)
+  let t_ns = film_core::checked_frame_time_ns(frame_idx, spec.fps_num, spec.fps_den)?
+  let (drawn, depths) = build_cpu_drawn(spec, params, t_ns)?
   let nodes : Array[LayoutNode] = []
-  for pair in drawn {
-    let (d, depth, _) = pair
+  for i in 0..<drawn.length() {
+    let (d, _, _) = drawn[i]
     if d.alpha <= 0.001 { continue }
     nodes.push(LayoutNode::{
       id: node_id_str(d.id),
-      depth,
+      depth: depths[i],
       x: d.x,
       y: d.y,
       w: d.w,

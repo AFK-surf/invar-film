@@ -8,6 +8,8 @@ import "film_encode"
 import "film_host"
 import "fs"
 import "json"
+import "ui"
+import "view"
 
 pub struct ProofReport {
   pub spec_id : String
@@ -51,15 +53,31 @@ fn proof_sample_frames(total : Int) -> Array[Int] {
   }
 }
 
+fn cold_reset_ui_caches() -> Unit {
+  let t = ui::Tester::tree(
+    fn(root : view::View) { let _ = root.w(1.0).h(1.0) },
+    w=1.0,
+    h=1.0,
+    scale=1.0,
+    keep_glyph_atlas=false,
+    keep_shape_cache=false,
+    keep_app_fonts=false,
+  )
+  t.dispose(keep_glyph_atlas=false)
+  ui::reset_glyph_atlas()
+  ui::images_reset()
+}
+
 fn run_proof_pass(
   spec : film_host::FilmSpec,
   params : film_core::ParamValues,
   frames : Array[Int],
 ) -> Result[(Array[String], String, String), String] {
+  cold_reset_ui_caches()
   let hashes : Array[String] = []
   let combined = Sha256::new()
   for f in frames {
-    let t_ns = film_core::frame_time_ns(f, spec.fps_num, spec.fps_den)
+    let t_ns = film_core::checked_frame_time_ns(f, spec.fps_num, spec.fps_den)?
     let rgba = film_host::render_still_rgba(spec, t_ns, params)?
     let h = sha256_bytes(rgba)
     hashes.push(h)
@@ -67,8 +85,9 @@ fn run_proof_pass(
   }
   let audio_hash = match spec.audio {
     Some(gen) => {
-      let buf = gen(params)
-      let wav = buf.try_to_wav_bytes()?
+      let raw_buf = gen(params)
+      let mr = film_audio::try_master_loudness(raw_buf, target_lufs=-16.0, ceiling_dbtp=-1.5)?
+      let wav = mr.buffer.try_to_wav_bytes()?
       let h = sha256_bytes(wav)
       combined.update(h.to_bytes())
       h
@@ -78,7 +97,8 @@ fn run_proof_pass(
   Ok((hashes, audio_hash, combined.finish_hex()))
 }
 
-/// Render sample frames and optional audio twice from cold state and verify identical SHA-256 hashes.
+/// Render sample frames and mastered optional audio twice from cold state (resetting glyph atlas,
+/// shape cache, image cache, and app fonts between passes) and verify identical SHA-256 hashes.
 pub fn generate_proof_receipt(
   w : World,
   spec : film_host::FilmSpec,
@@ -87,7 +107,7 @@ pub fn generate_proof_receipt(
   protected_inputs : Array[String] = [],
 ) -> Result[ProofReport, String] {
   film_encode::check_no_path_collisions(w, protected_inputs, [out_json])?
-  let total = spec.total_frames()
+  let (pw, ph, total) = validate_spec_geometry(spec)?
   let frames = proof_sample_frames(total)
   let (h1, a1, c1) = run_proof_pass(spec, params, frames)?
   let (h2, a2, c2) = run_proof_pass(spec, params, frames)?
@@ -109,8 +129,8 @@ pub fn generate_proof_receipt(
   let rep = ProofReport::{
     spec_id: spec.id,
     out_json,
-    width: spec.pixel_width(),
-    height: spec.pixel_height(),
+    width: pw,
+    height: ph,
     fps_num: spec.fps_num,
     fps_den: spec.fps_den,
     total_frames: total,
@@ -278,6 +298,23 @@ fn j_str(v : json::JsonValue, ctx : String) -> Result[String, String] {
   }
 }
 
+let max_project_ms : Double = 86400000.0 // 24 hours
+
+fn j_num_bounded(v : json::JsonValue, ctx : String, lo : Double, hi : Double) -> Result[Double, String] {
+  let d = j_num(v, ctx)?
+  if d < lo || d > hi {
+    return Err(ctx + " out of range [" + fmt_fixed(lo, 1) + ", " + fmt_fixed(hi, 1) + "]")
+  }
+  Ok(d)
+}
+
+fn j_i64(v : json::JsonValue, ctx : String) -> Result[Int64, String] {
+  match v {
+    JInt(i) => Ok(i)
+    _ => Err(ctx + " must be an integer")
+  }
+}
+
 fn parse_project_json(base_dir : String, text : String) -> Result[(Array[ClipSpec], Array[AudioTrackSpec]), String] {
   let root = json::parse(text)?
   let fields = match root {
@@ -303,15 +340,12 @@ fn parse_project_json(base_dir : String, text : String) -> Result[(Array[ClipSpe
     }
     let path = join_path(base_dir, raw_path)
     let trim_start_ms = match j_get(cf, "trim_start_ms") {
-      Some(v) => j_num(v, "clips[" + i.to_string() + "].trim_start_ms")?
+      Some(v) => j_num_bounded(v, "clips[" + i.to_string() + "].trim_start_ms", 0.0, max_project_ms)?
       None => 0.0
-    }
-    if trim_start_ms < 0.0 {
-      return Err("clips[" + i.to_string() + "].trim_start_ms must be >= 0")
     }
     let trim_end_ms = match j_get(cf, "trim_end_ms") {
       Some(v) => {
-        let e = j_num(v, "clips[" + i.to_string() + "].trim_end_ms")?
+        let e = j_num_bounded(v, "clips[" + i.to_string() + "].trim_end_ms", 0.0, max_project_ms)?
         if e <= trim_start_ms {
           return Err("clips[" + i.to_string() + "].trim_end_ms must be > trim_start_ms")
         }
@@ -336,7 +370,7 @@ fn parse_project_json(base_dir : String, text : String) -> Result[(Array[ClipSpe
           crossfade_ms = 0.0
         } else if kind == "crossfade" {
           let dur = match j_get(tf, "duration_ms") {
-            Some(v) => j_num(v, "transition.duration_ms")?
+            Some(v) => j_num_bounded(v, "transition.duration_ms", 0.0, max_project_ms)?
             None => return Err("crossfade transition missing 'duration_ms'")
           }
           if dur <= 0.0 {
@@ -366,17 +400,22 @@ fn parse_project_json(base_dir : String, text : String) -> Result[(Array[ClipSpe
           None => return Err("audio_tracks[" + i.to_string() + "] missing 'wav'")
         }
         let offset_ms = match j_get(af, "offset_ms") {
-          Some(v) => j_num(v, "audio_tracks[" + i.to_string() + "].offset_ms")?
+          Some(v) => j_num_bounded(v, "audio_tracks[" + i.to_string() + "].offset_ms", -max_project_ms, max_project_ms)?
           None => 0.0
         }
         let gain_db = match j_get(af, "gain_db") {
-          Some(v) => j_num(v, "audio_tracks[" + i.to_string() + "].gain_db")?
+          Some(v) => j_num_bounded(v, "audio_tracks[" + i.to_string() + "].gain_db", -120.0, 120.0)?
           None => 0.0
         }
         let duck_by_track = match j_get(af, "duck_by_track") {
           None | Some(JNull) => -1
-          Some(JInt(k)) => k.to_int()
-          Some(_) => return Err("audio_tracks[" + i.to_string() + "].duck_by_track must be an integer index")
+          Some(v) => {
+            let k_i64 = j_i64(v, "audio_tracks[" + i.to_string() + "].duck_by_track")?
+            if k_i64 < -1L || k_i64 > max_i32_i64 {
+              return Err("audio_tracks[" + i.to_string() + "].duck_by_track out of Int32 range: " + k_i64.to_string())
+            }
+            k_i64.to_int()
+          }
         }
         audio_tracks.push(AudioTrackSpec::{ wav: join_path(base_dir, raw_wav), offset_ms, gain_db, duck_by_track })
       }
@@ -392,43 +431,41 @@ fn parse_project_json(base_dir : String, text : String) -> Result[(Array[ClipSpe
   Ok((clips, audio_tracks))
 }
 
-fn decode_trimmed_clip_frames(
-  spec : ClipSpec,
-  fps : Double,
-) -> Result[Array[Bytes], String] {
-  let ro = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: true, audio: false }
-  let reader = match ffmpeg::Reader::open(spec.path, ro) {
+fn count_clip_packets(path : String, stream_idx : Int) -> Result[Int, String] {
+  let pr = match ffmpeg::PacketReader::open(ffmpeg::Source::File(path), stream=Some(stream_idx), data=false) {
     Ok(r) => r
-    Err(e) => return Err("failed to open clip '" + spec.path + "': " + e.message())
+    Err(e) => return Err("failed to open packet reader for '" + path + "': " + e.message())
   }
-  let start_frame = (spec.trim_start_ms * fps / 1000.0 + 0.5).to_int()
-  let end_frame = match spec.trim_end_ms {
-    Some(ems) => (ems * fps / 1000.0 + 0.5).to_int()
-    None => 2147483647
-  }
-  let out : Array[Bytes] = []
-  let mut idx = 0
-  while idx < end_frame {
-    match reader.read_frame() {
-      Ok(Some(ffmpeg::Frame::Video(vf))) => {
-        if idx >= start_frame {
-          out.push(vf.rgba)
+  let mut count = 0L
+  while true {
+    match pr.next() {
+      Ok(Some(_)) => {
+        count = count + 1L
+        if count > max_i32_i64 {
+          let _ = pr.close()
+          return Err("clip packet count exceeds Int32 limit: " + path)
         }
-        idx = idx + 1
       }
-      Ok(Some(_)) => ()
       Ok(None) => break
       Err(e) => {
-        let _ = reader.close()
-        return Err("failed to decode clip '" + spec.path + "': " + e.message())
+        let _ = pr.close()
+        return Err("packet scan failed for '" + path + "': " + e.message())
       }
     }
   }
-  let _ = reader.close()
-  if out.length() == 0 {
-    return Err("clip '" + spec.path + "' produced zero frames after trimming")
+  let _ = pr.close()
+  Ok(count.to_int())
+}
+
+fn frames_of_ms_checked(ms : Double, fps_num : Int, fps_den : Int, ctx : String) -> Result[Int, String] {
+  if !film_core::is_finite(ms) || ms < 0.0 || ms > max_project_ms {
+    return Err(ctx + " out of bounds")
   }
-  Ok(out)
+  let f_d = (ms * fps_num.to_double()) / (fps_den.to_double() * 1000.0) + 0.5
+  if !film_core::is_finite(f_d) || f_d < 0.0 || f_d > max_i32_i64.to_double() {
+    return Err(ctx + " frame count overflow")
+  }
+  Ok(f_d.to_int())
 }
 
 fn blend_linear_pair(
@@ -497,7 +534,8 @@ fn build_project_audio(
   Ok(Some((mastered.buffer, mastered.output_lufs, mastered.true_peak_dbtp)))
 }
 
-/// Render a multi-clip JSON project timeline with linear-light crossfades and mastered audio mix.
+/// Render a multi-clip JSON project timeline by streaming frames directly into `VideoWriter`
+/// (retaining only the active `crossfade_frames` tail buffer) with mastered audio mix.
 pub fn render_project_json(
   w : World,
   project_json_path : String,
@@ -515,57 +553,95 @@ pub fn render_project_json(
   for a in audio_tracks { inputs.push(a.wav) }
   film_encode::check_no_path_collisions(w, inputs, [out_path])?
 
-  // Validate stream metadata consistency across all clips.
+  // Validate stream metadata consistency and exact rational FPS across all clips,
+  // and preflight exact trimmed frame counts and non-overlapping crossfade lengths.
   let first_info = match ffmpeg::probe(clips[0].path) {
     Ok(mi) => mi
     Err(e) => return Err("failed to probe clip '" + clips[0].path + "': " + e.message())
   }
   let fs0 = find_primary_video_stream(first_info)?
+  if fs0.width <= 0 || fs0.height <= 0 || fs0.fps_num <= 0 || fs0.fps_den <= 0 {
+    return Err("clip '" + clips[0].path + "' has invalid video dimensions or frame rate")
+  }
   let width = fs0.width
   let height = fs0.height
-  let fps_num = if fs0.fps_num > 0 { fs0.fps_num } else { 30 }
-  let fps_den = if fs0.fps_den > 0 { fs0.fps_den } else { 1 }
-  let fps = fps_num.to_double() / fps_den.to_double()
+  let fps_num = fs0.fps_num
+  let fps_den = fs0.fps_den
+  let _ = check_canvas_budget_i64(width.to_int64(), height.to_int64(), "project frame")?
 
-  for i in 1..<clips.length() {
-    let info = match ffmpeg::probe(clips[i].path) {
-      Ok(mi) => mi
-      Err(e) => return Err("failed to probe clip '" + clips[i].path + "': " + e.message())
-    }
-    let st = find_primary_video_stream(info)?
-    if st.width != width || st.height != height {
-      return Err("project clip dimension mismatch in '" + clips[i].path + "'")
-    }
-    let cfps = if st.fps_num > 0 && st.fps_den > 0 { st.fps_num.to_double() / st.fps_den.to_double() } else { 0.0 }
-    if (cfps - fps).abs() > 0.01 {
-      return Err("project clip fps mismatch in '" + clips[i].path + "'")
-    }
-  }
+  let start_frames : Array[Int] = []
+  let end_frames : Array[Int] = []
+  let clip_lens : Array[Int] = []
+  let xfade_counts : Array[Int] = []
 
-  let srgb_lut = make_srgb_lin_lut()
-  let timeline : Array[Bytes] = []
   for i in 0..<clips.length() {
-    let frames = decode_trimmed_clip_frames(clips[i], fps)?
-    if i == 0 || clips[i].crossfade_ms <= 0.0 {
-      for fr in frames { timeline.push(fr) }
+    let st = if i == 0 {
+      fs0
     } else {
-      let mut xfade_n = (clips[i].crossfade_ms * fps / 1000.0 + 0.5).to_int()
-      if xfade_n < 1 { xfade_n = 1 }
-      if xfade_n > timeline.length() { xfade_n = timeline.length() }
-      if xfade_n > frames.length() { xfade_n = frames.length() }
-      let tail_start = timeline.length() - xfade_n
-      for k in 0..<xfade_n {
-        let alpha = (k + 1).to_double() / (xfade_n + 1).to_double()
-        timeline[tail_start + k] = blend_linear_pair(timeline[tail_start + k], frames[k], alpha, srgb_lut)
+      let info = match ffmpeg::probe(clips[i].path) {
+        Ok(mi) => mi
+        Err(e) => return Err("failed to probe clip '" + clips[i].path + "': " + e.message())
       }
-      for k in xfade_n..<frames.length() {
-        timeline.push(frames[k])
+      let s = find_primary_video_stream(info)?
+      if s.width != width || s.height != height {
+        return Err("project clip dimension mismatch in '" + clips[i].path + "'")
       }
+      if !fps_exact_eq(s.fps_num, s.fps_den, fps_num, fps_den) {
+        return Err(
+          "project clip fps mismatch in '" + clips[i].path + "': expected " +
+          fps_num.to_string() + "/" + fps_den.to_string() + ", got " +
+          s.fps_num.to_string() + "/" + s.fps_den.to_string(),
+        )
+      }
+      s
+    }
+    let pkt_count = count_clip_packets(clips[i].path, st.index)?
+    let sf = frames_of_ms_checked(clips[i].trim_start_ms, fps_num, fps_den, "trim_start_ms")?
+    let ef_raw = match clips[i].trim_end_ms {
+      Some(ems) => frames_of_ms_checked(ems, fps_num, fps_den, "trim_end_ms")?
+      None => pkt_count
+    }
+    let ef = if ef_raw > pkt_count { pkt_count } else { ef_raw }
+    if sf >= ef || ef <= 0 {
+      return Err("clip '" + clips[i].path + "' produced zero frames after trimming")
+    }
+    let clen = ef - sf
+    start_frames.push(sf)
+    end_frames.push(ef)
+    clip_lens.push(clen)
+    if i == 0 || clips[i].crossfade_ms <= 0.0 {
+      xfade_counts.push(0)
+    } else {
+      let raw_xf = frames_of_ms_checked(clips[i].crossfade_ms, fps_num, fps_den, "crossfade duration_ms")?
+      let xf = if raw_xf < 1 { 1 } else { raw_xf }
+      if xf > clip_lens[i - 1] || xf > clen {
+        return Err(
+          "crossfade (" + xf.to_string() + " frames) exceeds adjacent clip length at clip " + i.to_string(),
+        )
+      }
+      xfade_counts.push(xf)
     }
   }
 
-  let total_frames = timeline.length()
-  let dur_ns = film_core::frame_time_ns(total_frames, fps_num, fps_den)
+  let mut planned_total_i64 = clip_lens[0].to_int64()
+  for i in 0..<clips.length() {
+    let incoming = xfade_counts[i]
+    let outgoing = if i + 1 < clips.length() { xfade_counts[i + 1] } else { 0 }
+    if incoming + outgoing > clip_lens[i] {
+      return Err("clip '" + clips[i].path + "' is too short for overlapping incoming and outgoing crossfades")
+    }
+    if i > 0 {
+      planned_total_i64 = film_core::checked_add_i64(
+        planned_total_i64,
+        (clip_lens[i] - incoming).to_int64(),
+      )?
+    }
+  }
+  if planned_total_i64 <= 0L || planned_total_i64 > max_i32_i64 {
+    return Err("project total frame count out of range")
+  }
+  let total_frames = planned_total_i64.to_int()
+  let dur_ns = film_core::checked_frame_time_ns(total_frames, fps_num, fps_den)?
   let audio_opt = build_project_audio(w, audio_tracks, dur_ns)?
   let audio_sr = match audio_opt {
     Some((buf, _, _)) => buf.sample_rate
@@ -583,12 +659,95 @@ pub fn render_project_json(
     Ok(wr) => wr
     Err(e) => { cleanup(); return Err(e) }
   }
+
+  let srgb_lut = make_srgb_lin_lut()
+  let mut pending_tail : Array[Bytes] = []
+  let mut frames_written = 0
   let mut err_msg = ""
-  for fr in timeline {
-    match writer.write_frame(fr) {
-      Ok(()) => ()
-      Err(e) => { err_msg = e; break }
+
+  for i in 0..<clips.length() {
+    if !err_msg.is_empty() { break }
+    let ro = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: true, audio: false }
+    let reader = match ffmpeg::Reader::open(clips[i].path, ro) {
+      Ok(r) => r
+      Err(e) => { err_msg = "failed to open clip '" + clips[i].path + "': " + e.message(); break }
     }
+    let sf = start_frames[i]
+    let ef = end_frames[i]
+    let cur_xf = xfade_counts[i]
+    let next_xf = if i + 1 < clips.length() { xfade_counts[i + 1] } else { 0 }
+    let next_tail_ring : Array[Bytes] = []
+    let mut ring_head = 0
+    let mut raw_idx = 0
+    let mut local_idx = 0
+    let mut prev_pts_us = 0L
+    let mut have_prev_pts = false
+
+    while raw_idx < ef {
+      match reader.read_frame() {
+        Ok(Some(ffmpeg::Frame::Video(vf))) => {
+          if vf.width != width || vf.height != height {
+            err_msg = "clip '" + clips[i].path + "' dimensions changed mid-stream"
+            break
+          }
+          if have_prev_pts && !check_cfr_interval_ok(prev_pts_us, vf.pts_us, fps_num, fps_den) {
+            err_msg = "clip '" + clips[i].path + "' is not constant frame rate (VFR or PTS gap)"
+            break
+          }
+          prev_pts_us = vf.pts_us
+          have_prev_pts = true
+          if raw_idx >= sf {
+            if local_idx < cur_xf {
+              let alpha = (local_idx + 1).to_double() / (cur_xf + 1).to_double()
+              let blended = blend_linear_pair(pending_tail[local_idx], vf.rgba, alpha, srgb_lut)
+              match writer.write_frame(blended) {
+                Ok(()) => frames_written = frames_written + 1
+                Err(e) => { err_msg = e; break }
+              }
+            } else if next_xf == 0 {
+              match writer.write_frame(vf.rgba) {
+                Ok(()) => frames_written = frames_written + 1
+                Err(e) => { err_msg = e; break }
+              }
+            } else {
+              next_tail_ring.push(vf.rgba)
+              if next_tail_ring.length() - ring_head > next_xf {
+                match writer.write_frame(next_tail_ring[ring_head]) {
+                  Ok(()) => {
+                    next_tail_ring[ring_head] = Bytes::new(0)
+                    ring_head = ring_head + 1
+                    frames_written = frames_written + 1
+                  }
+                  Err(e) => { err_msg = e; break }
+                }
+              }
+            }
+            local_idx = local_idx + 1
+          }
+          raw_idx = raw_idx + 1
+        }
+        Ok(Some(_)) => ()
+        Ok(None) => break
+        Err(e) => { err_msg = "failed to decode clip '" + clips[i].path + "': " + e.message(); break }
+      }
+    }
+    let _ = reader.close()
+    if !err_msg.is_empty() { break }
+    if local_idx != clip_lens[i] {
+      err_msg = "clip '" + clips[i].path + "' decoded " + local_idx.to_string() +
+        " frames, expected " + clip_lens[i].to_string()
+      break
+    }
+    let new_pending : Array[Bytes] = []
+    for r in ring_head..<next_tail_ring.length() {
+      new_pending.push(next_tail_ring[r])
+    }
+    pending_tail = new_pending
+  }
+
+  if err_msg.is_empty() && frames_written != total_frames {
+    err_msg = "project streamed " + frames_written.to_string() +
+      " frames, expected " + total_frames.to_string()
   }
   let mut out_lufs = -120.0
   let mut out_tp = -120.0
@@ -637,7 +796,7 @@ pub fn render_project_json(
     fps_den,
     clips_count: clips.length(),
     audio_tracks_count: audio_tracks.length(),
-    total_frames,
+    total_frames: frames_written,
     duration_ms: film_core::ms_of_ns(dur_ns),
     audio_lufs: out_lufs,
     audio_true_peak_dbtp: out_tp,

@@ -341,6 +341,10 @@ fn cmd_diff(w : World, args : Array[String]) -> Int {
     }
   }
   if is_video {
+    if !heatmap.is_empty() {
+      println_out(w, "error: --heatmap cannot be combined with --video")
+      return 1
+    }
     match film_verify::diff_videos(w, before_path, after_path) {
       Ok(rep) => {
         if as_json {

@@ -117,44 +117,18 @@ fn amp_to_dbfs(a : Double) -> Double {
   if a <= 1.0e-6 { -120.0 } else { 20.0 * (a.ln() / 2.30258509299404568402) }
 }
 
-// Compute max disjoint opposing luminance transition pairs (>= 0.10, darker < 0.80) in any 1.0s window.
-fn count_max_flashes_per_sec(series : Array[Double], fps : Double) -> Int {
-  let n = series.length()
-  if n < 3 || fps <= 0.0 {
-    return 0
-  }
-  let flash_times : Array[Double] = []
-  let mut pending_dir = 0 // 0 none, +1 rose, -1 fell
-  let mut prev_l = series[0]
-  for i in 1..<n {
-    let cur = series[i]
-    let diff = cur - prev_l
-    let adiff = if diff < 0.0 { -diff } else { diff }
-    let darker = if cur < prev_l { cur } else { prev_l }
-    if adiff >= 0.10 && darker < 0.80 {
-      let dir = if diff > 0.0 { 1 } else { -1 }
-      if pending_dir == -dir {
-        flash_times.push(i.to_double() / fps)
-        pending_dir = 0
-      } else {
-        pending_dir = dir
-      }
-      prev_l = cur
-    }
-  }
-  let mut best = 0
-  let mut lo = 0
-  for hi in 0..<flash_times.length() {
-    while lo < hi && flash_times[hi] - flash_times[lo] >= 1.0 {
-      lo = lo + 1
-    }
-    let cnt = hi - lo + 1
-    if cnt > best { best = cnt }
-  }
-  best
+let mono_lufs_corr_db : Double = 3.010299956639812 // 10 * log10(2) when mono is duplicated to L/R
+
+struct EmbeddedAudioInfo {
+  buf : film_audio::AudioBuffer
+  is_mono : Bool
+  start_pts_us : Int64
+  end_pts_us : Int64
+  has_pts : Bool
+  gap_detected : Bool
 }
 
-fn decode_embedded_audio(path : String) -> Result[film_audio::AudioBuffer, String] {
+fn decode_embedded_audio(path : String) -> Result[EmbeddedAudioInfo, String] {
   let ro = ffmpeg::ReadOptions::{
     ..ffmpeg::read_options(),
     video: false,
@@ -168,14 +142,65 @@ fn decode_embedded_audio(path : String) -> Result[film_audio::AudioBuffer, Strin
   let left : Array[Double] = []
   let right : Array[Double] = []
   let mut sr = 48000
+  let mut is_mono = false
+  let mut saw_frame = false
+  let mut start_pts_us = 0L
+  let mut expected_next_pts_us = 0L
+  let mut last_end_pts_us = 0L
+  let mut gap_detected = false
   while true {
     match reader.read_frame() {
       Ok(Some(ffmpeg::Frame::Audio(af))) => {
         if af.sample_rate > 0 { sr = af.sample_rate }
-        let ch = if af.channels > 0 { af.channels } else { 1 }
+        if af.channels < 1 || af.channels > 2 {
+          let _ = reader.close()
+          return Err("unsupported audio channel count " + af.channels.to_string() + " (expected mono or stereo)")
+        }
+        let ch = af.channels
+        let need_bytes = match film_core::checked_mul_i64(af.samples.to_int64(), ch.to_int64()) {
+          Ok(sc) => match film_core::checked_mul_i64(sc, 4L) {
+            Ok(nb) => nb
+            Err(e) => { let _ = reader.close(); return Err(e) }
+          }
+          Err(e) => { let _ = reader.close(); return Err(e) }
+        }
+        if need_bytes > af.pcm.length().to_int64() {
+          let _ = reader.close()
+          return Err("embedded audio PCM frame truncated")
+        }
+        if !saw_frame {
+          saw_frame = true
+          is_mono = ch == 1
+          start_pts_us = af.pts_us
+        } else {
+          if (af.pts_us - expected_next_pts_us).abs() > 5000L {
+            gap_detected = true
+          }
+          if ch != (if is_mono { 1 } else { 2 }) {
+            let _ = reader.close()
+            return Err("embedded audio channel layout changed mid-stream")
+          }
+        }
+        let frame_dur_us = if sr > 0 {
+          (af.samples.to_int64() * 1000000L + (sr / 2).to_int64()) / sr.to_int64()
+        } else {
+          af.duration_us
+        }
+        expected_next_pts_us = af.pts_us + frame_dur_us
+        last_end_pts_us = expected_next_pts_us
         for s in 0..<af.samples {
-          let l = read_f32_le(af.pcm, s * ch * 4)
-          let r = if ch >= 2 { read_f32_le(af.pcm, (s * ch + 1) * 4) } else { l }
+          let l = match read_f32_le(af.pcm, s * ch * 4) {
+            Ok(v) => v
+            Err(e) => { let _ = reader.close(); return Err(e) }
+          }
+          let r = if ch == 2 {
+            match read_f32_le(af.pcm, (s * ch + 1) * 4) {
+              Ok(v) => v
+              Err(e) => { let _ = reader.close(); return Err(e) }
+            }
+          } else {
+            l
+          }
           left.push(l)
           right.push(r)
         }
@@ -189,7 +214,14 @@ fn decode_embedded_audio(path : String) -> Result[film_audio::AudioBuffer, Strin
     }
   }
   let _ = reader.close()
-  Ok(film_audio::AudioBuffer::{ sample_rate: sr, left, right })
+  Ok(EmbeddedAudioInfo::{
+    buf: film_audio::AudioBuffer::{ sample_rate: sr, left, right },
+    is_mono,
+    start_pts_us,
+    end_pts_us: last_end_pts_us,
+    has_pts: saw_frame,
+    gap_detected,
+  })
 }
 
 fn count_audio_clicks(buf : film_audio::AudioBuffer) -> Int {
@@ -240,6 +272,31 @@ fn frame_mad(a : Bytes, b : Bytes) -> Double {
   sum.to_double() / (px.to_int64() * 3L).to_double()
 }
 
+fn hist_max_over_quarter(hist : FixedArray[Int], n_px : Int) -> Int {
+  let mut acc = 0
+  let mut k = 32
+  while k >= 1 {
+    acc = acc + hist[k]
+    if acc * 4 > n_px {
+      return k
+    }
+    k = k - 1
+  }
+  0
+}
+
+fn bump_flash_hist(cnt : FixedArray[Int], hist : FixedArray[Int], p : Int, delta : Int) -> Unit {
+  let old_c = cnt[p]
+  let old_b = if old_c > 32 { 32 } else { old_c }
+  let new_c = old_c + delta
+  let new_b = if new_c < 0 { 0 } else if new_c > 32 { 32 } else { new_c }
+  cnt[p] = if new_c < 0 { 0 } else { new_c }
+  if old_b != new_b {
+    hist[old_b] = hist[old_b] - 1
+    hist[new_b] = hist[new_b] + 1
+  }
+}
+
 /// Run full automated video and audio QA checks on `video_path`.
 /// Uses `audio_wav` if provided, otherwise inspects the embedded audio stream when present.
 pub fn run_video_qa(
@@ -256,9 +313,11 @@ pub fn run_video_qa(
   let fps_num = if vs.fps_num > 0 { vs.fps_num } else { 30 }
   let fps_den = if vs.fps_den > 0 { vs.fps_den } else { 1 }
   let fps = fps_num.to_double() / fps_den.to_double()
+  let expected_frame_us = frame_interval_us(fps_num, fps_den)
 
-  // Downscale HD/4K inputs during QA decoding (native resolution kept for <= 480 px wide).
-  let req_w = if vs.width > 480 { 320 } else { 0 }
+  // Decode at <= 320px wide (native resolution for <= 320px inputs), then analyze WCAG 2.3.1
+  // per pixel on a box-averaged grid up to 160x90.
+  let req_w = if vs.width > 320 { 320 } else { 0 }
   let ro = ffmpeg::ReadOptions::{
     ..ffmpeg::read_options(),
     video: true,
@@ -272,21 +331,44 @@ pub fn run_video_qa(
   }
 
   let lut = make_srgb_lin_lut()
-  let global_lumas : Array[Double] = []
-  let tile_lumas : Array[Array[Double]] = []
-  for _ in 0..<16 { tile_lumas.push([]) }
   let solid_frames : Array[Int] = []
-  let mads : Array[Double] = []
+  let spike_frames : Array[Int] = []
   let mut min_luma = 1.0
   let mut max_luma = 0.0
   let mut frame_count = 0
   let mut analysis_w = vs.width
   let mut analysis_h = vs.height
+  let mut gw = 0
+  let mut gh = 0
+  let mut n_px = 0
+  let mut lum_prev = FixedArray::make(0, 0.0)
+  let mut lum_dir = FixedArray::make(0, 0)
+  let mut red_prev = FixedArray::make(0, 0.0)
+  let mut red_prev_sat = FixedArray::make(0, false)
+  let mut red_dir = FixedArray::make(0, 0)
+  let mut lum_cnt = FixedArray::make(0, 0)
+  let mut red_cnt = FixedArray::make(0, 0)
+  let lum_hist = FixedArray::make(33, 0)
+  let red_hist = FixedArray::make(33, 0)
+  let win_pts : Array[Int64] = []
+  let win_lum_idx : Array[Array[Int]] = []
+  let win_red_idx : Array[Array[Int]] = []
+  let mut win_head = 0
+  let mut max_lum_flashes = 0
+  let mut max_red_flashes = 0
+
   let mut prev_rgba = Bytes::new(0)
+  let mut prev2_rgba = Bytes::new(0)
+  let mut mad_prev2_prev = 0.0
   let mut first_rgba = Bytes::new(0)
   let mut last_rgba = Bytes::new(0)
-  let mut cur_freeze = 0
+  let mut cur_freeze_run = 0
   let mut max_freeze = 0
+  let mut v_start_pts_us = 0L
+  let mut v_last_pts_us = 0L
+  let mut v_prev_pts_us = 0L
+  let mut v_last_dur_us = (expected_frame_us + 0.5).to_int64()
+  let mut v_gap_detected = false
 
   while true {
     match reader.read_frame() {
@@ -294,50 +376,165 @@ pub fn run_video_qa(
         analysis_w = vf.width
         analysis_h = vf.height
         let px = vf.width * vf.height
-        let tile_sum = FixedArray::make(16, 0.0)
-        let tile_cnt = FixedArray::make(16, 0)
-        let mut l_sum = 0.0
-        let mut l_sq = 0.0
-        for y in 0..<vf.height {
-          let ty = (y * 4) / vf.height
-          let row = y * vf.width * 4
-          for x in 0..<vf.width {
-            let tx = (x * 4) / vf.width
-            let ti = ty * 4 + tx
-            let off = row + x * 4
-            let rl = lut[vf.rgba[off].to_int() & 0xFF]
-            let gl = lut[vf.rgba[off + 1].to_int() & 0xFF]
-            let bl = lut[vf.rgba[off + 2].to_int() & 0xFF]
-            let l = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
-            if l < min_luma { min_luma = l }
-            if l > max_luma { max_luma = l }
-            l_sum = l_sum + l
-            l_sq = l_sq + l * l
-            tile_sum[ti] = tile_sum[ti] + l
-            tile_cnt[ti] = tile_cnt[ti] + 1
+        let cur_pts = if frame_count == 0 {
+          v_start_pts_us = vf.pts_us
+          vf.pts_us
+        } else if vf.pts_us <= v_prev_pts_us {
+          v_gap_detected = true
+          v_prev_pts_us + (expected_frame_us + 0.5).to_int64()
+        } else {
+          if (vf.pts_us - v_prev_pts_us).to_double() > expected_frame_us * 1.5 + 2000.0 {
+            v_gap_detected = true
           }
+          vf.pts_us
         }
-        let mean = if px > 0 { l_sum / px.to_double() } else { 0.0 }
-        let var = if px > 0 { (l_sq / px.to_double()) - mean * mean } else { 0.0 }
-        global_lumas.push(mean)
-        for ti in 0..<16 {
-          let tl = if tile_cnt[ti] > 0 { tile_sum[ti] / tile_cnt[ti].to_double() } else { mean }
-          tile_lumas[ti].push(tl)
+        v_prev_pts_us = cur_pts
+        v_last_pts_us = cur_pts
+        if vf.duration_us > 0L {
+          v_last_dur_us = vf.duration_us
         }
-        if var <= 1.0e-5 {
+
+        // Compute luma range and RGB max-channel variance (avoids flagging isoluminant color art).
+        let mut r_sum = 0.0; let mut r_sq = 0.0
+        let mut g_sum = 0.0; let mut g_sq = 0.0
+        let mut b_sum = 0.0; let mut b_sq = 0.0
+        for p in 0..<px {
+          let off = p * 4
+          let rn = (vf.rgba[off].to_int() & 0xFF).to_double() / 255.0
+          let gn = (vf.rgba[off + 1].to_int() & 0xFF).to_double() / 255.0
+          let bn = (vf.rgba[off + 2].to_int() & 0xFF).to_double() / 255.0
+          r_sum = r_sum + rn; r_sq = r_sq + rn * rn
+          g_sum = g_sum + gn; g_sq = g_sq + gn * gn
+          b_sum = b_sum + bn; b_sq = b_sq + bn * bn
+          let rl = lut[vf.rgba[off].to_int() & 0xFF]
+          let gl = lut[vf.rgba[off + 1].to_int() & 0xFF]
+          let bl = lut[vf.rgba[off + 2].to_int() & 0xFF]
+          let l = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
+          if l < min_luma { min_luma = l }
+          if l > max_luma { max_luma = l }
+        }
+        let inv_px = if px > 0 { 1.0 / px.to_double() } else { 0.0 }
+        let mr = r_sum * inv_px; let vr = r_sq * inv_px - mr * mr
+        let mg = g_sum * inv_px; let vg = g_sq * inv_px - mg * mg
+        let mb = b_sum * inv_px; let vb = b_sq * inv_px - mb * mb
+        let max_ch_var = if vr >= vg && vr >= vb { vr } else if vg >= vb { vg } else { vb }
+        if max_ch_var <= 1.0e-5 {
           solid_frames.push(frame_count)
         }
+
+        // Per-pixel WCAG 2.3.1 luminance + saturated red flash detection on <= 160x90 grid.
+        if frame_count == 0 {
+          gw = if vf.width > 160 { 160 } else { vf.width }
+          gh = if vf.height > 90 { 90 } else { vf.height }
+          n_px = gw * gh
+          lum_prev = FixedArray::make(n_px, 0.0)
+          lum_dir = FixedArray::make(n_px, 0)
+          red_prev = FixedArray::make(n_px, 0.0)
+          red_prev_sat = FixedArray::make(n_px, false)
+          red_dir = FixedArray::make(n_px, 0)
+          lum_cnt = FixedArray::make(n_px, 0)
+          red_cnt = FixedArray::make(n_px, 0)
+          lum_hist[0] = n_px
+          red_hist[0] = n_px
+        }
+        let grid_rgba = if vf.width == gw && vf.height == gh {
+          vf.rgba
+        } else {
+          let tmp = Bytes::new(n_px * 4)
+          blit_scaled_rgba(tmp, gw, gh, 0, 0, gw, gh, vf.rgba, vf.width, vf.height)
+          tmp
+        }
+        let frame_lum_flashes : Array[Int] = []
+        let frame_red_flashes : Array[Int] = []
+        for p in 0..<n_px {
+          let off = p * 4
+          let rl = lut[grid_rgba[off].to_int() & 0xFF]
+          let gl = lut[grid_rgba[off + 1].to_int() & 0xFF]
+          let bl = lut[grid_rgba[off + 2].to_int() & 0xFF]
+          let l = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
+          let rgb_sum = rl + gl + bl
+          let is_sat_red = rgb_sum > 1.0e-6 && (rl / rgb_sum) >= 0.8
+          let rv_raw = (rl - gl - bl) * 320.0
+          let red_val = if rv_raw > 0.0 { rv_raw } else { 0.0 }
+          if frame_count == 0 {
+            lum_prev[p] = l
+            red_prev[p] = red_val
+            red_prev_sat[p] = is_sat_red
+          } else {
+            let ldiff = l - lum_prev[p]
+            let aldiff = if ldiff < 0.0 { -ldiff } else { ldiff }
+            let darker = if l < lum_prev[p] { l } else { lum_prev[p] }
+            if aldiff >= 0.10 && darker < 0.80 {
+              let dir = if ldiff > 0.0 { 1 } else { -1 }
+              if lum_dir[p] == -dir {
+                frame_lum_flashes.push(p)
+                lum_dir[p] = 0
+              } else {
+                lum_dir[p] = dir
+              }
+              lum_prev[p] = l
+            } else if (lum_dir[p] > 0 && l > lum_prev[p]) || (lum_dir[p] < 0 && l < lum_prev[p]) {
+              lum_prev[p] = l
+            }
+
+            let rdiff = red_val - red_prev[p]
+            let ardiff = if rdiff < 0.0 { -rdiff } else { rdiff }
+            if (red_prev_sat[p] || is_sat_red) && ardiff >= 20.0 {
+              let rdir = if rdiff > 0.0 { 1 } else { -1 }
+              if red_dir[p] == -rdir {
+                frame_red_flashes.push(p)
+                red_dir[p] = 0
+              } else {
+                red_dir[p] = rdir
+              }
+              red_prev[p] = red_val
+              red_prev_sat[p] = is_sat_red
+            } else if (red_dir[p] > 0 && red_val > red_prev[p]) || (red_dir[p] < 0 && red_val < red_prev[p]) {
+              red_prev[p] = red_val
+              red_prev_sat[p] = is_sat_red
+            }
+          }
+        }
+
+        if frame_count > 0 && (frame_lum_flashes.length() > 0 || frame_red_flashes.length() > 0) {
+          win_pts.push(cur_pts)
+          win_lum_idx.push(frame_lum_flashes)
+          win_red_idx.push(frame_red_flashes)
+          for p in frame_lum_flashes { bump_flash_hist(lum_cnt, lum_hist, p, 1) }
+          for p in frame_red_flashes { bump_flash_hist(red_cnt, red_hist, p, 1) }
+          while win_head < win_pts.length() && cur_pts - win_pts[win_head] >= 1000000L {
+            for p in win_lum_idx[win_head] { bump_flash_hist(lum_cnt, lum_hist, p, -1) }
+            for p in win_red_idx[win_head] { bump_flash_hist(red_cnt, red_hist, p, -1) }
+            win_head = win_head + 1
+          }
+          let lf = hist_max_over_quarter(lum_hist, n_px)
+          let rf = hist_max_over_quarter(red_hist, n_px)
+          if lf > max_lum_flashes { max_lum_flashes = lf }
+          if rf > max_red_flashes { max_red_flashes = rf }
+        }
+
+        // Freeze run & 3-frame isolated spike detection (`mad(i-1,i)` & `mad(i,i+1)` large, `mad(i-1,i+1)` small).
         if frame_count == 0 {
           first_rgba = vf.rgba
+          cur_freeze_run = 1
         } else {
-          let m = frame_mad(prev_rgba, vf.rgba)
-          mads.push(m)
-          if m < 0.15 {
-            cur_freeze = cur_freeze + 1
-            if cur_freeze > max_freeze { max_freeze = cur_freeze }
+          let m_cur = frame_mad(prev_rgba, vf.rgba)
+          if m_cur < 0.15 {
+            cur_freeze_run = cur_freeze_run + 1
+            if cur_freeze_run > max_freeze { max_freeze = cur_freeze_run }
           } else {
-            cur_freeze = 0
+            cur_freeze_run = 1
           }
+          if frame_count >= 2 {
+            let skip_m = frame_mad(prev2_rgba, vf.rgba)
+            let base_skip = if skip_m > 1.0 { skip_m } else { 1.0 }
+            if mad_prev2_prev > 35.0 && m_cur > 35.0 && skip_m < 15.0 &&
+               mad_prev2_prev > 4.0 * base_skip && m_cur > 4.0 * base_skip {
+              spike_frames.push(frame_count - 1)
+            }
+          }
+          mad_prev2_prev = m_cur
+          prev2_rgba = prev_rgba
         }
         prev_rgba = vf.rgba
         last_rgba = vf.rgba
@@ -356,25 +553,13 @@ pub fn run_video_qa(
     return Err("video contains zero frames: " + video_path)
   }
 
-  let mut max_flashes = count_max_flashes_per_sec(global_lumas, fps)
-  for ti in 0..<16 {
-    let tf = count_max_flashes_per_sec(tile_lumas[ti], fps)
-    if tf > max_flashes { max_flashes = tf }
+  let max_flashes = if max_lum_flashes >= max_red_flashes { max_lum_flashes } else { max_red_flashes }
+  let v_end_pts_us = v_last_pts_us + v_last_dur_us
+  let video_ms = if v_end_pts_us > v_start_pts_us && !v_gap_detected {
+    (v_end_pts_us - v_start_pts_us).to_double() / 1000.0
+  } else {
+    (frame_count.to_double() * 1000.0) / fps
   }
-
-  let spike_frames : Array[Int] = []
-  for i in 0..<mads.length() {
-    let cur = mads[i]
-    let left_m = if i > 0 { mads[i - 1] } else { cur }
-    let right_m = if i + 1 < mads.length() { mads[i + 1] } else { cur }
-    let base_l = if left_m > 1.0 { left_m } else { 1.0 }
-    let base_r = if right_m > 1.0 { right_m } else { 1.0 }
-    if i > 0 && i + 1 < mads.length() && cur > 35.0 && cur > 4.0 * base_l && cur > 4.0 * base_r {
-      spike_frames.push(i + 1)
-    }
-  }
-
-  let video_ms = (frame_count.to_double() * 1000.0) / fps
   let checks : Array[QaCheck] = []
   let mut all_ok = true
   let add_check = fn(name : String, pass : Bool, detail : String) {
@@ -385,7 +570,9 @@ pub fn run_video_qa(
   add_check(
     "wcag_2_3_1_flicker",
     max_flashes <= 3,
-    "max_flashes_per_sec=" + max_flashes.to_string() + " (limit <= 3)",
+    "max_flashes_per_sec=" + max_flashes.to_string() +
+    " (lum=" + max_lum_flashes.to_string() + ", red=" + max_red_flashes.to_string() +
+    ", grid=" + gw.to_string() + "x" + gh.to_string() + ", limit <= 3)",
   )
   add_check(
     "solid_dead_frames",
@@ -400,7 +587,7 @@ pub fn run_video_qa(
     "motion_spikes",
     spike_frames.length() == 0,
     if spike_frames.length() == 0 {
-      "no isolated frame spikes (max_freeze=" + max_freeze.to_string() + "f)"
+      "no isolated frame spikes (max_freeze_run=" + max_freeze.to_string() + "f)"
     } else {
       "spike_frames=" + json_int_array(spike_frames)
     },
@@ -424,19 +611,28 @@ pub fn run_video_qa(
 
   // Audio QA (external WAV or embedded track).
   let mut audio_source = "none"
-  let mut abuf_opt : Option[film_audio::AudioBuffer] = None
+  let mut abuf_opt : Option[EmbeddedAudioInfo] = None
   if !audio_wav.is_empty() {
     let bytes = match fs::read_file(w, audio_wav) {
       Ok(b) => b
       Err(_) => return Err("failed to read --audio-wav '" + audio_wav + "'")
     }
+    let ch = read_wav_channel_count(bytes)?
     let buf = film_audio::AudioBuffer::from_wav_bytes(bytes)?
+    let dur_us = (buf.duration_ns() + 500L) / 1000L
     audio_source = "wav"
-    abuf_opt = Some(buf)
+    abuf_opt = Some(EmbeddedAudioInfo::{
+      buf,
+      is_mono: ch == 1,
+      start_pts_us: 0L,
+      end_pts_us: dur_us,
+      has_pts: false,
+      gap_detected: false,
+    })
   } else if has_audio_stream(info) {
-    let buf = decode_embedded_audio(video_path)?
+    let ea = decode_embedded_audio(video_path)?
     audio_source = "embedded"
-    abuf_opt = Some(buf)
+    abuf_opt = Some(ea)
   }
 
   let mut audio_ms = 0.0
@@ -448,10 +644,33 @@ pub fn run_video_qa(
   let mut tail_dbfs = -120.0
 
   match abuf_opt {
-    Some(buf) => {
+    Some(ea) => {
+      let buf = ea.buf
       audio_ms = film_core::ms_of_ns(buf.duration_ns())
-      av_offset_ms = audio_ms - video_ms
-      lufs = film_audio::try_measure_lufs(buf)?
+      let dur_offset_ms = audio_ms - video_ms
+      let start_offset_ms = if ea.has_pts {
+        (ea.start_pts_us - v_start_pts_us).to_double() / 1000.0
+      } else {
+        0.0
+      }
+      let end_offset_ms = if ea.has_pts {
+        (ea.end_pts_us - v_end_pts_us).to_double() / 1000.0
+      } else {
+        dur_offset_ms
+      }
+      av_offset_ms = dur_offset_ms
+      if start_offset_ms.abs() > av_offset_ms.abs() {
+        av_offset_ms = start_offset_ms
+      }
+      if end_offset_ms.abs() > av_offset_ms.abs() {
+        av_offset_ms = end_offset_ms
+      }
+      let raw_lufs = film_audio::try_measure_lufs(buf)?
+      lufs = if ea.is_mono && raw_lufs > -100.0 {
+        raw_lufs - mono_lufs_corr_db
+      } else {
+        raw_lufs
+      }
       tp_dbtp = film_audio::try_true_peak_dbtp(buf)?
       clicks = count_audio_clicks(buf)
       let n = buf.frames()
@@ -479,22 +698,13 @@ pub fn run_video_qa(
       add_check(
         "audio_true_peak",
         tp_dbtp <= -1.0,
-        "true_peak_dbtp=" + fmt_fixed(tp_dbtp, 2) + " (limit <= -1.0 dBTP, lufs=" + fmt_fixed(lufs, 2) + ")",
+        "true_peak_dbtp=" + fmt_fixed(tp_dbtp, 2) + " (limit <= -1.0 dBTP, lufs=" + fmt_fixed(lufs, 2) +
+        (if ea.is_mono { ", mono" } else { ", stereo" }) + ")",
       )
       add_check(
         "audio_clicks",
         clicks == 0,
         "click_count=" + clicks.to_string(),
-      )
-      add_check(
-        "audio_head_tail_chop",
-        head_dbfs <= -40.0 && tail_dbfs <= -40.0,
-        "head=" + fmt_fixed(head_dbfs, 2) + "dBFS tail=" + fmt_fixed(tail_dbfs, 2) + "dBFS (limit <= -40.0 dBFS)",
-      )
-      add_check(
-        "av_sync",
-        av_offset_ms.abs() <= 50.0,
-        "audio_ms=" + fmt_fixed(audio_ms, 2) + " video_ms=" + fmt_fixed(video_ms, 2) + " offset_ms=" + fmt_fixed(av_offset_ms, 2) + " (limit +-50ms)",
       )
       if check_loop {
         add_check(
@@ -502,7 +712,25 @@ pub fn run_video_qa(
           loop_audio_delta <= 0.05,
           "end_to_start_delta=" + fmt_fixed(loop_audio_delta, 4) + " (limit <= 0.05)",
         )
+      } else {
+        add_check(
+          "audio_head_tail_chop",
+          head_dbfs <= -40.0 && tail_dbfs <= -40.0,
+          "head=" + fmt_fixed(head_dbfs, 2) + "dBFS tail=" + fmt_fixed(tail_dbfs, 2) + "dBFS (limit <= -40.0 dBFS)",
+        )
       }
+      let sync_ok = av_offset_ms.abs() <= 50.0 && !ea.gap_detected && !v_gap_detected
+      add_check(
+        "av_sync",
+        sync_ok,
+        "audio_ms=" + fmt_fixed(audio_ms, 2) + " video_ms=" + fmt_fixed(video_ms, 2) +
+        " start_offset_ms=" + fmt_fixed(start_offset_ms, 2) +
+        " end_offset_ms=" + fmt_fixed(end_offset_ms, 2) +
+        " offset_ms=" + fmt_fixed(av_offset_ms, 2) +
+        (if ea.gap_detected { " audio_gap=true" } else { "" }) +
+        (if v_gap_detected { " video_gap=true" } else { "" }) +
+        " (limit +-50ms)",
+      )
     }
     None => ()
   }
