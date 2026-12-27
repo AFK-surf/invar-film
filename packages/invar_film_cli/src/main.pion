@@ -38,6 +38,18 @@ fn print_usage(w : World) -> Unit {
   println_out(w, "                    [--shutter N] [--speed S] [--chunk k/N]")
   println_out(w, "                    [--audio-wav path] [--no-audio] [--out path]")
   println_out(w, "  invar-film join --inputs a.mp4,b.mp4 [--audio mix.wav] --out final.mp4")
+  println_out(w, "  invar-film verify <example> [--set k=v ...] [--params-json path] [--frames f0,f30] [--json]")
+  println_out(w, "  invar-film inspect <example> --frame fN [--set k=v ...] [--params-json path] [--json]")
+  println_out(w, "  invar-film state-diff <example> --from fA --to fB [--set k=v ...] [--params-json path] [--json]")
+  println_out(w, "  invar-film scout <example> --out-dir <dir> [--set k=v ...] [--params-json path] [--json]")
+  println_out(w, "  invar-film frames <video> --at f0,f30 --out-dir <dir> [--json]")
+  println_out(w, "  invar-film sheet <video> [--cols N] [--frames N] [--audio-wav path] --out sheet.png [--json]")
+  println_out(w, "  invar-film diff <before> <after> [--video] [--heatmap out.png] [--json]")
+  println_out(w, "  invar-film lab <before.mp4> <after.mp4> --out ab.mp4 [--json]")
+  println_out(w, "  invar-film qa <video> [--audio-wav path] [--loop] [--json]")
+  println_out(w, "  invar-film proof <example> [--set k=v ...] [--params-json path] --out proof.json [--json]")
+  println_out(w, "  invar-film catalog [query] [--json]")
+  println_out(w, "  invar-film project <project.json> --out final.mp4 [--json]")
 }
 
 fn find_example(name : String) -> Result[film_host::FilmSpec, String] {
@@ -385,6 +397,30 @@ pub fn main(w : World) -> Int {
     cmd_render(w, args)
   } else if cmd == "join" {
     cmd_join(w, args)
+  } else if cmd == "verify" {
+    cmd_verify(w, args)
+  } else if cmd == "inspect" {
+    cmd_inspect(w, args)
+  } else if cmd == "state-diff" {
+    cmd_state_diff(w, args)
+  } else if cmd == "scout" {
+    cmd_scout(w, args)
+  } else if cmd == "frames" {
+    cmd_frames(w, args)
+  } else if cmd == "sheet" {
+    cmd_sheet(w, args)
+  } else if cmd == "diff" {
+    cmd_diff(w, args)
+  } else if cmd == "lab" {
+    cmd_lab(w, args)
+  } else if cmd == "qa" {
+    cmd_qa(w, args)
+  } else if cmd == "proof" {
+    cmd_proof(w, args)
+  } else if cmd == "catalog" {
+    cmd_catalog(w, args)
+  } else if cmd == "project" {
+    cmd_project(w, args)
   } else if cmd == "--help" || cmd == "-h" || cmd == "help" {
     print_usage(w)
     0

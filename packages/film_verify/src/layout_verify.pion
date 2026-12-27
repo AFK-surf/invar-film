@@ -1,0 +1,688 @@
+// Zero-GPU CPU layout verification, node layout dump (`inspect`), and two-frame layout diff (`state-diff`).
+
+import "film_core"
+import "film_host"
+import "signals"
+import "ui"
+import "view"
+
+pub struct VerifyIssue {
+  pub code : String
+  pub severity : String // "fail" | "warn"
+  pub frame : Int
+  pub node_id : String
+  pub message : String
+}
+
+pub struct VerifyReport {
+  pub ok : Bool
+  pub spec_id : String
+  pub width : Double
+  pub height : Double
+  pub total_frames : Int
+  pub checked_frames : Array[Int]
+  pub issues : Array[VerifyIssue]
+}
+
+pub fn VerifyReport::to_json(self : VerifyReport) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i in 0..<self.issues.length() {
+    if i > 0 { sb.write_string(",") }
+    let it = self.issues[i]
+    sb.write_string(
+      "{\"code\":" + json_esc(it.code) +
+      ",\"severity\":" + json_esc(it.severity) +
+      ",\"frame\":" + it.frame.to_string() +
+      ",\"node_id\":" + json_esc(it.node_id) +
+      ",\"message\":" + json_esc(it.message) + "}",
+    )
+  }
+  sb.write_string("]")
+  "{" +
+  "\"ok\":" + (if self.ok { "true" } else { "false" }) + "," +
+  "\"spec_id\":" + json_esc(self.spec_id) + "," +
+  "\"width\":" + fmt_fixed(self.width, 2) + "," +
+  "\"height\":" + fmt_fixed(self.height, 2) + "," +
+  "\"total_frames\":" + self.total_frames.to_string() + "," +
+  "\"checked_frames\":" + json_int_array(self.checked_frames) + "," +
+  "\"issues\":" + sb.to_string() +
+  "}"
+}
+
+pub fn VerifyReport::format_text(self : VerifyReport) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(
+    "verify: " + (if self.ok { "PASS" } else { "FAIL" }) +
+    " " + self.spec_id +
+    " (" + fmt_fixed(self.width, 0) + "x" + fmt_fixed(self.height, 0) +
+    ", checked=" + self.checked_frames.length().to_string() + " frames" +
+    ", issues=" + self.issues.length().to_string() + ")\n",
+  )
+  for it in self.issues {
+    sb.write_string(
+      "  [" + it.severity + "] f" + it.frame.to_string() +
+      " " + it.code + " node=" + it.node_id + ": " + it.message + "\n",
+    )
+  }
+  sb.to_string()
+}
+
+pub struct LayoutNode {
+  pub id : String
+  pub depth : Int
+  pub x : Double
+  pub y : Double
+  pub w : Double
+  pub h : Double
+  pub alpha : Double
+  pub ground : Int64
+  pub ink : Int64
+  pub words : String
+  pub font_size : Double
+  pub font_weight : Int
+  pub kind : String
+}
+
+pub struct LayoutDump {
+  pub spec_id : String
+  pub frame : Int
+  pub time_ns : Int64
+  pub width : Double
+  pub height : Double
+  pub nodes : Array[LayoutNode]
+}
+
+pub fn LayoutDump::to_json(self : LayoutDump) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i in 0..<self.nodes.length() {
+    if i > 0 { sb.write_string(",") }
+    let n = self.nodes[i]
+    sb.write_string(
+      "{\"id\":" + json_esc(n.id) +
+      ",\"depth\":" + n.depth.to_string() +
+      ",\"kind\":" + json_esc(n.kind) +
+      ",\"x\":" + fmt_fixed(n.x, 2) +
+      ",\"y\":" + fmt_fixed(n.y, 2) +
+      ",\"w\":" + fmt_fixed(n.w, 2) +
+      ",\"h\":" + fmt_fixed(n.h, 2) +
+      ",\"alpha\":" + fmt_fixed(n.alpha, 3) +
+      ",\"words\":" + json_esc(n.words) +
+      ",\"font_size\":" + fmt_fixed(n.font_size, 2) +
+      ",\"font_weight\":" + n.font_weight.to_string() + "}",
+    )
+  }
+  sb.write_string("]")
+  "{" +
+  "\"spec_id\":" + json_esc(self.spec_id) + "," +
+  "\"frame\":" + self.frame.to_string() + "," +
+  "\"time_ms\":" + fmt_fixed(film_core::ms_of_ns(self.time_ns), 2) + "," +
+  "\"width\":" + fmt_fixed(self.width, 2) + "," +
+  "\"height\":" + fmt_fixed(self.height, 2) + "," +
+  "\"node_count\":" + self.nodes.length().to_string() + "," +
+  "\"nodes\":" + sb.to_string() +
+  "}"
+}
+
+pub struct LayoutDelta {
+  pub id : String
+  pub kind : String
+  pub dx : Double
+  pub dy : Double
+  pub dw : Double
+  pub dh : Double
+  pub before_words : String
+  pub after_words : String
+}
+
+pub struct LayoutDiff {
+  pub from_frame : Int
+  pub to_frame : Int
+  pub added : Array[LayoutNode]
+  pub removed : Array[LayoutNode]
+  pub moved : Array[LayoutDelta]
+  pub unchanged_count : Int
+}
+
+fn node_summary_json(n : LayoutNode) -> String {
+  "{\"id\":" + json_esc(n.id) +
+  ",\"kind\":" + json_esc(n.kind) +
+  ",\"x\":" + fmt_fixed(n.x, 2) +
+  ",\"y\":" + fmt_fixed(n.y, 2) +
+  ",\"w\":" + fmt_fixed(n.w, 2) +
+  ",\"h\":" + fmt_fixed(n.h, 2) +
+  ",\"words\":" + json_esc(n.words) + "}"
+}
+
+pub fn LayoutDiff::to_json(self : LayoutDiff) -> String {
+  let asb = StringBuilder::new()
+  asb.write_string("[")
+  for i in 0..<self.added.length() {
+    if i > 0 { asb.write_string(",") }
+    asb.write_string(node_summary_json(self.added[i]))
+  }
+  asb.write_string("]")
+  let rsb = StringBuilder::new()
+  rsb.write_string("[")
+  for i in 0..<self.removed.length() {
+    if i > 0 { rsb.write_string(",") }
+    rsb.write_string(node_summary_json(self.removed[i]))
+  }
+  rsb.write_string("]")
+  let msb = StringBuilder::new()
+  msb.write_string("[")
+  for i in 0..<self.moved.length() {
+    if i > 0 { msb.write_string(",") }
+    let m = self.moved[i]
+    msb.write_string(
+      "{\"id\":" + json_esc(m.id) +
+      ",\"kind\":" + json_esc(m.kind) +
+      ",\"dx\":" + fmt_fixed(m.dx, 2) +
+      ",\"dy\":" + fmt_fixed(m.dy, 2) +
+      ",\"dw\":" + fmt_fixed(m.dw, 2) +
+      ",\"dh\":" + fmt_fixed(m.dh, 2) +
+      ",\"before_words\":" + json_esc(m.before_words) +
+      ",\"after_words\":" + json_esc(m.after_words) + "}",
+    )
+  }
+  msb.write_string("]")
+  "{" +
+  "\"from_frame\":" + self.from_frame.to_string() + "," +
+  "\"to_frame\":" + self.to_frame.to_string() + "," +
+  "\"unchanged_count\":" + self.unchanged_count.to_string() + "," +
+  "\"added\":" + asb.to_string() + "," +
+  "\"removed\":" + rsb.to_string() + "," +
+  "\"moved\":" + msb.to_string() +
+  "}"
+}
+
+fn node_id_str(id : view::NodeId) -> String {
+  id.at.to_string() + ":" + id.gen.to_string()
+}
+
+fn node_kind(d : view::Drawn) -> String {
+  if !d.words.is_empty() {
+    "text"
+  } else if d.shapes.length() > 0 || d.rects.length() > 0 || d.lines.length() > 0 {
+    "vector"
+  } else if (d.ground & 0xFFL) > 0L {
+    "box"
+  } else {
+    "container"
+  }
+}
+
+fn has_visible_payload(d : view::Drawn) -> Bool {
+  !d.words.is_empty() ||
+  (d.ground & 0xFFL) > 0L ||
+  d.rects.length() > 0 ||
+  d.shapes.length() > 0 ||
+  d.lines.length() > 0
+}
+
+fn push_unique_frame(out : Array[Int], f : Int) -> Unit {
+  for x in out { if x == f { return } }
+  out.push(f)
+}
+
+fn sort_frames(arr : Array[Int]) -> Array[Int] {
+  let out : Array[Int] = []
+  for x in arr { out.push(x) }
+  for i in 1..<out.length() {
+    let key = out[i]
+    let mut j = i - 1
+    while j >= 0 && out[j] > key {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = key
+  }
+  out
+}
+
+pub fn default_sample_frames(spec : film_host::FilmSpec) -> Array[Int] {
+  let total = spec.total_frames()
+  if total <= 0 {
+    return [0]
+  }
+  let last = total - 1
+  let clamp_f = fn(t_ns : Int64) -> Int {
+    let f = film_core::frame_index_at(t_ns, spec.fps_num, spec.fps_den)
+    if f < 0 { 0 } else if f > last { last } else { f }
+  }
+  let raw : Array[Int] = [0]
+  for c in spec.grid.cues {
+    push_unique_frame(raw, clamp_f(c.time_ns))
+  }
+  for cw in spec.cuts {
+    push_unique_frame(raw, clamp_f(cw.start_ns))
+    push_unique_frame(raw, clamp_f(cw.end_ns))
+  }
+  for hw in spec.holds {
+    push_unique_frame(raw, clamp_f(hw.start_ns))
+    push_unique_frame(raw, clamp_f(hw.end_ns))
+  }
+  push_unique_frame(raw, last)
+  sort_frames(raw)
+}
+
+fn check_spec_invariants(
+  spec : film_host::FilmSpec,
+  issues : Array[VerifyIssue],
+) -> Unit {
+  let fail = fn(code : String, msg : String) {
+    issues.push(VerifyIssue::{ code, severity: "fail", frame: -1, node_id: "spec", message: msg })
+  }
+  if !film_core::is_finite(spec.width) || spec.width <= 0.0 ||
+     !film_core::is_finite(spec.height) || spec.height <= 0.0 {
+    fail("spec_dims", "width and height must be finite and positive")
+  }
+  if !film_core::is_finite(spec.scale) || spec.scale <= 0.0 {
+    fail("spec_scale", "scale must be finite and positive")
+  }
+  if spec.fps_num <= 0 || spec.fps_den <= 0 {
+    fail("spec_fps", "fps_num and fps_den must be positive")
+  }
+  if spec.duration_ns <= 0L {
+    fail("spec_duration", "duration_ns must be positive")
+  }
+  if !film_core::is_finite(spec.clear_r) || spec.clear_r < 0.0 || spec.clear_r > 1.0 ||
+     !film_core::is_finite(spec.clear_g) || spec.clear_g < 0.0 || spec.clear_g > 1.0 ||
+     !film_core::is_finite(spec.clear_b) || spec.clear_b < 0.0 || spec.clear_b > 1.0 {
+    fail("spec_clear_color", "clear RGB channels must be finite and in [0, 1]")
+  }
+  for sp in spec.param_specs {
+    match sp.kind {
+      FloatParam(def, lo, hi) => {
+        if !film_core::is_finite(def) || !film_core::is_finite(lo) || !film_core::is_finite(hi) || lo > hi || def < lo || def > hi {
+          fail("spec_param", "float param '" + sp.key + "' has invalid or non-finite bounds/default")
+        }
+      }
+      IntParam(def, lo, hi) => {
+        if lo > hi || def < lo || def > hi {
+          fail("spec_param", "int param '" + sp.key + "' has invalid bounds/default")
+        }
+      }
+      TimeMsParam(def, lo, hi) => {
+        if lo > hi || def < lo || def > hi {
+          fail("spec_param", "time_ms param '" + sp.key + "' has invalid bounds/default")
+        }
+      }
+      _ => ()
+    }
+  }
+  let mut prev_cut = -1L
+  for i in 0..<spec.cuts.length() {
+    let cw = spec.cuts[i]
+    if cw.start_ns < 0L || cw.end_ns > spec.duration_ns || cw.start_ns > cw.end_ns {
+      fail("spec_cut_range", "cut '" + cw.label + "' is out of range or inverted")
+    }
+    if i > 0 && cw.start_ns < prev_cut {
+      fail("spec_cut_order", "cuts must be sorted by start_ns")
+    }
+    prev_cut = cw.start_ns
+  }
+  let mut prev_hold = -1L
+  for i in 0..<spec.holds.length() {
+    let hw = spec.holds[i]
+    if hw.start_ns < 0L || hw.end_ns > spec.duration_ns || hw.start_ns > hw.end_ns {
+      fail("spec_hold_range", "hold '" + hw.label + "' is out of range or inverted")
+    }
+    if i > 0 && hw.start_ns < prev_hold {
+      fail("spec_hold_order", "holds must be sorted by start_ns")
+    }
+    prev_hold = hw.start_ns
+  }
+}
+
+fn build_cpu_drawn(
+  spec : film_host::FilmSpec,
+  params : film_core::ParamValues,
+  t_ns : Int64,
+) -> Array[(view::Drawn, Int, Bool)] {
+  let time_sig = signals::signal(t_ns)
+  let builder = fn(root : view::View) {
+    let _ = root.w(spec.width).h(spec.height)
+    let build = spec.build
+    build(root, time_sig.get(), params)
+  }
+  // Pure CPU Tester run (never calls host::init_offscreen), with strict invariant aborts off
+  // so verify_film can collect and return all faults cleanly in VerifyReport.
+  let t = ui::Tester::tree(
+    builder,
+    w=spec.width,
+    h=spec.height,
+    scale=spec.scale,
+    dark=spec.dark,
+    window_inset=false,
+    window_corner=0.0,
+    finish=true,
+    transitions_only=false,
+    corners_held=false,
+    presses_held=false,
+    words_over_held=false,
+    unseen_press_held=false,
+    untracked_read_held=false,
+    unnamed_press_held=false,
+    effect_in_view_held=false,
+    words_beside_held=false,
+    fanout_limit=0,
+  )
+  let drawn = match ui::view_tree() {
+    Some(tr) => tr.drawn_held()
+    None => []
+  }
+  t.dispose()
+  drawn
+}
+
+fn clear_rgba_u32(spec : film_host::FilmSpec) -> Int64 {
+  let to_u8 = fn(v : Double) -> Int {
+    let c = if v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v }
+    (c * 255.0 + 0.5).to_int()
+  }
+  film_core::pack_rgba8(to_u8(spec.clear_r), to_u8(spec.clear_g), to_u8(spec.clear_b), 255)
+}
+
+fn blend_fg_over_bg(fg : Int64, bg : Int64) -> Int64 {
+  let (fr, fg_g, fb, fa) = film_core::unpack_rgba8(fg)
+  if fa >= 255 {
+    return fg
+  }
+  let (br, bg_g, bb, _) = film_core::unpack_rgba8(bg)
+  let a = fa.to_double() / 255.0
+  let inv = 1.0 - a
+  film_core::pack_rgba8(
+    (fr.to_double() * a + br.to_double() * inv + 0.5).to_int(),
+    (fg_g.to_double() * a + bg_g.to_double() * inv + 0.5).to_int(),
+    (fb.to_double() * a + bb.to_double() * inv + 0.5).to_int(),
+    255,
+  )
+}
+
+fn effective_bg_at(
+  drawn : Array[(view::Drawn, Int, Bool)],
+  idx : Int,
+  fallback_bg : Int64,
+) -> Int64 {
+  let (node, _, _) = drawn[idx]
+  if (node.ground & 0xFFL) >= 240L {
+    return node.ground | 0xFFL
+  }
+  let cx = node.x + node.w * 0.5
+  let cy = node.y + node.h * 0.5
+  let mut bg = fallback_bg
+  for j in 0..<idx {
+    let (cand, _, _) = drawn[j]
+    if cand.alpha > 0.9 && (cand.ground & 0xFFL) >= 240L && cand.w > 0.0 && cand.h > 0.0 {
+      if cx >= cand.x && cx <= cand.x + cand.w && cy >= cand.y && cy <= cand.y + cand.h {
+        bg = cand.ground | 0xFFL
+      }
+    }
+  }
+  bg
+}
+
+fn rects_overlap(a : view::Drawn, b : view::Drawn, min_px : Double) -> Bool {
+  let ox = (if a.x + a.w < b.x + b.w { a.x + a.w } else { b.x + b.w }) -
+           (if a.x > b.x { a.x } else { b.x })
+  let oy = (if a.y + a.h < b.y + b.h { a.y + a.h } else { b.y + b.h }) -
+           (if a.y > b.y { a.y } else { b.y })
+  ox > min_px && oy > min_px
+}
+
+fn rect_contains(outer : view::Drawn, inner : view::Drawn) -> Bool {
+  inner.x >= outer.x - 0.5 &&
+  inner.y >= outer.y - 0.5 &&
+  inner.x + inner.w <= outer.x + outer.w + 0.5 &&
+  inner.y + inner.h <= outer.y + outer.h + 0.5
+}
+
+/// Zero-GPU CPU preflight verification: spec invariants, canvas bounds, zero-size collapse,
+/// same-layer text/card overlap, and WCAG AA contrast ratio.
+pub fn verify_film(
+  spec : film_host::FilmSpec,
+  params : film_core::ParamValues,
+  sample_frames : Array[Int] = [],
+) -> VerifyReport {
+  let issues : Array[VerifyIssue] = []
+  check_spec_invariants(spec, issues)
+  let total = spec.total_frames()
+  let frames = if sample_frames.length() > 0 {
+    sort_frames(sample_frames)
+  } else {
+    default_sample_frames(spec)
+  }
+  let bg_clear = clear_rgba_u32(spec)
+  let eps = 0.5
+  let checked : Array[Int] = []
+
+  for f in frames {
+    if total > 0 && (f < 0 || f >= total) {
+      issues.push(VerifyIssue::{
+        code: "frame_out_of_range",
+        severity: "fail",
+        frame: f,
+        node_id: "spec",
+        message: "requested frame " + f.to_string() + " outside [0, " + (total - 1).to_string() + "]",
+      })
+      continue
+    }
+    checked.push(f)
+    if spec.width <= 0.0 || spec.height <= 0.0 || spec.fps_num <= 0 || spec.fps_den <= 0 {
+      continue
+    }
+    let t_ns = film_core::frame_time_ns(f, spec.fps_num, spec.fps_den)
+    let drawn = build_cpu_drawn(spec, params, t_ns)
+    let visible_text : Array[(view::Drawn, Int)] = []
+    let visible_cards : Array[(view::Drawn, Int)] = []
+
+    for i in 0..<drawn.length() {
+      let (d, depth, _) = drawn[i]
+      if d.alpha <= 0.001 { continue }
+      let nid = node_id_str(d.id)
+      let payload = has_visible_payload(d)
+      let is_root = depth == 0 && d.x.abs() <= eps && d.y.abs() <= eps &&
+        (d.w - spec.width).abs() <= eps && (d.h - spec.height).abs() <= eps
+
+      if payload && (d.w <= 0.0 || d.h <= 0.0) {
+        issues.push(VerifyIssue::{
+          code: "zero_size",
+          severity: "fail",
+          frame: f,
+          node_id: nid,
+          message: "visible " + node_kind(d) + " collapsed to " + fmt_fixed(d.w, 1) + "x" + fmt_fixed(d.h, 1),
+        })
+        continue
+      }
+      if !is_root && payload && d.w > 0.0 && d.h > 0.0 {
+        if d.x < -eps || d.y < -eps || d.x + d.w > spec.width + eps || d.y + d.h > spec.height + eps {
+          issues.push(VerifyIssue::{
+            code: "out_of_bounds",
+            severity: "fail",
+            frame: f,
+            node_id: nid,
+            message: "node rect (" + fmt_fixed(d.x, 1) + "," + fmt_fixed(d.y, 1) + "," +
+              fmt_fixed(d.w, 1) + "x" + fmt_fixed(d.h, 1) + ") exceeds canvas " +
+              fmt_fixed(spec.width, 0) + "x" + fmt_fixed(spec.height, 0),
+          })
+        }
+      }
+      if !d.words.is_empty() && d.w > 0.0 && d.h > 0.0 {
+        visible_text.push((d, depth))
+        if (d.ink & 0xFFL) > 0L {
+          let bg = effective_bg_at(drawn, i, bg_clear)
+          let fg = blend_fg_over_bg(d.ink, bg)
+          let ratio = ui::contrast_ratio(fg, bg)
+          let sz = d.words_look.size
+          let wt = d.words_look.weight
+          let is_large = sz >= 24.0 || (sz >= 18.66 && wt >= 700)
+          let min_ratio = if is_large { 3.0 } else { 4.5 }
+          if ratio + 0.01 < min_ratio {
+            issues.push(VerifyIssue::{
+              code: "contrast_aa",
+              severity: "fail",
+              frame: f,
+              node_id: nid,
+              message: "text '" + d.words + "' contrast " + fmt_fixed(ratio, 2) +
+                ":1 below WCAG AA " + fmt_fixed(min_ratio, 1) + ":1",
+            })
+          }
+        }
+      } else if (d.ground & 0xFFL) >= 240L && d.w >= 24.0 && d.h >= 24.0 && !is_root && d.shapes.length() == 0 && d.lines.length() == 0 {
+        visible_cards.push((d, depth))
+      }
+    }
+
+    // Same-layer text-vs-text overlap check.
+    for i in 0..<visible_text.length() {
+      let (a, da) = visible_text[i]
+      for j in (i + 1)..<visible_text.length() {
+        let (b, db) = visible_text[j]
+        if da == db && rects_overlap(a, b, 1.0) {
+          issues.push(VerifyIssue::{
+            code: "text_overlap",
+            severity: "fail",
+            frame: f,
+            node_id: node_id_str(a.id) + "/" + node_id_str(b.id),
+            message: "overlapping text '" + a.words + "' and '" + b.words + "'",
+          })
+        }
+      }
+    }
+
+    // Same-layer distinct opaque card overlap check (skip parent/child containment).
+    for i in 0..<visible_cards.length() {
+      let (a, da) = visible_cards[i]
+      for j in (i + 1)..<visible_cards.length() {
+        let (b, db) = visible_cards[j]
+        if da == db && !rect_contains(a, b) && !rect_contains(b, a) && rects_overlap(a, b, 1.0) {
+          issues.push(VerifyIssue::{
+            code: "card_overlap",
+            severity: "fail",
+            frame: f,
+            node_id: node_id_str(a.id) + "/" + node_id_str(b.id),
+            message: "overlapping same-layer cards",
+          })
+        }
+      }
+    }
+  }
+
+  let mut ok = true
+  for it in issues {
+    if it.severity == "fail" {
+      ok = false
+      break
+    }
+  }
+  VerifyReport::{
+    ok,
+    spec_id: spec.id,
+    width: spec.width,
+    height: spec.height,
+    total_frames: total,
+    checked_frames: checked,
+    issues,
+  }
+}
+
+/// Dump exact CPU layout node geometry for a single frame.
+pub fn inspect_layout(
+  spec : film_host::FilmSpec,
+  params : film_core::ParamValues,
+  frame_idx : Int,
+) -> Result[LayoutDump, String] {
+  let total = spec.total_frames()
+  if frame_idx < 0 || (total > 0 && frame_idx >= total) {
+    return Err("frame index " + frame_idx.to_string() + " out of range [0, " + (total - 1).to_string() + "]")
+  }
+  let t_ns = film_core::frame_time_ns(frame_idx, spec.fps_num, spec.fps_den)
+  let drawn = build_cpu_drawn(spec, params, t_ns)
+  let nodes : Array[LayoutNode] = []
+  for pair in drawn {
+    let (d, depth, _) = pair
+    if d.alpha <= 0.001 { continue }
+    nodes.push(LayoutNode::{
+      id: node_id_str(d.id),
+      depth,
+      x: d.x,
+      y: d.y,
+      w: d.w,
+      h: d.h,
+      alpha: d.alpha,
+      ground: d.ground,
+      ink: d.ink,
+      words: d.words,
+      font_size: d.words_look.size,
+      font_weight: d.words_look.weight,
+      kind: node_kind(d),
+    })
+  }
+  Ok(LayoutDump::{
+    spec_id: spec.id,
+    frame: frame_idx,
+    time_ns: t_ns,
+    width: spec.width,
+    height: spec.height,
+    nodes,
+  })
+}
+
+/// Compare two layout dumps and report added, removed, and moved/resized nodes.
+pub fn diff_layout(dump_a : LayoutDump, dump_b : LayoutDump) -> LayoutDiff {
+  let matched_b = FixedArray::make(dump_b.nodes.length(), false)
+  let removed : Array[LayoutNode] = []
+  let moved : Array[LayoutDelta] = []
+  let mut unchanged = 0
+  let eps = 0.01
+
+  for na in dump_a.nodes {
+    let mut found = -1
+    for j in 0..<dump_b.nodes.length() {
+      if !matched_b[j] && dump_b.nodes[j].id == na.id {
+        found = j
+        break
+      }
+    }
+    if found < 0 {
+      removed.push(na)
+    } else {
+      matched_b[found] = true
+      let nb = dump_b.nodes[found]
+      let dx = nb.x - na.x
+      let dy = nb.y - na.y
+      let dw = nb.w - na.w
+      let dh = nb.h - na.h
+      if dx.abs() > eps || dy.abs() > eps || dw.abs() > eps || dh.abs() > eps || na.words != nb.words {
+        moved.push(LayoutDelta::{
+          id: na.id,
+          kind: nb.kind,
+          dx,
+          dy,
+          dw,
+          dh,
+          before_words: na.words,
+          after_words: nb.words,
+        })
+      } else {
+        unchanged = unchanged + 1
+      }
+    }
+  }
+  let added : Array[LayoutNode] = []
+  for j in 0..<dump_b.nodes.length() {
+    if !matched_b[j] {
+      added.push(dump_b.nodes[j])
+    }
+  }
+  LayoutDiff::{
+    from_frame: dump_a.frame,
+    to_frame: dump_b.frame,
+    added,
+    removed,
+    moved,
+    unchanged_count: unchanged,
+  }
+}

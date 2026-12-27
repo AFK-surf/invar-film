@@ -1,0 +1,504 @@
+// Lossless PNG/WebP pixel diff with amplified heatmap, lockstep video diff with
+// compressed packet SHA-256 hashing, and synchronized side-by-side A/B lab MP4 synthesis.
+
+import "ffmpeg"
+import "film_encode"
+
+pub struct ImageDiffReport {
+  pub before_path : String
+  pub after_path : String
+  pub width : Int
+  pub height : Int
+  pub total_pixels : Int
+  pub changed_pixels : Int
+  pub changed_pct : Double
+  pub max_channel_delta : Int
+  pub mean_abs_delta : Double
+  pub identical : Bool
+  pub heatmap_path : String
+}
+
+pub fn ImageDiffReport::to_json(self : ImageDiffReport) -> String {
+  "{" +
+  "\"before_path\":" + json_esc(self.before_path) + "," +
+  "\"after_path\":" + json_esc(self.after_path) + "," +
+  "\"width\":" + self.width.to_string() + "," +
+  "\"height\":" + self.height.to_string() + "," +
+  "\"total_pixels\":" + self.total_pixels.to_string() + "," +
+  "\"changed_pixels\":" + self.changed_pixels.to_string() + "," +
+  "\"changed_pct\":" + fmt_fixed(self.changed_pct, 4) + "," +
+  "\"max_channel_delta\":" + self.max_channel_delta.to_string() + "," +
+  "\"mean_abs_delta\":" + fmt_fixed(self.mean_abs_delta, 4) + "," +
+  "\"identical\":" + (if self.identical { "true" } else { "false" }) + "," +
+  "\"heatmap_path\":" + json_esc(self.heatmap_path) +
+  "}"
+}
+
+pub struct VideoFrameDiff {
+  pub frame : Int
+  pub changed_pixels : Int
+  pub max_channel_delta : Int
+  pub mean_abs_delta : Double
+}
+
+pub struct VideoDiffReport {
+  pub before_path : String
+  pub after_path : String
+  pub before_frames : Int
+  pub after_frames : Int
+  pub before_width : Int
+  pub before_height : Int
+  pub after_width : Int
+  pub after_height : Int
+  pub resolution_match : Bool
+  pub frame_count_match : Bool
+  pub changed_frames : Int
+  pub max_channel_delta : Int
+  pub mean_abs_delta : Double
+  pub before_packet_sha256 : String
+  pub after_packet_sha256 : String
+  pub packets_identical : Bool
+  pub frames_identical : Bool
+  pub worst_frames : Array[VideoFrameDiff]
+}
+
+pub fn VideoDiffReport::to_json(self : VideoDiffReport) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i in 0..<self.worst_frames.length() {
+    if i > 0 { sb.write_string(",") }
+    let wf = self.worst_frames[i]
+    sb.write_string(
+      "{\"frame\":" + wf.frame.to_string() +
+      ",\"changed_pixels\":" + wf.changed_pixels.to_string() +
+      ",\"max_channel_delta\":" + wf.max_channel_delta.to_string() +
+      ",\"mean_abs_delta\":" + fmt_fixed(wf.mean_abs_delta, 4) + "}",
+    )
+  }
+  sb.write_string("]")
+  "{" +
+  "\"before_path\":" + json_esc(self.before_path) + "," +
+  "\"after_path\":" + json_esc(self.after_path) + "," +
+  "\"before_frames\":" + self.before_frames.to_string() + "," +
+  "\"after_frames\":" + self.after_frames.to_string() + "," +
+  "\"before_width\":" + self.before_width.to_string() + "," +
+  "\"before_height\":" + self.before_height.to_string() + "," +
+  "\"after_width\":" + self.after_width.to_string() + "," +
+  "\"after_height\":" + self.after_height.to_string() + "," +
+  "\"resolution_match\":" + (if self.resolution_match { "true" } else { "false" }) + "," +
+  "\"frame_count_match\":" + (if self.frame_count_match { "true" } else { "false" }) + "," +
+  "\"changed_frames\":" + self.changed_frames.to_string() + "," +
+  "\"max_channel_delta\":" + self.max_channel_delta.to_string() + "," +
+  "\"mean_abs_delta\":" + fmt_fixed(self.mean_abs_delta, 4) + "," +
+  "\"before_packet_sha256\":" + json_esc(self.before_packet_sha256) + "," +
+  "\"after_packet_sha256\":" + json_esc(self.after_packet_sha256) + "," +
+  "\"packets_identical\":" + (if self.packets_identical { "true" } else { "false" }) + "," +
+  "\"frames_identical\":" + (if self.frames_identical { "true" } else { "false" }) + "," +
+  "\"worst_frames\":" + sb.to_string() +
+  "}"
+}
+
+pub struct LabReport {
+  pub before_path : String
+  pub after_path : String
+  pub out_mp4 : String
+  pub width : Int
+  pub height : Int
+  pub fps_num : Int
+  pub fps_den : Int
+  pub frames_written : Int
+  pub encoder : String
+}
+
+pub fn LabReport::to_json(self : LabReport) -> String {
+  "{" +
+  "\"before_path\":" + json_esc(self.before_path) + "," +
+  "\"after_path\":" + json_esc(self.after_path) + "," +
+  "\"out_mp4\":" + json_esc(self.out_mp4) + "," +
+  "\"width\":" + self.width.to_string() + "," +
+  "\"height\":" + self.height.to_string() + "," +
+  "\"fps_num\":" + self.fps_num.to_string() + "," +
+  "\"fps_den\":" + self.fps_den.to_string() + "," +
+  "\"frames_written\":" + self.frames_written.to_string() + "," +
+  "\"encoder\":" + json_esc(self.encoder) +
+  "}"
+}
+
+fn iabs(x : Int) -> Int {
+  if x < 0 { -x } else { x }
+}
+
+fn imax(a : Int, b : Int) -> Int {
+  if a > b { a } else { b }
+}
+
+/// Lossless pixel-by-pixel comparison of two PNG/WebP images, with optional amplified heatmap PNG.
+pub fn diff_images(
+  w : World,
+  before_png : String,
+  after_png : String,
+  out_heatmap : String = "",
+) -> Result[ImageDiffReport, String] {
+  let outputs : Array[String] = if out_heatmap.is_empty() { [] } else { [out_heatmap] }
+  if outputs.length() > 0 {
+    film_encode::check_no_path_collisions(w, [before_png, after_png], outputs)?
+  }
+  let (bw, bh, brgba) = decode_image_rgba(w, before_png)?
+  let (aw, ah, argba) = decode_image_rgba(w, after_png)?
+  if bw != aw || bh != ah {
+    return Err(
+      "image dimension mismatch: before=" + bw.to_string() + "x" + bh.to_string() +
+      " after=" + aw.to_string() + "x" + ah.to_string(),
+    )
+  }
+  let total_pixels = bw * bh
+  let need_map = !out_heatmap.is_empty()
+  let heatmap = if need_map { Bytes::new(total_pixels * 4) } else { Bytes::new(0) }
+  let mut changed = 0
+  let mut max_delta = 0
+  let mut sum_delta = 0L
+  for p in 0..<total_pixels {
+    let off = p * 4
+    let r0 = brgba[off].to_int() & 0xFF
+    let g0 = brgba[off + 1].to_int() & 0xFF
+    let b0 = brgba[off + 2].to_int() & 0xFF
+    let a0 = brgba[off + 3].to_int() & 0xFF
+    let r1 = argba[off].to_int() & 0xFF
+    let g1 = argba[off + 1].to_int() & 0xFF
+    let b1 = argba[off + 2].to_int() & 0xFF
+    let a1 = argba[off + 3].to_int() & 0xFF
+    let dr = iabs(r1 - r0)
+    let dg = iabs(g1 - g0)
+    let db = iabs(b1 - b0)
+    let da = iabs(a1 - a0)
+    let mx = imax(imax(dr, dg), imax(db, da))
+    sum_delta = sum_delta + (dr + dg + db + da).to_int64()
+    if mx > 0 {
+      changed = changed + 1
+      if mx > max_delta { max_delta = mx }
+      if need_map {
+        let amp = if mx * 8 > 255 { 255 } else { mx * 8 }
+        heatmap[off] = (255).to_byte()
+        heatmap[off + 1] = (if amp > 180 { 80 } else { 255 - amp }).to_byte()
+        heatmap[off + 2] = (if amp > 120 { 40 } else { 140 - amp }).to_byte()
+        heatmap[off + 3] = (255).to_byte()
+      }
+    } else if need_map {
+      let gray = (r0 * 77 + g0 * 150 + b0 * 29) >> 10 // dimmed ~25% luma
+      heatmap[off] = gray.to_byte()
+      heatmap[off + 1] = gray.to_byte()
+      heatmap[off + 2] = gray.to_byte()
+      heatmap[off + 3] = (255).to_byte()
+    }
+  }
+  if need_map {
+    let png_bytes = film_encode::encode_png_bytes(bw, bh, heatmap)?
+    atomic_write_bytes(w, out_heatmap, png_bytes)?
+  }
+  let pct = if total_pixels > 0 { (changed.to_double() * 100.0) / total_pixels.to_double() } else { 0.0 }
+  let mean = if total_pixels > 0 { sum_delta.to_double() / (total_pixels.to_int64() * 4L).to_double() } else { 0.0 }
+  Ok(ImageDiffReport::{
+    before_path: before_png,
+    after_path: after_png,
+    width: bw,
+    height: bh,
+    total_pixels,
+    changed_pixels: changed,
+    changed_pct: pct,
+    max_channel_delta: max_delta,
+    mean_abs_delta: mean,
+    identical: changed == 0,
+    heatmap_path: out_heatmap,
+  })
+}
+
+fn hash_video_packets_sha256(path : String, stream_idx : Int) -> Result[String, String] {
+  let pr = match ffmpeg::PacketReader::open(ffmpeg::Source::File(path), stream=Some(stream_idx), data=true) {
+    Ok(r) => r
+    Err(e) => return Err("failed to open packet reader for '" + path + "': " + e.message())
+  }
+  let sha = Sha256::new()
+  while true {
+    match pr.next() {
+      Ok(Some(pkt)) => {
+        if pkt.data.length() > 0 {
+          sha.update(pkt.data)
+        }
+      }
+      Ok(None) => break
+      Err(e) => {
+        let _ = pr.close()
+        return Err("packet read failed for '" + path + "': " + e.message())
+      }
+    }
+  }
+  let _ = pr.close()
+  Ok(sha.finish_hex())
+}
+
+/// Compare two videos frame-by-frame and hash their raw compressed video packet payloads via SHA-256.
+pub fn diff_videos(
+  _w : World,
+  before_vid : String,
+  after_vid : String,
+) -> Result[VideoDiffReport, String] {
+  let b_info = match ffmpeg::probe(before_vid) {
+    Ok(mi) => mi
+    Err(e) => return Err("failed to probe '" + before_vid + "': " + e.message())
+  }
+  let a_info = match ffmpeg::probe(after_vid) {
+    Ok(mi) => mi
+    Err(e) => return Err("failed to probe '" + after_vid + "': " + e.message())
+  }
+  let bs = find_primary_video_stream(b_info)?
+  let a_st = find_primary_video_stream(a_info)?
+  let b_hash = hash_video_packets_sha256(before_vid, bs.index)?
+  let a_hash = hash_video_packets_sha256(after_vid, a_st.index)?
+  let packets_identical = b_hash == a_hash
+  let res_match = bs.width == a_st.width && bs.height == a_st.height
+
+  let ro = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: true, audio: false }
+  let rb = match ffmpeg::Reader::open(before_vid, ro) {
+    Ok(r) => r
+    Err(e) => return Err("failed to open '" + before_vid + "': " + e.message())
+  }
+  let ra = match ffmpeg::Reader::open(after_vid, ro) {
+    Ok(r) => r
+    Err(e) => { let _ = rb.close(); return Err("failed to open '" + after_vid + "': " + e.message()) }
+  }
+  let mut b_frames = 0
+  let mut a_frames = 0
+  let mut changed_frames = 0
+  let mut global_max = 0
+  let mut sum_mean = 0.0
+  let mut compared = 0
+  let worst : Array[VideoFrameDiff] = []
+
+  while true {
+    let fb = loop_next_video_frame(rb)?
+    let fa = loop_next_video_frame(ra)?
+    match (fb, fa) {
+      (None, None) => break
+      (Some(_), None) => b_frames = b_frames + 1
+      (None, Some(_)) => a_frames = a_frames + 1
+      (Some(vb), Some(va)) => {
+        let f_idx = b_frames
+        b_frames = b_frames + 1
+        a_frames = a_frames + 1
+        if res_match && vb.width == va.width && vb.height == va.height {
+          let px = vb.width * vb.height
+          let mut f_changed = 0
+          let mut f_max = 0
+          let mut f_sum = 0L
+          for p in 0..<px {
+            let off = p * 4
+            let dr = iabs((va.rgba[off].to_int() & 0xFF) - (vb.rgba[off].to_int() & 0xFF))
+            let dg = iabs((va.rgba[off + 1].to_int() & 0xFF) - (vb.rgba[off + 1].to_int() & 0xFF))
+            let db = iabs((va.rgba[off + 2].to_int() & 0xFF) - (vb.rgba[off + 2].to_int() & 0xFF))
+            let da = iabs((va.rgba[off + 3].to_int() & 0xFF) - (vb.rgba[off + 3].to_int() & 0xFF))
+            let mx = imax(imax(dr, dg), imax(db, da))
+            f_sum = f_sum + (dr + dg + db + da).to_int64()
+            if mx > 0 {
+              f_changed = f_changed + 1
+              if mx > f_max { f_max = mx }
+            }
+          }
+          let f_mean = if px > 0 { f_sum.to_double() / (px.to_int64() * 4L).to_double() } else { 0.0 }
+          sum_mean = sum_mean + f_mean
+          compared = compared + 1
+          if f_changed > 0 {
+            changed_frames = changed_frames + 1
+            if f_max > global_max { global_max = f_max }
+            if worst.length() < 20 {
+              worst.push(VideoFrameDiff::{ frame: f_idx, changed_pixels: f_changed, max_channel_delta: f_max, mean_abs_delta: f_mean })
+            }
+          }
+        }
+      }
+    }
+  }
+  let _ = rb.close()
+  let _ = ra.close()
+  let count_match = b_frames == a_frames
+  let mean_abs = if compared > 0 { sum_mean / compared.to_double() } else { 0.0 }
+  let frames_identical = res_match && count_match && changed_frames == 0
+  Ok(VideoDiffReport::{
+    before_path: before_vid,
+    after_path: after_vid,
+    before_frames: b_frames,
+    after_frames: a_frames,
+    before_width: bs.width,
+    before_height: bs.height,
+    after_width: a_st.width,
+    after_height: a_st.height,
+    resolution_match: res_match,
+    frame_count_match: count_match,
+    changed_frames,
+    max_channel_delta: global_max,
+    mean_abs_delta: mean_abs,
+    before_packet_sha256: b_hash,
+    after_packet_sha256: a_hash,
+    packets_identical,
+    frames_identical,
+    worst_frames: worst,
+  })
+}
+
+fn loop_next_video_frame(reader : ffmpeg::Reader) -> Result[Option[ffmpeg::VideoFrame], String] {
+  while true {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => return Ok(Some(vf)),
+      Ok(Some(_)) => ()
+      Ok(None) => return Ok(None)
+      Err(e) => return Err("video decode failed: " + e.message())
+    }
+  }
+  Ok(None)
+}
+
+fn draw_badge(buf : Bytes, bw : Int, bh : Int, x : Int, y : Int, label : String) -> Unit {
+  let sc = if bw >= 1280 { 2 } else { 1 }
+  let pad_x = 6 * sc
+  let pad_y = 4 * sc
+  let tw = label.length() * 6 * sc - sc
+  let th = 7 * sc
+  fill_rect_rgba(buf, bw, bh, x, y, tw + pad_x * 2, th + pad_y * 2, 11, 14, 20, 195)
+  draw_text_5x7(buf, bw, bh, x + pad_x, y + pad_y, label, sc, 248, 250, 252)
+}
+
+/// Synthesize a synchronized full-rate side-by-side A/B comparison MP4 (`2*W x H`)
+/// with a centered divider and `BEFORE` / `AFTER` top corner labels.
+pub fn build_ab_lab_video(
+  w : World,
+  before_vid : String,
+  after_vid : String,
+  out_mp4 : String,
+) -> Result[LabReport, String] {
+  film_encode::check_no_path_collisions(w, [before_vid, after_vid], [out_mp4])?
+  let b_info = match ffmpeg::probe(before_vid) {
+    Ok(mi) => mi
+    Err(e) => return Err("failed to probe '" + before_vid + "': " + e.message())
+  }
+  let a_info = match ffmpeg::probe(after_vid) {
+    Ok(mi) => mi
+    Err(e) => return Err("failed to probe '" + after_vid + "': " + e.message())
+  }
+  let bs = find_primary_video_stream(b_info)?
+  let a_st = find_primary_video_stream(a_info)?
+  if bs.width != a_st.width || bs.height != a_st.height {
+    return Err(
+      "lab video dimensions must match: before=" + bs.width.to_string() + "x" + bs.height.to_string() +
+      " after=" + a_st.width.to_string() + "x" + a_st.height.to_string(),
+    )
+  }
+  let b_fps = if bs.fps_num > 0 && bs.fps_den > 0 { bs.fps_num.to_double() / bs.fps_den.to_double() } else { 0.0 }
+  let a_fps = if a_st.fps_num > 0 && a_st.fps_den > 0 { a_st.fps_num.to_double() / a_st.fps_den.to_double() } else { 0.0 }
+  if b_fps <= 0.0 || a_fps <= 0.0 || (b_fps - a_fps).abs() > 0.01 {
+    return Err("lab video frame rates must match: before=" + fmt_fixed(b_fps, 3) + " after=" + fmt_fixed(a_fps, 3))
+  }
+  let vw = bs.width
+  let vh = bs.height
+  if (vh & 1) != 0 {
+    return Err("lab video height must be even for yuv420p encoding, got " + vh.to_string())
+  }
+  let out_w = vw * 2
+  let out_h = vh
+  ensure_parent_dir(w, out_mp4)?
+  let tmp_dir = film_encode::make_temp_dir_in(w, parent_dir(out_mp4), "fv-lab")?
+  let tmp_out = tmp_dir + "/lab.mp4"
+  let cleanup = fn() {
+    let _ = fs::remove_file(w, tmp_out)
+    let _ = fs::remove_dir(w, tmp_dir)
+  }
+  let writer = match film_encode::open_video_writer(tmp_out, out_w, out_h, bs.fps_num, bs.fps_den, film_encode::EncodeProfile::High, 0) {
+    Ok(wr) => wr
+    Err(e) => { cleanup(); return Err(e) }
+  }
+  let ro = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: true, audio: false }
+  let rb = match ffmpeg::Reader::open(before_vid, ro) {
+    Ok(r) => r
+    Err(e) => { writer.close(); cleanup(); return Err("failed to open '" + before_vid + "': " + e.message()) }
+  }
+  let ra = match ffmpeg::Reader::open(after_vid, ro) {
+    Ok(r) => r
+    Err(e) => { let _ = rb.close(); writer.close(); cleanup(); return Err("failed to open '" + after_vid + "': " + e.message()) }
+  }
+  let frame = Bytes::new(out_w * out_h * 4)
+  let row_bytes = vw * 4
+  let mut count = 0
+  let mut err_msg = ""
+  while true {
+    let fb = match loop_next_video_frame(rb) {
+      Ok(v) => v
+      Err(e) => { err_msg = e; break }
+    }
+    let fa = match loop_next_video_frame(ra) {
+      Ok(v) => v
+      Err(e) => { err_msg = e; break }
+    }
+    match (fb, fa) {
+      (None, None) => break
+      (Some(_), None) | (None, Some(_)) => {
+        err_msg = "lab video frame counts differ at frame " + count.to_string()
+        break
+      }
+      (Some(vb), Some(va)) => {
+        for y in 0..<out_h {
+          let src_row = y * row_bytes
+          let dst_l = y * out_w * 4
+          let dst_r = dst_l + row_bytes
+          for b in 0..<row_bytes {
+            frame[dst_l + b] = vb.rgba[src_row + b]
+            frame[dst_r + b] = va.rgba[src_row + b]
+          }
+        }
+        // Centered 2px seam divider along columns [vw-1, vw] keeps output width exact at 2*W.
+        fill_rect_rgba(frame, out_w, out_h, vw - 1, 0, 2, out_h, 255, 255, 255, 220)
+        if out_h >= 40 && vw >= 80 {
+          draw_badge(frame, out_w, out_h, 10, 10, "BEFORE")
+          draw_badge(frame, out_w, out_h, vw + 10, 10, "AFTER")
+        }
+        match writer.write_frame(frame) {
+          Ok(()) => count = count + 1
+          Err(e) => { err_msg = e; break }
+        }
+      }
+    }
+  }
+  let _ = rb.close()
+  let _ = ra.close()
+  if !err_msg.is_empty() {
+    writer.close()
+    cleanup()
+    return Err(err_msg)
+  }
+  if count == 0 {
+    writer.close()
+    cleanup()
+    return Err("lab produced zero frames")
+  }
+  match writer.finish() {
+    Ok(()) => ()
+    Err(e) => { cleanup(); return Err(e) }
+  }
+  match fs::rename(w, tmp_out, out_mp4) {
+    Ok(()) => {
+      let _ = fs::remove_dir(w, tmp_dir)
+    }
+    Err(_) => {
+      cleanup()
+      return Err("failed to commit lab output: " + out_mp4)
+    }
+  }
+  Ok(LabReport::{
+    before_path: before_vid,
+    after_path: after_vid,
+    out_mp4,
+    width: out_w,
+    height: out_h,
+    fps_num: bs.fps_num,
+    fps_den: bs.fps_den,
+    frames_written: count,
+    encoder: writer.choice.encoder,
+  })
+}

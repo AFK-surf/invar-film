@@ -5,6 +5,7 @@ members = [
   "packages/film_encode",
   "packages/film_host",
   "packages/film_stage",
+  "packages/film_verify",
   "examples/relay_pulse",
   "examples/architecture_blueprint",
   "examples/stage_showcase",

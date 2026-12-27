@@ -8,6 +8,7 @@ description = "Native pure-Pion CLI (`invar-film`) for doctor, init, params, ren
 film_core = { path = "../film_core" }
 film_encode = { path = "../film_encode" }
 film_host = { path = "../film_host" }
+film_verify = { path = "../film_verify" }
 relay_pulse = { path = "../../examples/relay_pulse" }
 architecture_blueprint = { path = "../../examples/architecture_blueprint" }
 fs = { std = true }

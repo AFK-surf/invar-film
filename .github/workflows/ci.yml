@@ -112,6 +112,14 @@ jobs:
           echo "film_stage tests took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::film_stage tests took ${dt}s (>60s)"; fi
 
+      - name: Test film_verify (CPU layout, diff, lab, QA, sheet, project)
+        run: |
+          t0=$(date +%s)
+          pionc test --json packages/film_verify
+          dt=$(( $(date +%s) - t0 ))
+          echo "film_verify tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::film_verify tests took ${dt}s (>60s)"; fi
+
       - name: Build invar-film CLI on Linux
         run: |
           t0=$(date +%s)
@@ -188,6 +196,14 @@ jobs:
           echo "film_stage tests took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::film_stage tests took ${dt}s (>60s)"; fi
 
+      - name: Test film_verify (red/green QA, diff, lab, sheet, proof, project)
+        run: |
+          t0=$(date +%s)
+          pionc test --json packages/film_verify
+          dt=$(( $(date +%s) - t0 ))
+          echo "film_verify tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::film_verify tests took ${dt}s (>60s)"; fi
+
       - name: Test invar_film_cli (init sentinel & templates)
         run: |
           t0=$(date +%s)
@@ -220,6 +236,11 @@ jobs:
           ./out/invar-film render relay_pulse --chunk 1/2 --out out/c1.mp4 --audio-wav out/mix.wav
           ./out/invar-film render relay_pulse --chunk 2/2 --out out/c2.mp4
           ./out/invar-film join --inputs out/c1.mp4,out/c2.mp4 --audio out/mix.wav --out out/joined.mp4
+          ./out/invar-film catalog qa --json | grep -q '"qa"'
+          ./out/invar-film verify architecture_blueprint --json
+          ./out/invar-film qa out/joined.mp4 --audio-wav out/mix.wav --json
+          ./out/invar-film sheet out/joined.mp4 --cols 3 --audio-wav out/mix.wav --out out/sheet.png --json
+          test -s out/sheet.png
           ls -lh out/
           dt=$(( $(date +%s) - t0 ))
           echo "Smoke renders took ${dt}s"

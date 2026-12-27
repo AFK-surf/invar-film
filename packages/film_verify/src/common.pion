@@ -1,0 +1,685 @@
+// Shared helpers for film_verify: JSON formatting, atomic writes, image I/O,
+// pure-Pion SHA-256, linear-light LUTs, drawing primitives, and crisp 5x7 bitmap text.
+
+import "ffmpeg"
+import "film_core"
+import "film_encode"
+import "fs"
+import "png"
+import "webp"
+
+pub fn find_primary_video_stream(info : ffmpeg::MediaInfo) -> Result[ffmpeg::StreamInfo, String] {
+  match info.video {
+    Some(idx) => {
+      for s in info.streams {
+        if s.index == idx && s.kind == ffmpeg::StreamKind::Video && !s.attached_picture {
+          return Ok(s)
+        }
+      }
+    }
+    None => ()
+  }
+  for s in info.streams {
+    if s.kind == ffmpeg::StreamKind::Video && !s.attached_picture {
+      return Ok(s)
+    }
+  }
+  Err("file contains no video stream")
+}
+
+pub fn has_audio_stream(info : ffmpeg::MediaInfo) -> Bool {
+  if info.audio.is_some() {
+    return true
+  }
+  for s in info.streams {
+    if s.kind == ffmpeg::StreamKind::Audio {
+      return true
+    }
+  }
+  false
+}
+
+pub fn read_f32_le(b : Bytes, off : Int) -> Double {
+  let bits = (b[off].to_int() & 0xFF) |
+             ((b[off + 1].to_int() & 0xFF) << 8) |
+             ((b[off + 2].to_int() & 0xFF) << 16) |
+             ((b[off + 3].to_int() & 0xFF) << 24)
+  let sign = if (bits & 0x80000000) != 0 { -1.0 } else { 1.0 }
+  let exp = (bits >> 23) & 0xFF
+  let mant = bits & 0x7FFFFF
+  if exp == 0 {
+    if mant == 0 { 0.0 } else { sign * mant.to_double() * (2.0).pow(-149.0) }
+  } else if exp == 255 {
+    0.0
+  } else {
+    sign * (1.0 + mant.to_double() / 8388608.0) * (2.0).pow((exp - 127).to_double())
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON & numeric formatting
+// ---------------------------------------------------------------------------------------------
+
+fn hex_nibble(n : Int) -> String {
+  let digits = "0123456789abcdef"
+  let i = n & 15
+  digits.slice(i, i + 1)
+}
+
+pub fn json_esc(s : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("\"")
+  for i in 0..<s.length() {
+    let ch = s.code_unit_at(i)
+    if ch == 34 {
+      sb.write_string("\\\"")
+    } else if ch == 92 {
+      sb.write_string("\\\\")
+    } else if ch == 8 {
+      sb.write_string("\\b")
+    } else if ch == 12 {
+      sb.write_string("\\f")
+    } else if ch == 10 {
+      sb.write_string("\\n")
+    } else if ch == 13 {
+      sb.write_string("\\r")
+    } else if ch == 9 {
+      sb.write_string("\\t")
+    } else if ch >= 0 && ch < 32 {
+      sb.write_string("\\u00")
+      sb.write_string(hex_nibble(ch >> 4))
+      sb.write_string(hex_nibble(ch))
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.write_string("\"")
+  sb.to_string()
+}
+
+pub fn fmt_fixed(v : Double, decimals : Int) -> String {
+  if !film_core::is_finite(v) {
+    return "0.0"
+  }
+  let neg = v < 0.0
+  let mag = if neg { -v } else { v }
+  let mut scale = 1L
+  for _ in 0..<decimals {
+    scale = scale * 10L
+  }
+  let scaled = (mag * scale.to_double() + 0.5).to_int64()
+  let whole = scaled / scale
+  let frac = scaled % scale
+  let mut frac_str = frac.to_string()
+  while frac_str.length() < decimals {
+    frac_str = "0" + frac_str
+  }
+  let sign = if neg && scaled > 0L { "-" } else { "" }
+  if decimals <= 0 {
+    sign + whole.to_string()
+  } else {
+    sign + whole.to_string() + "." + frac_str
+  }
+}
+
+pub fn json_str_array(items : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i in 0..<items.length() {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string(json_esc(items[i]))
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+pub fn json_int_array(items : Array[Int]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i in 0..<items.length() {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string(items[i].to_string())
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+pub fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+pub fn ends_with_ci(s : String, suffix : String) -> Bool {
+  if s.length() < suffix.length() {
+    return false
+  }
+  let off = s.length() - suffix.length()
+  for i in 0..<suffix.length() {
+    let mut a = s.code_unit_at(off + i)
+    let mut b = suffix.code_unit_at(i)
+    if a >= 65 && a <= 90 { a = a + 32 }
+    if b >= 65 && b <= 90 { b = b + 32 }
+    if a != b {
+      return false
+    }
+  }
+  true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Path & atomic filesystem helpers
+// ---------------------------------------------------------------------------------------------
+
+pub fn parent_dir(path : String) -> String {
+  let mut last = -1
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 47 {
+      last = i
+    }
+  }
+  if last < 0 {
+    "."
+  } else if last == 0 {
+    "/"
+  } else {
+    path.slice(0, last)
+  }
+}
+
+pub fn base_name(path : String) -> String {
+  let mut last = -1
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 47 {
+      last = i
+    }
+  }
+  if last < 0 { path } else { path.slice(last + 1, path.length()) }
+}
+
+pub fn join_path(base : String, rel : String) -> String {
+  if rel.is_empty() || rel.code_unit_at(0) == 47 {
+    rel
+  } else if base.is_empty() || base == "." {
+    rel
+  } else if base.slice(base.length() - 1, base.length()) == "/" {
+    base + rel
+  } else {
+    base + "/" + rel
+  }
+}
+
+pub fn ensure_parent_dir(w : World, path : String) -> Result[Unit, String] {
+  let dir = parent_dir(path)
+  if dir == "." || dir == "/" {
+    return Ok(())
+  }
+  match fs::create_dir_all(w, dir) {
+    Ok(_) => Ok(())
+    Err(_) => Err("failed to create directory: " + dir)
+  }
+}
+
+pub fn atomic_write_bytes(w : World, out_path : String, data : Bytes) -> Result[Unit, String] {
+  ensure_parent_dir(w, out_path)?
+  let dir = parent_dir(out_path)
+  let tmp_dir = film_encode::make_temp_dir_in(w, dir, "fv-write")?
+  let tmp_path = tmp_dir + "/payload.tmp"
+  let f = match fs::create_new(w, tmp_path) {
+    Ok(file) => file
+    Err(_) => {
+      let _ = fs::remove_dir(w, tmp_dir)
+      return Err("failed to create temp file in " + tmp_dir)
+    }
+  }
+  match fs::write_all(w, f, data) {
+    Ok(()) => {
+      let _ = fs::close(w, f)
+    }
+    Err(_) => {
+      let _ = fs::close(w, f)
+      let _ = fs::remove_file(w, tmp_path)
+      let _ = fs::remove_dir(w, tmp_dir)
+      return Err("failed to write temp file: " + tmp_path)
+    }
+  }
+  match fs::rename(w, tmp_path, out_path) {
+    Ok(()) => {
+      let _ = fs::remove_dir(w, tmp_dir)
+      Ok(())
+    }
+    Err(_) => {
+      let _ = fs::remove_file(w, tmp_path)
+      let _ = fs::remove_dir(w, tmp_dir)
+      Err("failed to commit output file: " + out_path)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure-Pion SHA-256 (streaming, Int64-masked to avoid unsigned overflow traps)
+// ---------------------------------------------------------------------------------------------
+
+let sha256_k : Array[Int64] = [
+  0x428a2f98L, 0x71374491L, 0xb5c0fbcfL, 0xe9b5dba5L, 0x3956c25bL, 0x59f111f1L, 0x923f82a4L, 0xab1c5ed5L,
+  0xd807aa98L, 0x12835b01L, 0x243185beL, 0x550c7dc3L, 0x72be5d74L, 0x80deb1feL, 0x9bdc06a7L, 0xc19bf174L,
+  0xe49b69c1L, 0xefbe4786L, 0x0fc19dc6L, 0x240ca1ccL, 0x2de92c6fL, 0x4a7484aaL, 0x5cb0a9dcL, 0x76f988daL,
+  0x983e5152L, 0xa831c66dL, 0xb00327c8L, 0xbf597fc7L, 0xc6e00bf3L, 0xd5a79147L, 0x06ca6351L, 0x14292967L,
+  0x27b70a85L, 0x2e1b2138L, 0x4d2c6dfcL, 0x53380d13L, 0x650a7354L, 0x766a0abbL, 0x81c2c92eL, 0x92722c85L,
+  0xa2bfe8a1L, 0xa81a664bL, 0xc24b8b70L, 0xc76c51a3L, 0xd192e819L, 0xd6990624L, 0xf40e3585L, 0x106aa070L,
+  0x19a4c116L, 0x1e376c08L, 0x2748774cL, 0x34b0bcb5L, 0x391c0cb3L, 0x4ed8aa4aL, 0x5b9cca4fL, 0x682e6ff3L,
+  0x748f82eeL, 0x78a5636fL, 0x84c87814L, 0x8cc70208L, 0x90befffaL, 0xa4506cebL, 0xbef9a3f7L, 0xc67178f2L,
+]
+
+fn rotr32(x : Int64, n : Int) -> Int64 {
+  let u = x & 0xFFFFFFFFL
+  ((u >> n) | (u << (32 - n))) & 0xFFFFFFFFL
+}
+
+pub struct Sha256 {
+  mut h0 : Int64
+  mut h1 : Int64
+  mut h2 : Int64
+  mut h3 : Int64
+  mut h4 : Int64
+  mut h5 : Int64
+  mut h6 : Int64
+  mut h7 : Int64
+  buf : Bytes
+  mut buf_len : Int
+  mut total_bytes : Int64
+}
+
+pub fn Sha256::new() -> Sha256 {
+  Sha256::{
+    h0: 0x6a09e667L,
+    h1: 0xbb67ae85L,
+    h2: 0x3c6ef372L,
+    h3: 0xa54ff53aL,
+    h4: 0x510e527fL,
+    h5: 0x9b05688cL,
+    h6: 0x1f83d9abL,
+    h7: 0x5be0cd19L,
+    buf: Bytes::new(64),
+    buf_len: 0,
+    total_bytes: 0L,
+  }
+}
+
+fn Sha256::compress(self : Sha256, blk : Bytes, off : Int) -> Unit {
+  let w = FixedArray::make(64, 0L)
+  for i in 0..<16 {
+    let p = off + i * 4
+    w[i] = ((blk[p].to_int() & 0xFF).to_int64() << 24) |
+           ((blk[p + 1].to_int() & 0xFF).to_int64() << 16) |
+           ((blk[p + 2].to_int() & 0xFF).to_int64() << 8) |
+           (blk[p + 3].to_int() & 0xFF).to_int64()
+  }
+  for i in 16..<64 {
+    let s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+    let s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+    w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xFFFFFFFFL
+  }
+  let mut a = self.h0
+  let mut b = self.h1
+  let mut c = self.h2
+  let mut d = self.h3
+  let mut e = self.h4
+  let mut f = self.h5
+  let mut g = self.h6
+  let mut h = self.h7
+  for i in 0..<64 {
+    let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+    let ch = (e & f) ^ ((e ^ 0xFFFFFFFFL) & g)
+    let temp1 = (h + s1 + ch + sha256_k[i] + w[i]) & 0xFFFFFFFFL
+    let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+    let maj = (a & b) ^ (a & c) ^ (b & c)
+    let temp2 = (s0 + maj) & 0xFFFFFFFFL
+    h = g
+    g = f
+    f = e
+    e = (d + temp1) & 0xFFFFFFFFL
+    d = c
+    c = b
+    b = a
+    a = (temp1 + temp2) & 0xFFFFFFFFL
+  }
+  self.h0 = (self.h0 + a) & 0xFFFFFFFFL
+  self.h1 = (self.h1 + b) & 0xFFFFFFFFL
+  self.h2 = (self.h2 + c) & 0xFFFFFFFFL
+  self.h3 = (self.h3 + d) & 0xFFFFFFFFL
+  self.h4 = (self.h4 + e) & 0xFFFFFFFFL
+  self.h5 = (self.h5 + f) & 0xFFFFFFFFL
+  self.h6 = (self.h6 + g) & 0xFFFFFFFFL
+  self.h7 = (self.h7 + h) & 0xFFFFFFFFL
+}
+
+pub fn Sha256::update(self : Sha256, data : Bytes) -> Unit {
+  let len = data.length()
+  let mut i = 0
+  self.total_bytes = self.total_bytes + len.to_int64()
+  while i < len {
+    let take = if len - i < 64 - self.buf_len { len - i } else { 64 - self.buf_len }
+    for j in 0..<take {
+      self.buf[self.buf_len + j] = data[i + j]
+    }
+    self.buf_len = self.buf_len + take
+    i = i + take
+    if self.buf_len == 64 {
+      self.compress(self.buf, 0)
+      self.buf_len = 0
+    }
+  }
+}
+
+fn push_hex_u32(sb : StringBuilder, v : Int64) -> Unit {
+  let mut shift = 28
+  while shift >= 0 {
+    sb.write_string(hex_nibble(((v >> shift) & 0xFL).to_int()))
+    shift = shift - 4
+  }
+}
+
+pub fn Sha256::finish_hex(self : Sha256) -> String {
+  let bit_len = self.total_bytes * 8L
+  self.buf[self.buf_len] = (0x80).to_byte()
+  self.buf_len = self.buf_len + 1
+  if self.buf_len > 56 {
+    while self.buf_len < 64 {
+      self.buf[self.buf_len] = (0).to_byte()
+      self.buf_len = self.buf_len + 1
+    }
+    self.compress(self.buf, 0)
+    self.buf_len = 0
+  }
+  while self.buf_len < 56 {
+    self.buf[self.buf_len] = (0).to_byte()
+    self.buf_len = self.buf_len + 1
+  }
+  for k in 0..<8 {
+    let sh = (7 - k) * 8
+    self.buf[56 + k] = ((bit_len >> sh) & 0xFFL).to_int().to_byte()
+  }
+  self.compress(self.buf, 0)
+  let sb = StringBuilder::new()
+  push_hex_u32(sb, self.h0)
+  push_hex_u32(sb, self.h1)
+  push_hex_u32(sb, self.h2)
+  push_hex_u32(sb, self.h3)
+  push_hex_u32(sb, self.h4)
+  push_hex_u32(sb, self.h5)
+  push_hex_u32(sb, self.h6)
+  push_hex_u32(sb, self.h7)
+  sb.to_string()
+}
+
+pub fn sha256_bytes(data : Bytes) -> String {
+  let h = Sha256::new()
+  h.update(data)
+  h.finish_hex()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Image I/O, linear-light LUT, raster helpers, and 5x7 bitmap font
+// ---------------------------------------------------------------------------------------------
+
+pub fn decode_image_rgba(w : World, path : String) -> Result[(Int, Int, Bytes), String] {
+  let data = match fs::read_file(w, path) {
+    Ok(b) => b
+    Err(_) => return Err("failed to read image: " + path)
+  }
+  if data.length() >= 8 &&
+     (data[0].to_int() & 0xFF) == 137 &&
+     (data[1].to_int() & 0xFF) == 80 &&
+     (data[2].to_int() & 0xFF) == 78 &&
+     (data[3].to_int() & 0xFF) == 71 {
+    match png::decode(data) {
+      Ok(img) => return Ok((img.width, img.height, img.rgba))
+      Err(_) => return Err("PNG decode failed: " + path)
+    }
+  }
+  if data.length() >= 12 &&
+     (data[0].to_int() & 0xFF) == 82 &&
+     (data[1].to_int() & 0xFF) == 73 &&
+     (data[2].to_int() & 0xFF) == 70 &&
+     (data[3].to_int() & 0xFF) == 70 &&
+     (data[8].to_int() & 0xFF) == 87 &&
+     (data[9].to_int() & 0xFF) == 69 &&
+     (data[10].to_int() & 0xFF) == 66 &&
+     (data[11].to_int() & 0xFF) == 80 {
+    match webp::decode(data) {
+      Ok(img) => return Ok((img.width, img.height, img.rgba))
+      Err(_) => return Err("WebP decode failed: " + path)
+    }
+  }
+  if ends_with_ci(path, ".webp") {
+    match webp::decode(data) {
+      Ok(img) => Ok((img.width, img.height, img.rgba))
+      Err(_) => Err("WebP decode failed: " + path)
+    }
+  } else {
+    match png::decode(data) {
+      Ok(img) => Ok((img.width, img.height, img.rgba))
+      Err(_) => Err("unsupported or corrupt image (expected PNG or WebP): " + path)
+    }
+  }
+}
+
+pub fn make_srgb_lin_lut() -> FixedArray[Double] {
+  let lut = FixedArray::make(256, 0.0)
+  for i in 0..<256 {
+    lut[i] = film_core::srgb_to_linear(i.to_double() / 255.0)
+  }
+  lut
+}
+
+pub fn fill_rect_rgba(
+  buf : Bytes,
+  bw : Int,
+  bh : Int,
+  x0 : Int,
+  y0 : Int,
+  rw : Int,
+  rh : Int,
+  r : Int,
+  g : Int,
+  b : Int,
+  a : Int,
+) -> Unit {
+  let sx = if x0 < 0 { 0 } else { x0 }
+  let sy = if y0 < 0 { 0 } else { y0 }
+  let ex = if x0 + rw > bw { bw } else { x0 + rw }
+  let ey = if y0 + rh > bh { bh } else { y0 + rh }
+  if a >= 255 {
+    for y in sy..<ey {
+      let row = y * bw * 4
+      for x in sx..<ex {
+        let off = row + x * 4
+        buf[off] = r.to_byte()
+        buf[off + 1] = g.to_byte()
+        buf[off + 2] = b.to_byte()
+        buf[off + 3] = (255).to_byte()
+      }
+    }
+  } else if a > 0 {
+    let af = a.to_double() / 255.0
+    let inv = 1.0 - af
+    for y in sy..<ey {
+      let row = y * bw * 4
+      for x in sx..<ex {
+        let off = row + x * 4
+        let dr = (buf[off].to_int() & 0xFF).to_double()
+        let dg = (buf[off + 1].to_int() & 0xFF).to_double()
+        let db = (buf[off + 2].to_int() & 0xFF).to_double()
+        buf[off] = (r.to_double() * af + dr * inv + 0.5).to_int().to_byte()
+        buf[off + 1] = (g.to_double() * af + dg * inv + 0.5).to_int().to_byte()
+        buf[off + 2] = (b.to_double() * af + db * inv + 0.5).to_int().to_byte()
+        buf[off + 3] = (255).to_byte()
+      }
+    }
+  }
+}
+
+pub fn blit_scaled_rgba(
+  dst : Bytes,
+  dw : Int,
+  dh : Int,
+  dx : Int,
+  dy : Int,
+  tw : Int,
+  th : Int,
+  src : Bytes,
+  sw : Int,
+  sh : Int,
+) -> Unit {
+  if tw <= 0 || th <= 0 || sw <= 0 || sh <= 0 {
+    return
+  }
+  for ty in 0..<th {
+    let oy = dy + ty
+    if oy < 0 || oy >= dh {
+      continue
+    }
+    let sy0 = (ty * sh) / th
+    let mut sy1 = ((ty + 1) * sh) / th
+    if sy1 <= sy0 { sy1 = sy0 + 1 }
+    if sy1 > sh { sy1 = sh }
+    for tx in 0..<tw {
+      let ox = dx + tx
+      if ox < 0 || ox >= dw {
+        continue
+      }
+      let sx0 = (tx * sw) / tw
+      let mut sx1 = ((tx + 1) * sw) / tw
+      if sx1 <= sx0 { sx1 = sx0 + 1 }
+      if sx1 > sw { sx1 = sw }
+      let mut sr = 0
+      let mut sg = 0
+      let mut sb = 0
+      let mut n = 0
+      for sy in sy0..<sy1 {
+        let row = sy * sw * 4
+        for sx in sx0..<sx1 {
+          let off = row + sx * 4
+          sr = sr + (src[off].to_int() & 0xFF)
+          sg = sg + (src[off + 1].to_int() & 0xFF)
+          sb = sb + (src[off + 2].to_int() & 0xFF)
+          n = n + 1
+        }
+      }
+      let doff = (oy * dw + ox) * 4
+      dst[doff] = (sr / n).to_byte()
+      dst[doff + 1] = (sg / n).to_byte()
+      dst[doff + 2] = (sb / n).to_byte()
+      dst[doff + 3] = (255).to_byte()
+    }
+  }
+}
+
+// Crisp 5x7 uppercase/symbol bitmap glyphs packed as 7 rows of 5 bits (MSB left).
+fn glyph_rows_5x7(code : Int) -> Array[Int] {
+  let c = if code >= 97 && code <= 122 { code - 32 } else { code }
+  if c == 48 { [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E] }      // 0
+  else if c == 49 { [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E] } // 1
+  else if c == 50 { [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F] } // 2
+  else if c == 51 { [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E] } // 3
+  else if c == 52 { [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02] } // 4
+  else if c == 53 { [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E] } // 5
+  else if c == 54 { [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E] } // 6
+  else if c == 55 { [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08] } // 7
+  else if c == 56 { [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E] } // 8
+  else if c == 57 { [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C] } // 9
+  else if c == 65 { [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11] } // A
+  else if c == 66 { [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E] } // B
+  else if c == 67 { [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E] } // C
+  else if c == 68 { [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C] } // D
+  else if c == 69 { [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F] } // E
+  else if c == 70 { [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10] } // F
+  else if c == 71 { [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F] } // G
+  else if c == 72 { [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11] } // H
+  else if c == 73 { [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E] } // I
+  else if c == 74 { [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C] } // J
+  else if c == 75 { [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11] } // K
+  else if c == 76 { [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F] } // L
+  else if c == 77 { [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11] } // M
+  else if c == 78 { [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11] } // N
+  else if c == 79 { [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E] } // O
+  else if c == 80 { [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10] } // P
+  else if c == 81 { [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D] } // Q
+  else if c == 82 { [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11] } // R
+  else if c == 83 { [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E] } // S
+  else if c == 84 { [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04] } // T
+  else if c == 85 { [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E] } // U
+  else if c == 86 { [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04] } // V
+  else if c == 87 { [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11] } // W
+  else if c == 88 { [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11] } // X
+  else if c == 89 { [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04] } // Y
+  else if c == 90 { [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F] } // Z
+  else if c == 58 { [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00] } // :
+  else if c == 46 { [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C] } // .
+  else if c == 45 { [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00] } // -
+  else if c == 95 { [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F] } // _
+  else if c == 47 { [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10] } // /
+  else if c == 43 { [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00] } // +
+  else if c == 35 { [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00] } // #
+  else if c == 40 { [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02] } // (
+  else if c == 41 { [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08] } // )
+  else if c == 44 { [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08] } // ,
+  else if c == 61 { [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00] } // =
+  else if c == 37 { [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03] } // %
+  else { [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00] }
+}
+
+pub fn draw_text_5x7(
+  buf : Bytes,
+  bw : Int,
+  bh : Int,
+  x0 : Int,
+  y0 : Int,
+  text : String,
+  scale : Int,
+  r : Int,
+  g : Int,
+  b : Int,
+) -> Unit {
+  let sc = if scale < 1 { 1 } else { scale }
+  let step = 6 * sc
+  for i in 0..<text.length() {
+    let rows = glyph_rows_5x7(text.code_unit_at(i))
+    let gx = x0 + i * step
+    for ry in 0..<7 {
+      let mask = rows[ry]
+      if mask == 0 { continue }
+      for rx in 0..<5 {
+        if ((mask >> (4 - rx)) & 1) != 0 {
+          fill_rect_rgba(buf, bw, bh, gx + rx * sc, y0 + ry * sc, sc, sc, r, g, b, 255)
+        }
+      }
+    }
+  }
+}
+
+pub fn format_timecode_ms(ms_d : Double) -> String {
+  let ms = if ms_d < 0.0 { 0L } else { (ms_d + 0.5).to_int64() }
+  let total_sec = ms / 1000L
+  let rem_ms = ms % 1000L
+  let mins = total_sec / 60L
+  let secs = total_sec % 60L
+  let m_str = if mins < 10L { "0" + mins.to_string() } else { mins.to_string() }
+  let s_str = if secs < 10L { "0" + secs.to_string() } else { secs.to_string() }
+  let ms_str = if rem_ms < 10L {
+    "00" + rem_ms.to_string()
+  } else if rem_ms < 100L {
+    "0" + rem_ms.to_string()
+  } else {
+    rem_ms.to_string()
+  }
+  m_str + ":" + s_str + "." + ms_str
+}

@@ -1,0 +1,541 @@
+// Red/green positive and fault-injected negative tests for film_verify.
+// Pure CPU/FFmpeg tests run everywhere (including headless Linux CI);
+// GPU-backed proof/scout tests guard on film_host::gpu_backend_available().
+
+import "ffmpeg"
+import "film_audio"
+import "film_core"
+import "film_encode"
+import "film_host"
+import "fs"
+import "view"
+
+fn cleanup_dir(w : World, dir : String, files : Array[String]) -> Unit {
+  for f in files {
+    let _ = fs::remove_file(w, f)
+  }
+  let _ = fs::remove_dir(w, dir)
+}
+
+fn fill_solid(buf : Bytes, w : Int, h : Int, r : Int, g : Int, b : Int) -> Unit {
+  fill_rect_rgba(buf, w, h, 0, 0, w, h, r, g, b, 255)
+}
+
+fn write_test_mp4(
+  path : String,
+  w : Int,
+  h : Int,
+  fps_num : Int,
+  fps_den : Int,
+  frames : Array[Bytes],
+) -> Result[Unit, String] {
+  let wr = film_encode::open_video_writer(path, w, h, fps_num, fps_den, film_encode::EncodeProfile::High, 0)?
+  for fr in frames {
+    wr.write_frame(fr)?
+  }
+  wr.finish()
+}
+
+fn make_gradient_frame(w : Int, h : Int, frame_idx : Int) -> Bytes {
+  let b = Bytes::new(w * h * 4)
+  let shift = frame_idx * 4
+  for y in 0..<h {
+    let gv = (y * 200) / h + 20
+    for x in 0..<w {
+      let rv = ((x * 180) / w + shift) % 220 + 18
+      let bv = 160 - (y * 80) / h
+      let off = (y * w + x) * 4
+      b[off] = rv.to_byte()
+      b[off + 1] = gv.to_byte()
+      b[off + 2] = bv.to_byte()
+      b[off + 3] = (255).to_byte()
+    }
+  }
+  b
+}
+
+fn make_clean_wav(duration_ms : Double, sample_rate : Int = 48000) -> film_audio::AudioBuffer {
+  let dur_ns = film_core::ns_of_ms(duration_ms)
+  let buf = film_audio::AudioBuffer::silence(dur_ns, sample_rate=sample_rate)
+  let n = buf.frames()
+  let fade_n = if n / 6 < 480 { n / 6 } else { 480 }
+  let two_pi = 6.283185307179586
+  for i in 0..<n {
+    let t = i.to_double() / sample_rate.to_double()
+    let env = if i < fade_n {
+      i.to_double() / fade_n.to_double()
+    } else if i >= n - fade_n {
+      (n - 1 - i).to_double() / fade_n.to_double()
+    } else {
+      1.0
+    }
+    let s = (two_pi * 440.0 * t).sin() * 0.25 * env
+    buf.left[i] = s
+    buf.right[i] = s
+  }
+  buf
+}
+
+fn has_issue_code(rep : VerifyReport, code : String) -> Bool {
+  for it in rep.issues {
+    if it.code == code { return true }
+  }
+  false
+}
+
+fn find_qa_check(rep : QaReport, name : String) -> Option[QaCheck] {
+  for c in rep.checks {
+    if c.name == name { return Some(c) }
+  }
+  None
+}
+
+fn make_base_spec(
+  id : String,
+  build : (view::View, Int64, film_core::ParamValues) -> Unit,
+) -> film_host::FilmSpec {
+  film_host::FilmSpec::{
+    id,
+    title: "Test Spec",
+    width: 320.0,
+    height: 180.0,
+    scale: 1.0,
+    fps_num: 30,
+    fps_den: 1,
+    duration_ns: film_core::ns_of_sec(1.0),
+    dark: true,
+    clear_r: 0.04,
+    clear_g: 0.05,
+    clear_b: 0.08,
+    grid: film_core::BeatGrid::new(120.0),
+    cuts: [],
+    holds: [],
+    param_specs: [],
+    build,
+    install_fonts: None,
+    required_glyphs: "",
+    audio: None,
+  }
+}
+
+test "sha256 matches standard NIST vector and streaming equivalence" {
+  let abc = "abc".to_bytes()
+  assert(sha256_bytes(abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  let empty = Bytes::new(0)
+  assert(sha256_bytes(empty) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+  let s = Sha256::new()
+  s.update("a".to_bytes())
+  s.update("bc".to_bytes())
+  assert(s.finish_hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+test "verify red/green catches OOB, zero-size, low contrast, overlap, and bad spec invariants" {
+  let params = match film_core::resolve_params([], [], "") { Ok(p) => p, Err(e) => { assert(false, e); return } }
+
+  // Green: valid card and high-contrast text well inside canvas.
+  let good = make_base_spec("good", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.box(fn(card : view::View) {
+      let _ = card.over_xy(40.0, 40.0).size(240.0, 100.0).bg(0x111827FFL)
+      let _ = card.box(fn(lbl : view::View) {
+        let _ = lbl.over_xy(20.0, 20.0).size(180.0, 30.0).label("READY", size=18.0, color=0xFFFFFFFFL, weight=700)
+      })
+    })
+  })
+  let good_rep = verify_film(good, params, sample_frames=[0])
+  assert(good_rep.ok, "expected valid layout to pass: " + good_rep.format_text())
+
+  // Red 1: Out-of-bounds element (x = -50).
+  let oob = make_base_spec("oob", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(-50.0, 20.0).size(80.0, 40.0).bg(0x2563EBFFL)
+    })
+  })
+  let oob_rep = verify_film(oob, params, sample_frames=[0])
+  assert(!oob_rep.ok && has_issue_code(oob_rep, "out_of_bounds"), "expected out_of_bounds failure")
+
+  // Red 2: Zero-size collapse on visible card.
+  let zero = make_base_spec("zero", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).size(0.0, 30.0).bg(0x2563EBFFL)
+    })
+  })
+  let zero_rep = verify_film(zero, params, sample_frames=[0])
+  assert(!zero_rep.ok && has_issue_code(zero_rep, "zero_size"), "expected zero_size failure")
+
+  // Red 3: Low WCAG AA contrast.
+  let low_c = make_base_spec("low_c", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.box(fn(card : view::View) {
+      let _ = card.over_xy(40.0, 40.0).size(240.0, 100.0).bg(0x222222FFL)
+      let _ = card.box(fn(lbl : view::View) {
+        let _ = lbl.over_xy(20.0, 20.0).size(180.0, 30.0).label("DIM", size=14.0, color=0x333333FFL, weight=400)
+      })
+    })
+  })
+  let low_rep = verify_film(low_c, params, sample_frames=[0])
+  assert(!low_rep.ok && has_issue_code(low_rep, "contrast_aa"), "expected contrast_aa failure")
+
+  // Red 4: Overlapping sibling text at the same depth.
+  let ov_txt = make_base_spec("ov_txt", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.box(fn(a : view::View) {
+      let _ = a.over_xy(40.0, 40.0).size(120.0, 30.0).label("FIRST", size=16.0, color=0xFFFFFFFFL, weight=600)
+    })
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(60.0, 45.0).size(120.0, 30.0).label("SECOND", size=16.0, color=0xFFFFFFFFL, weight=600)
+    })
+  })
+  let ov_rep = verify_film(ov_txt, params, sample_frames=[0])
+  assert(!ov_rep.ok && has_issue_code(ov_rep, "text_overlap"), "expected text_overlap failure")
+
+  // Red 5: Invalid spec invariant (duration <= 0, unsorted cut).
+  let bad_spec = film_host::FilmSpec::{
+    ..good,
+    duration_ns: 0L,
+    cuts: [
+      film_core::cut_window(film_core::ns_of_ms(500.0), film_core::ns_of_ms(600.0), "late"),
+      film_core::cut_window(film_core::ns_of_ms(100.0), film_core::ns_of_ms(200.0), "early"),
+    ],
+  }
+  let bad_rep = verify_film(bad_spec, params, sample_frames=[])
+  assert(!bad_rep.ok && has_issue_code(bad_rep, "spec_duration") && has_issue_code(bad_rep, "spec_cut_order"))
+}
+
+test "inspect and state-diff report exact frame-to-frame dx and dy" {
+  let params = match film_core::resolve_params([], [], "") { Ok(p) => p, Err(e) => { assert(false, e); return } }
+  let moving = make_base_spec("moving", fn(root : view::View, t_ns : Int64, _p : film_core::ParamValues) {
+    let f = film_core::frame_index_at(t_ns, 30, 1).to_double()
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0 + f * 3.0, 30.0 + f * 2.0).size(60.0, 40.0).bg(0x2563EBFFL)
+    })
+  })
+  let d0 = match inspect_layout(moving, params, 0) { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let d10 = match inspect_layout(moving, params, 10) { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let diff = diff_layout(d0, d10)
+  let mut matched_dx_dy = false
+  for m in diff.moved {
+    if (m.dx - 30.0).abs() < 0.05 && (m.dy - 20.0).abs() < 0.05 {
+      matched_dx_dy = true
+    }
+  }
+  assert(matched_dx_dy, "expected moved node with dx=30 dy=20, got: " + diff.to_json())
+  assert(inspect_layout(moving, params, 999).is_err())
+}
+
+test "diff images exact 10-pixel change, heatmap, collision guard, and lab 2xW MP4" (w : World) {
+  let dir = match film_encode::make_temp_dir(w, "fv-diff-lab") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let img_a = dir + "/a.png"
+  let img_b = dir + "/b.png"
+  let img_sm = dir + "/small.png"
+  let heatmap = dir + "/heat.png"
+  let vid_a = dir + "/va.mp4"
+  let vid_b = dir + "/vb.mp4"
+  let ab_mp4 = dir + "/ab.mp4"
+  let files = [img_a, img_b, img_sm, heatmap, vid_a, vid_b, ab_mp4]
+
+  let buf_a = Bytes::new(64 * 48 * 4)
+  fill_solid(buf_a, 64, 48, 20, 40, 80)
+  let buf_b = Bytes::new(64 * 48 * 4)
+  fill_solid(buf_b, 64, 48, 20, 40, 80)
+  for k in 0..<10 {
+    let off = (10 * 64 + 10 + k) * 4
+    buf_b[off] = (240).to_byte()
+  }
+  let buf_sm = Bytes::new(32 * 24 * 4)
+  fill_solid(buf_sm, 32, 24, 20, 40, 80)
+
+  let pa = match film_encode::encode_png_bytes(64, 48, buf_a) { Ok(b) => b, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  let pb = match film_encode::encode_png_bytes(64, 48, buf_b) { Ok(b) => b, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  let ps = match film_encode::encode_png_bytes(32, 24, buf_sm) { Ok(b) => b, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  let _ = fs::write_file(w, img_a, pa)
+  let _ = fs::write_file(w, img_b, pb)
+  let _ = fs::write_file(w, img_sm, ps)
+
+  let eq_rep = match diff_images(w, img_a, img_a) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(eq_rep.identical && eq_rep.changed_pixels == 0)
+
+  let d_rep = match diff_images(w, img_a, img_b, out_heatmap=heatmap) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(!d_rep.identical && d_rep.changed_pixels == 10 && d_rep.max_channel_delta == 220)
+  match decode_image_rgba(w, heatmap) {
+    Ok((hw, hh, _)) => assert(hw == 64 && hh == 48)
+    Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return }
+  }
+  // Size mismatch and collision guard must error.
+  assert(diff_images(w, img_a, img_sm).is_err())
+  assert(diff_images(w, img_a, img_b, out_heatmap=img_a).is_err())
+
+  // Short red & blue videos for video diff & lab A/B MP4.
+  let red_f : Array[Bytes] = []
+  let blue_f : Array[Bytes] = []
+  for _ in 0..<12 {
+    let rf = Bytes::new(160 * 90 * 4); fill_solid(rf, 160, 90, 220, 30, 30); red_f.push(rf)
+    let bf = Bytes::new(160 * 90 * 4); fill_solid(bf, 160, 90, 30, 60, 220); blue_f.push(bf)
+  }
+  match write_test_mp4(vid_a, 160, 90, 30, 1, red_f) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  match write_test_mp4(vid_b, 160, 90, 30, 1, blue_f) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+
+  let vd_same = match diff_videos(w, vid_a, vid_a) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(vd_same.packets_identical && vd_same.frames_identical && vd_same.changed_frames == 0)
+
+  let vd_diff = match diff_videos(w, vid_a, vid_b) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(!vd_diff.packets_identical && !vd_diff.frames_identical && vd_diff.changed_frames == 12)
+
+  // Collision guard on lab output.
+  assert(build_ab_lab_video(w, vid_a, vid_b, vid_a).is_err())
+  // Mismatched dimensions must fail loudly.
+  let vid_sm = dir + "/vsm.mp4"
+  let sm_f : Array[Bytes] = []
+  for _ in 0..<12 {
+    let sf = Bytes::new(80 * 48 * 4); fill_solid(sf, 80, 48, 30, 60, 220); sm_f.push(sf)
+  }
+  match write_test_mp4(vid_sm, 80, 48, 30, 1, sm_f) { Ok(()) => (), Err(e) => { let _ = fs::remove_file(w, vid_sm); cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(build_ab_lab_video(w, vid_a, vid_sm, ab_mp4).is_err())
+  let _ = fs::remove_file(w, vid_sm)
+  let lab = match build_ab_lab_video(w, vid_a, vid_b, ab_mp4) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(lab.width == 320 && lab.height == 90 && lab.frames_written == 12)
+  match film_encode::decode_first_video_frame_rgba(ab_mp4) {
+    Ok((dw, dh, rgba)) => {
+      assert(dw == 320 && dh == 90)
+      let l_off = (45 * 320 + 40) * 4
+      let r_off = (45 * 320 + 280) * 4
+      assert((rgba[l_off].to_int() & 0xFF) > 170)
+      assert((rgba[r_off + 2].to_int() & 0xFF) > 170)
+    }
+    Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return }
+  }
+  cleanup_dir(w, dir, files)
+}
+
+test "qa fault-injection negative controls and normal gradient pass" (w : World) {
+  let dir = match film_encode::make_temp_dir(w, "fv-qa") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let strobe_mp4 = dir + "/strobe.mp4"
+  let dead_mp4 = dir + "/dead.mp4"
+  let good_mp4 = dir + "/good.mp4"
+  let bad_wav = dir + "/bad.wav"
+  let good_wav = dir + "/good.wav"
+  let long_wav = dir + "/long.wav"
+  let files = [strobe_mp4, dead_mp4, good_mp4, bad_wav, good_wav, long_wav]
+
+  // Negative 1: 5 Hz black/white strobe at 30 fps (3 black, 3 white -> 10 transitions/s -> 5 flashes/s).
+  let strobe_f : Array[Bytes] = []
+  for i in 0..<30 {
+    let f = Bytes::new(160 * 90 * 4)
+    if ((i / 3) % 2) == 0 {
+      fill_solid(f, 160, 90, 0, 0, 0)
+    } else {
+      fill_solid(f, 160, 90, 255, 255, 255)
+    }
+    strobe_f.push(f)
+  }
+  match write_test_mp4(strobe_mp4, 160, 90, 30, 1, strobe_f) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  let r_strobe = match run_video_qa(w, strobe_mp4) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(!r_strobe.ok && r_strobe.max_flashes_per_sec >= 4, "5 Hz strobe must fail WCAG 2.3.1: " + r_strobe.format_text())
+  match find_qa_check(r_strobe, "wcag_2_3_1_flicker") {
+    Some(c) => assert(c.status == "fail")
+    None => assert(false, "missing wcag_2_3_1_flicker check")
+  }
+
+  // Negative 2: Single solid black dead frame at index 7.
+  let dead_f : Array[Bytes] = []
+  for i in 0..<15 {
+    if i == 7 {
+      let bf = Bytes::new(160 * 90 * 4); fill_solid(bf, 160, 90, 0, 0, 0); dead_f.push(bf)
+    } else {
+      dead_f.push(make_gradient_frame(160, 90, i))
+    }
+  }
+  match write_test_mp4(dead_mp4, 160, 90, 30, 1, dead_f) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  let r_dead = match run_video_qa(w, dead_mp4) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(!r_dead.ok, "solid black dead frame must fail QA")
+  let mut found_f7 = false
+  for sf in r_dead.solid_frames { if sf == 7 { found_f7 = true } }
+  assert(found_f7, "expected frame 7 in solid_frames: " + r_dead.format_text())
+
+  // Positive video: 15-frame (500ms) smooth gradient.
+  let good_f : Array[Bytes] = []
+  for i in 0..<15 { good_f.push(make_gradient_frame(160, 90, i)) }
+  match write_test_mp4(good_mp4, 160, 90, 30, 1, good_f) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+
+  // Negative 3: Bad WAV with head/tail chop, > -0.5 dBTP peak, and step click.
+  let bw = film_audio::AudioBuffer::silence(film_core::ns_of_ms(500.0))
+  for i in 0..<bw.frames() {
+    let v = if i < 100 || i > bw.frames() - 100 { 0.4 } else { 0.0 }
+    bw.left[i] = v
+    bw.right[i] = v
+  }
+  // Inject clipped step click in middle (0.98 ~ -0.17 dBTP).
+  bw.left[12000] = 0.98
+  bw.right[12000] = 0.98
+  bw.left[12001] = 0.98
+  bw.right[12001] = 0.98
+  match film_encode::write_wav_file(w, bad_wav, bw) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  let r_audio = match run_video_qa(w, good_mp4, audio_wav=bad_wav) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(!r_audio.ok)
+  match find_qa_check(r_audio, "audio_true_peak") { Some(c) => assert(c.status == "fail", c.detail), None => assert(false) }
+  match find_qa_check(r_audio, "audio_clicks") { Some(c) => assert(c.status == "fail", c.detail), None => assert(false) }
+  match find_qa_check(r_audio, "audio_head_tail_chop") { Some(c) => assert(c.status == "fail", c.detail), None => assert(false) }
+
+  // Negative 4: A/V sync offset (500ms video vs 750ms clean WAV -> +250ms mismatch).
+  let lw = make_clean_wav(750.0)
+  match film_encode::write_wav_file(w, long_wav, lw) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  let r_sync = match run_video_qa(w, good_mp4, audio_wav=long_wav) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(!r_sync.ok && (r_sync.av_offset_ms - 250.0).abs() < 20.0)
+  match find_qa_check(r_sync, "av_sync") { Some(c) => assert(c.status == "fail", c.detail), None => assert(false) }
+
+  // Positive: 500ms smooth gradient + 500ms clean faded WAV passes every check!
+  let gw = make_clean_wav(500.0)
+  match film_encode::write_wav_file(w, good_wav, gw) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  let r_good = match run_video_qa(w, good_mp4, audio_wav=good_wav) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(r_good.ok, "expected clean video+audio to pass QA: " + r_good.format_text())
+  cleanup_dir(w, dir, files)
+}
+
+test "frames extraction and contact sheet with audio peak bar" (w : World) {
+  let dir = match film_encode::make_temp_dir(w, "fv-sheet") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let vid = dir + "/clip.mp4"
+  let wav = dir + "/mix.wav"
+  let sheet_png = dir + "/sheet.png"
+  let f0_png = dir + "/frame_0.png"
+  let f7_png = dir + "/frame_7.png"
+  let f14_png = dir + "/frame_14.png"
+  let files = [vid, wav, sheet_png, f0_png, f7_png, f14_png]
+
+  let fs_arr : Array[Bytes] = []
+  for i in 0..<15 { fs_arr.push(make_gradient_frame(160, 90, i)) }
+  match write_test_mp4(vid, 160, 90, 30, 1, fs_arr) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  match film_encode::write_wav_file(w, wav, make_clean_wav(500.0)) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+
+  let extracted = match extract_video_frames(w, vid, "f0,f7,f14", dir) { Ok(v) => v, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(extracted.length() == 3)
+  assert(extract_video_frames(w, vid, "f99", dir).is_err())
+  match decode_image_rgba(w, f7_png) {
+    Ok((dw, dh, _)) => assert(dw == 160 && dh == 90)
+    Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return }
+  }
+
+  assert(build_contact_sheet(w, vid, 3, vid, audio_wav=wav).is_err())
+  let rep = match build_contact_sheet(w, vid, 3, sheet_png, audio_wav=wav, num_frames=6) {
+    Ok(r) => r
+    Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return }
+  }
+  assert(rep.has_audio_waveform && rep.sampled_frames.length() == 6)
+  match decode_image_rgba(w, sheet_png) {
+    Ok((sw, sh, rgba)) => {
+      assert(sw == rep.width && sh == rep.height && sw > 1000 && sh > 500)
+      // Verify bottom waveform plot band contains teal audio peak bars (not flat background).
+      let mut found_wave = false
+      for y in (sh - 88)..<(sh - 22) {
+        for x in 20..<(sw - 20) {
+          let off = (y * sw + x) * 4
+          if (rgba[off + 2].to_int() & 0xFF) > 180 && (rgba[off].to_int() & 0xFF) < 100 {
+            found_wave = true
+            break
+          }
+        }
+        if found_wave { break }
+      }
+      assert(found_wave, "expected colored audio peak waveform pixels in contact sheet footer")
+    }
+    Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return }
+  }
+  cleanup_dir(w, dir, files)
+}
+
+test "catalog filter and project JSON linear-light crossfade NLE with collision guard" (w : World) {
+  let cat_qa = catalog_json(query="qa")
+  assert(cat_qa.contains("\"qa\"") && !cat_qa.contains("\"prores4444\""))
+  let cat_all = catalog_json()
+  assert(cat_all.contains("\"verify\"") && cat_all.contains("\"project\"") && cat_all.contains("\"relay_pulse\""))
+
+  let dir = match film_encode::make_temp_dir(w, "fv-proj") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let clip_a = dir + "/a.mp4"
+  let clip_b = dir + "/b.mp4"
+  let wav = dir + "/track.wav"
+  let proj = dir + "/project.json"
+  let out = dir + "/final.mp4"
+  let files = [clip_a, clip_b, wav, proj, out]
+
+  // 10 black frames + 10 white frames at 30 fps with 100ms (3-frame) crossfade -> 17 total frames.
+  let blk : Array[Bytes] = []
+  let wht : Array[Bytes] = []
+  for _ in 0..<10 {
+    let f0 = Bytes::new(160 * 90 * 4); fill_solid(f0, 160, 90, 0, 0, 0); blk.push(f0)
+    let f1 = Bytes::new(160 * 90 * 4); fill_solid(f1, 160, 90, 255, 255, 255); wht.push(f1)
+  }
+  match write_test_mp4(clip_a, 160, 90, 30, 1, blk) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  match write_test_mp4(clip_b, 160, 90, 30, 1, wht) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  match film_encode::write_wav_file(w, wav, make_clean_wav(567.0)) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+
+  let proj_body =
+    "{" +
+    "\"clips\":[" +
+    "{\"path\":\"a.mp4\"}," +
+    "{\"path\":\"b.mp4\",\"transition\":{\"type\":\"crossfade\",\"duration_ms\":100}}" +
+    "]," +
+    "\"audio_tracks\":[{\"wav\":\"track.wav\",\"offset_ms\":0,\"gain_db\":0}]" +
+    "}"
+  let _ = fs::write_file(w, proj, proj_body.to_bytes())
+
+  // Collision guard: writing over project.json or clip input must fail cleanly.
+  assert(render_project_json(w, proj, proj).is_err())
+  assert(render_project_json(w, proj, clip_a).is_err())
+
+  let rep = match render_project_json(w, proj, out) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(rep.total_frames == 17 && rep.clips_count == 2 && rep.audio_tracks_count == 1)
+
+  // Decode and verify exact frame count and linear-light midpoint at frame 8 (~188 sRGB, not 128).
+  let ro = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: true, audio: false }
+  let reader = match ffmpeg::Reader::open(out, ro) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e.message()); return } }
+  let mut count = 0
+  let mut mid_r = -1
+  while true {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => {
+        if count == 8 {
+          let off = (45 * vf.width + 80) * 4
+          mid_r = vf.rgba[off].to_int() & 0xFF
+        }
+        count = count + 1
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => { let _ = reader.close(); cleanup_dir(w, dir, files); assert(false, e.message()); return }
+    }
+  }
+  let _ = reader.close()
+  assert(count == 17, "expected 17 decoded frames, got " + count.to_string())
+  assert(mid_r >= 170 && mid_r <= 205, "expected linear-light crossfade midpoint ~188, got " + mid_r.to_string())
+
+  // Verify embedded audio duration matches 17 frames (~566.7ms) within +-30ms.
+  let qa_rep = match run_video_qa(w, out) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  assert(qa_rep.audio_source == "embedded" && qa_rep.av_offset_ms.abs() <= 50.0, qa_rep.format_text())
+  cleanup_dir(w, dir, files)
+}
+
+test "proof cold double-run determinism receipt (GPU-backed)" (w : World) {
+  if !film_host::gpu_backend_available() {
+    return
+  }
+  let dir = match film_encode::make_temp_dir(w, "fv-proof") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let out_json = dir + "/proof.json"
+  let spec = film_host::FilmSpec::{
+    ..make_base_spec("proof_smoke", fn(root : view::View, t_ns : Int64, _p : film_core::ParamValues) {
+      let f = film_core::frame_index_at(t_ns, 30, 1).to_double()
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.over_xy(20.0 + f * 2.0, 40.0).size(80.0, 60.0).r(10.0).bg(0x2563EBFFL)
+      })
+    }),
+    width: 160.0,
+    height: 90.0,
+    audio: Some(fn(_p : film_core::ParamValues) { make_clean_wav(1000.0) }),
+  }
+  let params = match film_core::resolve_params([], [], "") { Ok(p) => p, Err(e) => { cleanup_dir(w, dir, [out_json]); assert(false, e); return } }
+  let rep = match generate_proof_receipt(w, spec, params, out_json) {
+    Ok(r) => r
+    Err(e) => { cleanup_dir(w, dir, [out_json]); assert(false, e); return }
+  }
+  assert(rep.deterministic && rep.frame_hashes.length() == 3 && rep.audio_sha256.length() == 64 && rep.combined_sha256.length() == 64)
+  match fs::read_to_string(w, out_json) {
+    Ok(txt) => assert(txt.contains(rep.combined_sha256) && txt.contains("ffmpeg_version"))
+    Err(_) => { cleanup_dir(w, dir, [out_json]); assert(false, "proof receipt missing"); return }
+  }
+  cleanup_dir(w, dir, [out_json])
+}

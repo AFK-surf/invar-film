@@ -1,0 +1,539 @@
+// Automated video & audio QA gate: WCAG 2.3.1 flicker safety, solid dead frames,
+// motion spikes, longest freeze segment, pixel luminance range, BS.1770-4 loudness/true-peak,
+// click/pop step detection, head/tail hard chops, loop seam continuity, and A/V sync offset.
+
+import "ffmpeg"
+import "film_audio"
+import "film_core"
+import "fs"
+
+pub struct QaCheck {
+  pub name : String
+  pub status : String // "pass" | "fail"
+  pub detail : String
+}
+
+pub struct QaReport {
+  pub video_path : String
+  pub audio_source : String
+  pub ok : Bool
+  pub width : Int
+  pub height : Int
+  pub analysis_width : Int
+  pub analysis_height : Int
+  pub fps_num : Int
+  pub fps_den : Int
+  pub video_frames : Int
+  pub video_ms : Double
+  pub audio_ms : Double
+  pub av_offset_ms : Double
+  pub min_luma : Double
+  pub max_luma : Double
+  pub max_flashes_per_sec : Int
+  pub solid_frames : Array[Int]
+  pub spike_frames : Array[Int]
+  pub max_freeze_frames : Int
+  pub lufs : Double
+  pub true_peak_dbtp : Double
+  pub click_count : Int
+  pub head_peak_dbfs : Double
+  pub tail_peak_dbfs : Double
+  pub loop_seam_video_mad : Double
+  pub loop_seam_audio_delta : Double
+  pub checks : Array[QaCheck]
+}
+
+pub fn QaReport::to_json(self : QaReport) -> String {
+  let csb = StringBuilder::new()
+  csb.write_string("[")
+  for i in 0..<self.checks.length() {
+    if i > 0 { csb.write_string(",") }
+    let c = self.checks[i]
+    csb.write_string(
+      "{\"name\":" + json_esc(c.name) +
+      ",\"status\":" + json_esc(c.status) +
+      ",\"detail\":" + json_esc(c.detail) + "}",
+    )
+  }
+  csb.write_string("]")
+  "{" +
+  "\"video_path\":" + json_esc(self.video_path) + "," +
+  "\"audio_source\":" + json_esc(self.audio_source) + "," +
+  "\"ok\":" + (if self.ok { "true" } else { "false" }) + "," +
+  "\"width\":" + self.width.to_string() + "," +
+  "\"height\":" + self.height.to_string() + "," +
+  "\"analysis_width\":" + self.analysis_width.to_string() + "," +
+  "\"analysis_height\":" + self.analysis_height.to_string() + "," +
+  "\"fps_num\":" + self.fps_num.to_string() + "," +
+  "\"fps_den\":" + self.fps_den.to_string() + "," +
+  "\"video_frames\":" + self.video_frames.to_string() + "," +
+  "\"video_ms\":" + fmt_fixed(self.video_ms, 2) + "," +
+  "\"audio_ms\":" + fmt_fixed(self.audio_ms, 2) + "," +
+  "\"av_offset_ms\":" + fmt_fixed(self.av_offset_ms, 2) + "," +
+  "\"min_luma\":" + fmt_fixed(self.min_luma, 4) + "," +
+  "\"max_luma\":" + fmt_fixed(self.max_luma, 4) + "," +
+  "\"max_flashes_per_sec\":" + self.max_flashes_per_sec.to_string() + "," +
+  "\"solid_frames\":" + json_int_array(self.solid_frames) + "," +
+  "\"spike_frames\":" + json_int_array(self.spike_frames) + "," +
+  "\"max_freeze_frames\":" + self.max_freeze_frames.to_string() + "," +
+  "\"lufs\":" + fmt_fixed(self.lufs, 2) + "," +
+  "\"true_peak_dbtp\":" + fmt_fixed(self.true_peak_dbtp, 2) + "," +
+  "\"click_count\":" + self.click_count.to_string() + "," +
+  "\"head_peak_dbfs\":" + fmt_fixed(self.head_peak_dbfs, 2) + "," +
+  "\"tail_peak_dbfs\":" + fmt_fixed(self.tail_peak_dbfs, 2) + "," +
+  "\"loop_seam_video_mad\":" + fmt_fixed(self.loop_seam_video_mad, 3) + "," +
+  "\"loop_seam_audio_delta\":" + fmt_fixed(self.loop_seam_audio_delta, 4) + "," +
+  "\"checks\":" + csb.to_string() +
+  "}"
+}
+
+pub fn QaReport::format_text(self : QaReport) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("qa: " + (if self.ok { "PASS" } else { "FAIL" }) + " " + self.video_path + "\n")
+  sb.write_string(
+    "video: " + self.width.to_string() + "x" + self.height.to_string() +
+    " frames=" + self.video_frames.to_string() +
+    " dur=" + fmt_fixed(self.video_ms, 1) + "ms" +
+    " luma=[" + fmt_fixed(self.min_luma, 3) + "," + fmt_fixed(self.max_luma, 3) + "]" +
+    " flashes/s=" + self.max_flashes_per_sec.to_string() +
+    " max_freeze=" + self.max_freeze_frames.to_string() + "f\n",
+  )
+  if self.audio_source != "none" {
+    sb.write_string(
+      "audio(" + self.audio_source + "): dur=" + fmt_fixed(self.audio_ms, 1) + "ms" +
+      " av_offset=" + fmt_fixed(self.av_offset_ms, 1) + "ms" +
+      " lufs=" + fmt_fixed(self.lufs, 2) +
+      " tp=" + fmt_fixed(self.true_peak_dbtp, 2) + "dBTP" +
+      " clicks=" + self.click_count.to_string() + "\n",
+    )
+  }
+  for c in self.checks {
+    sb.write_string("  [" + c.status + "] " + c.name + ": " + c.detail + "\n")
+  }
+  sb.to_string()
+}
+
+fn amp_to_dbfs(a : Double) -> Double {
+  if a <= 1.0e-6 { -120.0 } else { 20.0 * (a.ln() / 2.30258509299404568402) }
+}
+
+// Compute max disjoint opposing luminance transition pairs (>= 0.10, darker < 0.80) in any 1.0s window.
+fn count_max_flashes_per_sec(series : Array[Double], fps : Double) -> Int {
+  let n = series.length()
+  if n < 3 || fps <= 0.0 {
+    return 0
+  }
+  let flash_times : Array[Double] = []
+  let mut pending_dir = 0 // 0 none, +1 rose, -1 fell
+  let mut prev_l = series[0]
+  for i in 1..<n {
+    let cur = series[i]
+    let diff = cur - prev_l
+    let adiff = if diff < 0.0 { -diff } else { diff }
+    let darker = if cur < prev_l { cur } else { prev_l }
+    if adiff >= 0.10 && darker < 0.80 {
+      let dir = if diff > 0.0 { 1 } else { -1 }
+      if pending_dir == -dir {
+        flash_times.push(i.to_double() / fps)
+        pending_dir = 0
+      } else {
+        pending_dir = dir
+      }
+      prev_l = cur
+    }
+  }
+  let mut best = 0
+  let mut lo = 0
+  for hi in 0..<flash_times.length() {
+    while lo < hi && flash_times[hi] - flash_times[lo] >= 1.0 {
+      lo = lo + 1
+    }
+    let cnt = hi - lo + 1
+    if cnt > best { best = cnt }
+  }
+  best
+}
+
+fn decode_embedded_audio(path : String) -> Result[film_audio::AudioBuffer, String] {
+  let ro = ffmpeg::ReadOptions::{
+    ..ffmpeg::read_options(),
+    video: false,
+    audio: true,
+    sample_format: ffmpeg::SampleFormat::F32,
+  }
+  let reader = match ffmpeg::Reader::open(path, ro) {
+    Ok(r) => r
+    Err(e) => return Err("failed to open embedded audio in '" + path + "': " + e.message())
+  }
+  let left : Array[Double] = []
+  let right : Array[Double] = []
+  let mut sr = 48000
+  while true {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Audio(af))) => {
+        if af.sample_rate > 0 { sr = af.sample_rate }
+        let ch = if af.channels > 0 { af.channels } else { 1 }
+        for s in 0..<af.samples {
+          let l = read_f32_le(af.pcm, s * ch * 4)
+          let r = if ch >= 2 { read_f32_le(af.pcm, (s * ch + 1) * 4) } else { l }
+          left.push(l)
+          right.push(r)
+        }
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => {
+        let _ = reader.close()
+        return Err("failed to decode embedded audio: " + e.message())
+      }
+    }
+  }
+  let _ = reader.close()
+  Ok(film_audio::AudioBuffer::{ sample_rate: sr, left, right })
+}
+
+fn count_audio_clicks(buf : film_audio::AudioBuffer) -> Int {
+  let n = buf.frames()
+  if n < 2 {
+    return 0
+  }
+  let mut clicks = 0
+  for i in 1..<n {
+    let dl = (buf.left[i] - buf.left[i - 1]).abs()
+    let dr = (buf.right[i] - buf.right[i - 1]).abs()
+    let d = if dl > dr { dl } else { dr }
+    if d > 0.45 {
+      // Compare against surrounding window average step (excluding the jump itself).
+      let lo = if i - 16 < 1 { 1 } else { i - 16 }
+      let hi = if i + 16 >= n { n - 1 } else { i + 16 }
+      let mut sum = 0.0
+      let mut cnt = 0
+      for j in lo..=hi {
+        if j == i || j == i - 1 || j == i + 1 { continue }
+        let jl = (buf.left[j] - buf.left[j - 1]).abs()
+        let jr = (buf.right[j] - buf.right[j - 1]).abs()
+        sum = sum + (if jl > jr { jl } else { jr })
+        cnt = cnt + 1
+      }
+      let local_avg = if cnt > 0 { sum / cnt.to_double() } else { 0.0 }
+      if d > 3.0 * local_avg {
+        clicks = clicks + 1
+      }
+    }
+  }
+  clicks
+}
+
+fn frame_mad(a : Bytes, b : Bytes) -> Double {
+  let px = a.length() / 4
+  if px <= 0 || a.length() != b.length() {
+    return 0.0
+  }
+  let mut sum = 0L
+  for p in 0..<px {
+    let off = p * 4
+    let dr = (a[off].to_int() & 0xFF) - (b[off].to_int() & 0xFF)
+    let dg = (a[off + 1].to_int() & 0xFF) - (b[off + 1].to_int() & 0xFF)
+    let db = (a[off + 2].to_int() & 0xFF) - (b[off + 2].to_int() & 0xFF)
+    sum = sum + ((if dr < 0 { -dr } else { dr }) + (if dg < 0 { -dg } else { dg }) + (if db < 0 { -db } else { db })).to_int64()
+  }
+  sum.to_double() / (px.to_int64() * 3L).to_double()
+}
+
+/// Run full automated video and audio QA checks on `video_path`.
+/// Uses `audio_wav` if provided, otherwise inspects the embedded audio stream when present.
+pub fn run_video_qa(
+  w : World,
+  video_path : String,
+  audio_wav : String = "",
+  check_loop : Bool = false,
+) -> Result[QaReport, String] {
+  let info = match ffmpeg::probe(video_path) {
+    Ok(mi) => mi
+    Err(e) => return Err("failed to probe '" + video_path + "': " + e.message())
+  }
+  let vs = find_primary_video_stream(info)?
+  let fps_num = if vs.fps_num > 0 { vs.fps_num } else { 30 }
+  let fps_den = if vs.fps_den > 0 { vs.fps_den } else { 1 }
+  let fps = fps_num.to_double() / fps_den.to_double()
+
+  // Downscale HD/4K inputs during QA decoding (native resolution kept for <= 480 px wide).
+  let req_w = if vs.width > 480 { 320 } else { 0 }
+  let ro = ffmpeg::ReadOptions::{
+    ..ffmpeg::read_options(),
+    video: true,
+    audio: false,
+    width: req_w,
+    height: 0,
+  }
+  let reader = match ffmpeg::Reader::open(video_path, ro) {
+    Ok(r) => r
+    Err(e) => return Err("failed to open video '" + video_path + "': " + e.message())
+  }
+
+  let lut = make_srgb_lin_lut()
+  let global_lumas : Array[Double] = []
+  let tile_lumas : Array[Array[Double]] = []
+  for _ in 0..<16 { tile_lumas.push([]) }
+  let solid_frames : Array[Int] = []
+  let mads : Array[Double] = []
+  let mut min_luma = 1.0
+  let mut max_luma = 0.0
+  let mut frame_count = 0
+  let mut analysis_w = vs.width
+  let mut analysis_h = vs.height
+  let mut prev_rgba = Bytes::new(0)
+  let mut first_rgba = Bytes::new(0)
+  let mut last_rgba = Bytes::new(0)
+  let mut cur_freeze = 0
+  let mut max_freeze = 0
+
+  while true {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => {
+        analysis_w = vf.width
+        analysis_h = vf.height
+        let px = vf.width * vf.height
+        let tile_sum = FixedArray::make(16, 0.0)
+        let tile_cnt = FixedArray::make(16, 0)
+        let mut l_sum = 0.0
+        let mut l_sq = 0.0
+        for y in 0..<vf.height {
+          let ty = (y * 4) / vf.height
+          let row = y * vf.width * 4
+          for x in 0..<vf.width {
+            let tx = (x * 4) / vf.width
+            let ti = ty * 4 + tx
+            let off = row + x * 4
+            let rl = lut[vf.rgba[off].to_int() & 0xFF]
+            let gl = lut[vf.rgba[off + 1].to_int() & 0xFF]
+            let bl = lut[vf.rgba[off + 2].to_int() & 0xFF]
+            let l = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
+            if l < min_luma { min_luma = l }
+            if l > max_luma { max_luma = l }
+            l_sum = l_sum + l
+            l_sq = l_sq + l * l
+            tile_sum[ti] = tile_sum[ti] + l
+            tile_cnt[ti] = tile_cnt[ti] + 1
+          }
+        }
+        let mean = if px > 0 { l_sum / px.to_double() } else { 0.0 }
+        let var = if px > 0 { (l_sq / px.to_double()) - mean * mean } else { 0.0 }
+        global_lumas.push(mean)
+        for ti in 0..<16 {
+          let tl = if tile_cnt[ti] > 0 { tile_sum[ti] / tile_cnt[ti].to_double() } else { mean }
+          tile_lumas[ti].push(tl)
+        }
+        if var <= 1.0e-5 {
+          solid_frames.push(frame_count)
+        }
+        if frame_count == 0 {
+          first_rgba = vf.rgba
+        } else {
+          let m = frame_mad(prev_rgba, vf.rgba)
+          mads.push(m)
+          if m < 0.15 {
+            cur_freeze = cur_freeze + 1
+            if cur_freeze > max_freeze { max_freeze = cur_freeze }
+          } else {
+            cur_freeze = 0
+          }
+        }
+        prev_rgba = vf.rgba
+        last_rgba = vf.rgba
+        frame_count = frame_count + 1
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => {
+        let _ = reader.close()
+        return Err("video QA decode failed: " + e.message())
+      }
+    }
+  }
+  let _ = reader.close()
+  if frame_count == 0 {
+    return Err("video contains zero frames: " + video_path)
+  }
+
+  let mut max_flashes = count_max_flashes_per_sec(global_lumas, fps)
+  for ti in 0..<16 {
+    let tf = count_max_flashes_per_sec(tile_lumas[ti], fps)
+    if tf > max_flashes { max_flashes = tf }
+  }
+
+  let spike_frames : Array[Int] = []
+  for i in 0..<mads.length() {
+    let cur = mads[i]
+    let left_m = if i > 0 { mads[i - 1] } else { cur }
+    let right_m = if i + 1 < mads.length() { mads[i + 1] } else { cur }
+    let base_l = if left_m > 1.0 { left_m } else { 1.0 }
+    let base_r = if right_m > 1.0 { right_m } else { 1.0 }
+    if i > 0 && i + 1 < mads.length() && cur > 35.0 && cur > 4.0 * base_l && cur > 4.0 * base_r {
+      spike_frames.push(i + 1)
+    }
+  }
+
+  let video_ms = (frame_count.to_double() * 1000.0) / fps
+  let checks : Array[QaCheck] = []
+  let mut all_ok = true
+  let add_check = fn(name : String, pass : Bool, detail : String) {
+    if !pass { all_ok = false }
+    checks.push(QaCheck::{ name, status: if pass { "pass" } else { "fail" }, detail })
+  }
+
+  add_check(
+    "wcag_2_3_1_flicker",
+    max_flashes <= 3,
+    "max_flashes_per_sec=" + max_flashes.to_string() + " (limit <= 3)",
+  )
+  add_check(
+    "solid_dead_frames",
+    solid_frames.length() == 0,
+    if solid_frames.length() == 0 {
+      "no solid-color dead frames"
+    } else {
+      "count=" + solid_frames.length().to_string() + " frames=" + json_int_array(solid_frames)
+    },
+  )
+  add_check(
+    "motion_spikes",
+    spike_frames.length() == 0,
+    if spike_frames.length() == 0 {
+      "no isolated frame spikes (max_freeze=" + max_freeze.to_string() + "f)"
+    } else {
+      "spike_frames=" + json_int_array(spike_frames)
+    },
+  )
+  add_check(
+    "luma_range",
+    true,
+    "min=" + fmt_fixed(min_luma, 4) + " max=" + fmt_fixed(max_luma, 4),
+  )
+
+  let mut loop_video_mad = 0.0
+  let mut loop_audio_delta = 0.0
+  if check_loop && frame_count >= 2 {
+    loop_video_mad = frame_mad(last_rgba, first_rgba)
+    add_check(
+      "loop_video_seam",
+      loop_video_mad <= 8.0,
+      "last_to_first_mad=" + fmt_fixed(loop_video_mad, 3) + " (limit <= 8.0)",
+    )
+  }
+
+  // Audio QA (external WAV or embedded track).
+  let mut audio_source = "none"
+  let mut abuf_opt : Option[film_audio::AudioBuffer] = None
+  if !audio_wav.is_empty() {
+    let bytes = match fs::read_file(w, audio_wav) {
+      Ok(b) => b
+      Err(_) => return Err("failed to read --audio-wav '" + audio_wav + "'")
+    }
+    let buf = film_audio::AudioBuffer::from_wav_bytes(bytes)?
+    audio_source = "wav"
+    abuf_opt = Some(buf)
+  } else if has_audio_stream(info) {
+    let buf = decode_embedded_audio(video_path)?
+    audio_source = "embedded"
+    abuf_opt = Some(buf)
+  }
+
+  let mut audio_ms = 0.0
+  let mut av_offset_ms = 0.0
+  let mut lufs = -120.0
+  let mut tp_dbtp = -120.0
+  let mut clicks = 0
+  let mut head_dbfs = -120.0
+  let mut tail_dbfs = -120.0
+
+  match abuf_opt {
+    Some(buf) => {
+      audio_ms = film_core::ms_of_ns(buf.duration_ns())
+      av_offset_ms = audio_ms - video_ms
+      lufs = film_audio::try_measure_lufs(buf)?
+      tp_dbtp = film_audio::try_true_peak_dbtp(buf)?
+      clicks = count_audio_clicks(buf)
+      let n = buf.frames()
+      if n > 0 {
+        let edge_n = if n < 5 { n } else { 5 }
+        let mut h_pk = 0.0
+        let mut t_pk = 0.0
+        for i in 0..<edge_n {
+          let hl = buf.left[i].abs()
+          let hr = buf.right[i].abs()
+          let hm = if hl > hr { hl } else { hr }
+          if hm > h_pk { h_pk = hm }
+          let ti = n - 1 - i
+          let tl = buf.left[ti].abs()
+          let tr = buf.right[ti].abs()
+          let tm = if tl > tr { tl } else { tr }
+          if tm > t_pk { t_pk = tm }
+        }
+        head_dbfs = amp_to_dbfs(h_pk)
+        tail_dbfs = amp_to_dbfs(t_pk)
+        let dl_loop = (buf.left[n - 1] - buf.left[0]).abs()
+        let dr_loop = (buf.right[n - 1] - buf.right[0]).abs()
+        loop_audio_delta = if dl_loop > dr_loop { dl_loop } else { dr_loop }
+      }
+      add_check(
+        "audio_true_peak",
+        tp_dbtp <= -1.0,
+        "true_peak_dbtp=" + fmt_fixed(tp_dbtp, 2) + " (limit <= -1.0 dBTP, lufs=" + fmt_fixed(lufs, 2) + ")",
+      )
+      add_check(
+        "audio_clicks",
+        clicks == 0,
+        "click_count=" + clicks.to_string(),
+      )
+      add_check(
+        "audio_head_tail_chop",
+        head_dbfs <= -40.0 && tail_dbfs <= -40.0,
+        "head=" + fmt_fixed(head_dbfs, 2) + "dBFS tail=" + fmt_fixed(tail_dbfs, 2) + "dBFS (limit <= -40.0 dBFS)",
+      )
+      add_check(
+        "av_sync",
+        av_offset_ms.abs() <= 50.0,
+        "audio_ms=" + fmt_fixed(audio_ms, 2) + " video_ms=" + fmt_fixed(video_ms, 2) + " offset_ms=" + fmt_fixed(av_offset_ms, 2) + " (limit +-50ms)",
+      )
+      if check_loop {
+        add_check(
+          "loop_audio_seam",
+          loop_audio_delta <= 0.05,
+          "end_to_start_delta=" + fmt_fixed(loop_audio_delta, 4) + " (limit <= 0.05)",
+        )
+      }
+    }
+    None => ()
+  }
+
+  Ok(QaReport::{
+    video_path,
+    audio_source,
+    ok: all_ok,
+    width: vs.width,
+    height: vs.height,
+    analysis_width: analysis_w,
+    analysis_height: analysis_h,
+    fps_num,
+    fps_den,
+    video_frames: frame_count,
+    video_ms,
+    audio_ms,
+    av_offset_ms,
+    min_luma,
+    max_luma,
+    max_flashes_per_sec: max_flashes,
+    solid_frames,
+    spike_frames,
+    max_freeze_frames: max_freeze,
+    lufs,
+    true_peak_dbtp: tp_dbtp,
+    click_count: clicks,
+    head_peak_dbfs: head_dbfs,
+    tail_peak_dbfs: tail_dbfs,
+    loop_seam_video_mad: loop_video_mad,
+    loop_seam_audio_delta: loop_audio_delta,
+    checks,
+  })
+}

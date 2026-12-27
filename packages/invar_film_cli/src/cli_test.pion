@@ -67,3 +67,13 @@ test "init generates compilable templates with film_host allow_deps and view imp
   }
   let _ = fs::remove_dir(w, root)
 }
+
+test "verify_cmd helpers parse single frame selectors and catalog matches qa" {
+  match parse_single_frame("f42") {
+    Ok(f) => assert(f == 42)
+    Err(e) => assert(false, e)
+  }
+  assert(parse_single_frame("f0,f1").is_err())
+  let cat = film_verify::catalog_json(query="qa")
+  assert(cat.contains("\"qa\"") && !cat.contains("\"prores4444\""))
+}
