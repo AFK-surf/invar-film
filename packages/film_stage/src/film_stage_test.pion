@@ -430,17 +430,31 @@ test "Scene3DSlot preserves empty error and assets reject unsafe colors and inva
   let mut tex_failed = false
   let mut card_w_failed = false
   let mut card_fs_failed = false
+  let mut loupe_r_failed = false
+  let mut loupe_nan_failed = false
+  let mut loupe_canvas_failed = false
+  let mut loupe_color_failed = false
+  let nan = 0.0 / 0.0
+  let noop = fn(_v : view::View) {}
   let t = ui::Tester::tree(fn(root : view::View) {
     slot_failed = mount_scene3d_slot(root, empty_err_slot, 0L).is_err()
     tex_failed = tex_view(root, "x + 1", color_hex="javascript:bad").is_err()
     card_w_failed = code_card_view(root, "t", "let x = 1", "pion", true, 0.0).is_err()
-    card_fs_failed = code_card_view(root, "t", "let x = 1", "pion", true, 200.0, font_size=0.0 / 0.0).is_err()
+    card_fs_failed = code_card_view(root, "t", "let x = 1", "pion", true, 200.0, font_size=nan).is_err()
+    loupe_r_failed = try_loupe_lens_view(root, 40.0, 40.0, 0.0, 10.0, 10.0, "2×", true, 0x60A5FAFFL, "#60A5FA", 200.0, 120.0, noop).is_err()
+    loupe_nan_failed = try_loupe_lens_view(root, nan, 40.0, 20.0, 10.0, 10.0, "2×", true, 0x60A5FAFFL, "#60A5FA", 200.0, 120.0, noop).is_err()
+    loupe_canvas_failed = try_loupe_lens_view(root, 40.0, 40.0, 20.0, 10.0, 10.0, "2×", true, 0x60A5FAFFL, "#60A5FA", 0.0, 120.0, noop).is_err()
+    loupe_color_failed = try_loupe_lens_view(root, 40.0, 40.0, 20.0, 10.0, 10.0, "2×", true, 0x60A5FAFFL, "url(#x)", 200.0, 120.0, noop).is_err()
   }, w=200.0, h=120.0, keep_glyph_atlas=true)
   t.dispose(keep_glyph_atlas=true)
   assert(slot_failed, "Scene3DSlot Err(\"\") must not be swallowed")
   assert(tex_failed, "tex_view must reject unsafe color_hex")
   assert(card_w_failed, "code_card_view must reject non-positive width")
   assert(card_fs_failed, "code_card_view must reject NaN font_size")
+  assert(loupe_r_failed, "try_loupe_lens_view must reject non-positive radius")
+  assert(loupe_nan_failed, "try_loupe_lens_view must reject NaN coordinates")
+  assert(loupe_canvas_failed, "try_loupe_lens_view must reject non-positive canvas dimensions")
+  assert(loupe_color_failed, "try_loupe_lens_view must reject unsafe accent_hex")
 }
 
 test "PostPass vignette and cinema grade transform pixels and reject invalid buffers" {

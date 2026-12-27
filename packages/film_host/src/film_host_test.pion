@@ -609,6 +609,7 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
   }
   let p1_mp4 = p1_dir + "/demo.mp4"
   let p1_png = p1_dir + "/last.png"
+  let p1_still = p1_dir + "/still.png"
   let p1_copied_dir = p1_dir + "/copied_is_dir"
   match fs::create_dir(w, p1_copied_dir) {
     Ok(true) => ()
@@ -639,14 +640,14 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
   }
   assert(orig_mp4.length() > 0 && orig_png.length() > 0)
   let p1_app_dir = AppSpec::{ ..p1_app_ok, copied: p1_copied_dir }
-  assert(
-    run_app_film(w, p1_app_dir, "wait 60", p1_mp4, fps=30, max_frames=20, profile=film_encode::EncodeProfile::Draft).is_err(),
-    "expected run_app_film to reject directory copied target",
-  )
-  assert(
-    run_app_stills(w, p1_app_dir, "wait 60", [0], p1_png, fps=30, max_frames=20, profile=film_encode::EncodeProfile::Png).is_err(),
-    "expected run_app_stills to reject directory copied target",
-  )
+  match run_app_film(w, p1_app_dir, "wait 60", p1_mp4, fps=30, max_frames=20, profile=film_encode::EncodeProfile::Draft) {
+    Ok(_) => assert(false, "expected run_app_film to reject directory copied target")
+    Err(e) => assert(e.contains("directory") && e.contains(p1_copied_dir), "expected directory error for copied_is_dir, got: " + e)
+  }
+  match run_app_stills(w, p1_app_dir, "wait 60", [0], p1_still, fps=30, max_frames=20, profile=film_encode::EncodeProfile::Png) {
+    Ok(_) => assert(false, "expected run_app_stills to reject directory copied target")
+    Err(e) => assert(e.contains("directory") && e.contains(p1_copied_dir), "expected directory error for copied_is_dir in stills, got: " + e)
+  }
   let after_mp4 = match fs::read_file(w, p1_mp4) {
     Ok(b) => b
     Err(_) => { assert(false, "p1_mp4 disappeared"); return }
@@ -666,6 +667,56 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
   let _ = fs::remove_file(w, p1_png)
   let _ = fs::remove_dir(w, p1_copied_dir)
   let _ = fs::remove_dir(w, p1_dir)
+
+  // White-box rollback tests:
+  // (a) Missing second payload triggers normal rollback: first file keeps old bytes and all temp dirs are removed.
+  let wb_dir = dir + "/wb_rollback"
+  match fs::create_dir(w, wb_dir) {
+    Ok(true) => ()
+    _ => { assert(false, "failed to create wb_dir"); return }
+  }
+  let wb_f0 = wb_dir + "/f0.bin"
+  let wb_f1 = wb_dir + "/f1.bin"
+  match fs::write_file(w, wb_f0, "OLD_F0".to_bytes()) { Ok(()) => (), Err(_) => { assert(false, "write wb_f0 failed"); return } }
+  let s0 = match stage_output_bytes(w, wb_f0, "NEW_F0".to_bytes(), "wb0") { Ok(s) => s, Err(e) => { assert(false, e); return } }
+  let s1 = match stage_output_bytes(w, wb_f1, "NEW_F1".to_bytes(), "wb1") { Ok(s) => s, Err(e) => { assert(false, e); return } }
+  let _ = fs::remove_file(w, s1.tmp_path)
+  match publish_staged_outputs(w, [s0, s1]) {
+    Ok(()) => assert(false, "expected publish_staged_outputs to fail when second payload is missing")
+    Err(e) => assert(!e.contains("preserved backup"), "unexpected preserved backup on clean rollback: " + e)
+  }
+  match fs::read_to_string(w, wb_f0) {
+    Ok(txt) => assert(txt == "OLD_F0", "rollback did not restore wb_f0 old bytes: " + txt)
+    Err(_) => assert(false, "wb_f0 missing after rollback")
+  }
+  let wb_entries = match fs::read_dir_names_unsorted(w, wb_dir) { Ok(ns) => ns, Err(_) => { assert(false, "list wb_dir failed"); return } }
+  assert(wb_entries.length() == 1, "expected only f0.bin after clean rollback, got " + wb_entries.length().to_string())
+
+  // (b) When restoring a unique backup fails (target replaced by directory), rollback keeps backup_path & temp dir
+  // and reports the preserved backup path in the error message.
+  let wb_f2 = wb_dir + "/f2.bin"
+  let s2_tmp = match film_encode::make_temp_dir_in(w, wb_dir, "wb2") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let s2 = StagedOutput::{
+    tmp_dir: s2_tmp,
+    tmp_path: s2_tmp + "/payload.tmp",
+    backup_path: s2_tmp + "/backup.prev",
+    dest_path: wb_f2,
+  }
+  match fs::write_file(w, s2.backup_path, "UNIQUE_BACKUP_F2".to_bytes()) { Ok(()) => (), Err(_) => { assert(false, "write s2 backup failed"); return } }
+  match fs::create_dir(w, wb_f2) { Ok(true) => (), _ => { assert(false, "create dir at wb_f2 failed"); return } }
+  let preserved = rollback_published_outputs(w, [s2], [true], 1)
+  assert(preserved.length() == 1 && preserved[0] == s2.backup_path, "expected backup_path to be preserved")
+  let preserved_err = format_preserved_err("failed to publish", preserved)
+  assert(preserved_err.contains(s2.backup_path), "preserved backup path missing from error: " + preserved_err)
+  match fs::read_to_string(w, s2.backup_path) {
+    Ok(txt) => assert(txt == "UNIQUE_BACKUP_F2", "preserved backup bytes corrupted: " + txt)
+    Err(_) => assert(false, "preserved backup file was deleted!")
+  }
+  let _ = fs::remove_file(w, s2.backup_path)
+  let _ = fs::remove_dir(w, s2.tmp_dir)
+  let _ = fs::remove_dir(w, wb_f2)
+  let _ = fs::remove_file(w, wb_f0)
+  let _ = fs::remove_dir(w, wb_dir)
 
   let _ = fs::remove_file(w, dir + "/stills_rev_f0.png")
   let _ = fs::remove_file(w, dir + "/stills_rev_f6.png")

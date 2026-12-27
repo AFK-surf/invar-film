@@ -286,7 +286,7 @@ pub fn build_scene(root : view::View, _t_ns : Int64, params : film_core::ParamVa
     )
 
     // Magnifying Loupe Lens tethered cleanly through the open channel between TeX & QR to the C -> D edge
-    let _ = film_stage::loupe_lens_view(
+    match film_stage::try_loupe_lens_view(
       stage,
       655.0,
       376.0,
@@ -304,7 +304,10 @@ pub fn build_scene(root : view::View, _t_ns : Int64, params : film_core::ParamVa
         let _ = lens.box(fn(l1) { let _ = l1.label("C → D", size=11.0, color=accent, weight=700) })
         let _ = lens.box(fn(l2) { let _ = l2.label("Assets", size=8.2, color=ink_primary, weight=600) })
       },
-    )
+    ) {
+      Ok(_) => ()
+      Err(e) => { let _ = stage.label("Loupe error: " + e, size=7.5, color=0xEF4444FFL) }
+    }
 
     // Desktop SVG cursor with expanding click ripple positioned in clear code-card margin
     let _ = film_stage::desktop_cursor_view(stage, 304.0, 232.0, click_progress=0.45, pointer_mode=film_stage::PointerMode::Arrow, size=20.0)

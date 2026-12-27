@@ -1229,12 +1229,36 @@ fn check_no_dir_targets(w : World, paths : Array[String]) -> Result[Unit, String
   Ok(())
 }
 
-fn cleanup_staged_outputs(w : World, staged : Array[StagedOutput]) -> Unit {
-  for s in staged {
-    let _ = fs::remove_file(w, s.tmp_path)
+fn cleanup_single_staged(w : World, s : StagedOutput, keep_backup : Bool) -> Unit {
+  let _ = fs::remove_file(w, s.tmp_path)
+  if !keep_backup {
     let _ = fs::remove_file(w, s.backup_path)
     let _ = fs::remove_dir(w, s.tmp_dir)
   }
+}
+
+fn cleanup_from(w : World, staged : Array[StagedOutput], start_idx : Int) -> Unit {
+  let mut k = start_idx
+  while k < staged.length() {
+    cleanup_single_staged(w, staged[k], false)
+    k = k + 1
+  }
+}
+
+fn cleanup_staged_outputs(w : World, staged : Array[StagedOutput]) -> Unit {
+  cleanup_from(w, staged, 0)
+}
+
+fn format_preserved_err(base : String, preserved : Array[String]) -> String {
+  if preserved.length() == 0 {
+    return base
+  }
+  let mut msg = base + "; preserved backup(s): "
+  for idx in 0..<preserved.length() {
+    if idx > 0 { msg = msg + ", " }
+    msg = msg + preserved[idx]
+  }
+  msg
 }
 
 fn stage_output_bytes(
@@ -1257,17 +1281,31 @@ fn stage_output_bytes(
   }
 }
 
-fn rollback_published_outputs(w : World, staged : Array[StagedOutput], backed_up : Array[Bool], count : Int) -> Unit {
+fn rollback_published_outputs(
+  w : World,
+  staged : Array[StagedOutput],
+  backed_up : Array[Bool],
+  count : Int,
+) -> Array[String] {
+  let preserved : Array[String] = []
   let mut j = count - 1
   while j >= 0 {
     let s = staged[j]
     if backed_up[j] {
-      let _ = fs::rename(w, s.backup_path, s.dest_path)
+      match fs::rename(w, s.backup_path, s.dest_path) {
+        Ok(()) => cleanup_single_staged(w, s, false)
+        Err(_) => {
+          cleanup_single_staged(w, s, true)
+          preserved.push(s.backup_path)
+        }
+      }
     } else {
       let _ = fs::remove_file(w, s.dest_path)
+      cleanup_single_staged(w, s, false)
     }
     j = j - 1
   }
+  preserved
 }
 
 fn publish_staged_outputs(w : World, staged : Array[StagedOutput]) -> Result[Unit, String] {
@@ -1288,9 +1326,9 @@ fn publish_staged_outputs(w : World, staged : Array[StagedOutput]) -> Result[Uni
     let existing = match fs::try_lstat(w, s.dest_path) {
       Ok(v) => v
       Err(_) => {
-        rollback_published_outputs(w, staged, backed_up, i)
-        cleanup_staged_outputs(w, staged)
-        return Err("failed to inspect output target before publish: " + s.dest_path)
+        let preserved = rollback_published_outputs(w, staged, backed_up, i)
+        cleanup_from(w, staged, i)
+        return Err(format_preserved_err("failed to inspect output target before publish: " + s.dest_path, preserved))
       }
     }
     let mut has_backup = false
@@ -1299,9 +1337,9 @@ fn publish_staged_outputs(w : World, staged : Array[StagedOutput]) -> Result[Uni
       Some(m) => {
         match m.kind {
           fs::FileKind::Dir => {
-            rollback_published_outputs(w, staged, backed_up, i)
-            cleanup_staged_outputs(w, staged)
-            return Err("output path is a directory: " + s.dest_path)
+            let preserved = rollback_published_outputs(w, staged, backed_up, i)
+            cleanup_from(w, staged, i)
+            return Err(format_preserved_err("output path is a directory: " + s.dest_path, preserved))
           }
           fs::FileKind::File => {
             match fs::hard_link(w, s.dest_path, s.backup_path) {
@@ -1310,9 +1348,9 @@ fn publish_staged_outputs(w : World, staged : Array[StagedOutput]) -> Result[Uni
                 match fs::rename(w, s.dest_path, s.backup_path) {
                   Ok(()) => { has_backup = true; moved_backup = true }
                   Err(_) => {
-                    rollback_published_outputs(w, staged, backed_up, i)
-                    cleanup_staged_outputs(w, staged)
-                    return Err("failed to back up existing output: " + s.dest_path)
+                    let preserved = rollback_published_outputs(w, staged, backed_up, i)
+                    cleanup_from(w, staged, i)
+                    return Err(format_preserved_err("failed to back up existing output: " + s.dest_path, preserved))
                   }
                 }
               }
@@ -1322,9 +1360,9 @@ fn publish_staged_outputs(w : World, staged : Array[StagedOutput]) -> Result[Uni
             match fs::rename(w, s.dest_path, s.backup_path) {
               Ok(()) => { has_backup = true; moved_backup = true }
               Err(_) => {
-                rollback_published_outputs(w, staged, backed_up, i)
-                cleanup_staged_outputs(w, staged)
-                return Err("failed to back up existing output: " + s.dest_path)
+                let preserved = rollback_published_outputs(w, staged, backed_up, i)
+                cleanup_from(w, staged, i)
+                return Err(format_preserved_err("failed to back up existing output: " + s.dest_path, preserved))
               }
             }
           }
@@ -1335,14 +1373,24 @@ fn publish_staged_outputs(w : World, staged : Array[StagedOutput]) -> Result[Uni
     match fs::rename(w, s.tmp_path, s.dest_path) {
       Ok(()) => backed_up.push(has_backup)
       Err(_) => {
+        let mut keep_cur_backup = false
+        let preserved : Array[String] = []
         if moved_backup {
-          let _ = fs::rename(w, s.backup_path, s.dest_path)
-        } else if has_backup {
-          let _ = fs::remove_file(w, s.backup_path)
+          match fs::rename(w, s.backup_path, s.dest_path) {
+            Ok(()) => ()
+            Err(_) => {
+              keep_cur_backup = true
+              preserved.push(s.backup_path)
+            }
+          }
         }
-        rollback_published_outputs(w, staged, backed_up, i)
-        cleanup_staged_outputs(w, staged)
-        return Err("failed to publish staged output to " + s.dest_path)
+        cleanup_single_staged(w, s, keep_cur_backup)
+        let prev_preserved = rollback_published_outputs(w, staged, backed_up, i)
+        for p in prev_preserved {
+          preserved.push(p)
+        }
+        cleanup_from(w, staged, i + 1)
+        return Err(format_preserved_err("failed to publish staged output to " + s.dest_path, preserved))
       }
     }
   }
