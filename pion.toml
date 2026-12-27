@@ -4,8 +4,10 @@ members = [
   "packages/film_audio",
   "packages/film_encode",
   "packages/film_host",
+  "packages/film_stage",
   "examples/relay_pulse",
   "examples/architecture_blueprint",
+  "examples/stage_showcase",
   "packages/invar_film_cli",
 ]
 

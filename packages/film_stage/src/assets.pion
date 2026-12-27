@@ -1,0 +1,1026 @@
+// Rich media asset helpers: validated SVG rasterization, Mermaid diagrams, TeX math layout,
+// syntax-highlighted code cards, crisp QR codes, and strict declarative FontDecl installation.
+//
+// Because `invar/packages/svg` defaults to an empty `FontDb`, `mermaid_view` and `tex_view`
+// emit vector geometry through `ui_svg::Svg` and render text/glyphs via native Invar
+// `View::label` nodes (CoreText / DirectWrite), ensuring crisp 3x typography everywhere.
+
+import "film_core"
+import "fs"
+import "highlight"
+import "hostapi"
+import "mermaid"
+import "paint"
+import "qrcode"
+import "svg"
+import "texmath"
+import "text"
+import "ui"
+import "ui_svg"
+import "view"
+
+fn a_fmt(v : Double) -> String {
+  let scaled = if v >= 0.0 { (v * 100.0 + 0.5).to_int() } else { (v * 100.0 - 0.5).to_int() }
+  let neg = scaled < 0
+  let abs_v = if neg { -scaled } else { scaled }
+  let frac = abs_v % 100
+  (if neg { "-" } else { "" }) + (abs_v / 100).to_string() + "." + (if frac < 10 { "0" + frac.to_string() } else { frac.to_string() })
+}
+
+fn a_xml_esc(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i) & 0xFF
+    if b == 38 {
+      sb.write_string("&amp;")
+    } else if b == 60 {
+      sb.write_string("&lt;")
+    } else if b == 62 {
+      sb.write_string("&gt;")
+    } else if b == 34 {
+      sb.write_string("&quot;")
+    } else if b == 39 {
+      sb.write_string("&#39;")
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn a_parse_color_or(hex : String, fallback : Int64) -> Int64 {
+  match film_core::parse_hex_rgba(hex) {
+    Ok(c) => c
+    Err(_) => fallback
+  }
+}
+
+fn a_is_safe_color(c : String) -> Bool {
+  mermaid::is_safe_paint(c)
+}
+
+/// Parse, validate, rasterize-check, and mount arbitrary SVG/SVGZ bytes via `invar/packages/svg`.
+/// Returns `Err` loudly when bytes are empty, malformed, or fail rasterization.
+pub fn svg_view(
+  parent : view::View,
+  svg_bytes : Bytes,
+  px_size : Int,
+  width : Double = 0.0,
+  height : Double = 0.0,
+  max_px : Int = 2048,
+) -> Result[view::View, String] {
+  if svg_bytes.length() == 0 {
+    return Err("svg_view: svg_bytes must not be empty")
+  }
+  if px_size <= 0 || px_size > 8192 {
+    return Err("svg_view: px_size must be in [1, 8192]")
+  }
+  let doc = match svg::SvgDoc::parse(svg_bytes, opt=svg::Options::default()) {
+    Some(d) => d
+    None => return Err("svg_view: failed to parse SVG document")
+  }
+  match doc.rasterize_premul(px_size) {
+    Some(_) => ()
+    None => return Err("svg_view: failed to rasterize SVG document")
+  }
+  ui_svg::enable()
+  let key = ui_svg::register_bytes(svg_bytes)
+  if key.is_empty() {
+    return Err("svg_view: failed to register SVG bytes")
+  }
+  let w = if width > 0.0 { width } else { px_size.to_double() }
+  let h = if height > 0.0 { height } else { px_size.to_double() }
+  let safe_max = if max_px < px_size { px_size } else if max_px > 4096 { 4096 } else { max_px }
+  let node = parent.box(fn(v) {
+    let _ = v.size(w, h)
+      .image_contains(view::live(true))
+      .image(view::live(Some((key, "", safe_max))))
+  })
+  Ok(node)
+}
+
+fn mermaid_theme(dark : Bool, accent_hex : String) -> mermaid::RenderTheme {
+  let base = if dark {
+    mermaid::RenderTheme::default_dark()
+  } else {
+    mermaid::RenderTheme::default_light()
+  }
+  let safe_brand = if a_is_safe_color(accent_hex) { accent_hex } else { base.brand }
+  mermaid::RenderTheme::{
+    ..base,
+    background: if dark { "#0F172A" } else { "#FFFFFF" },
+    card: if dark { "#182234" } else { "#FFFFFF" },
+    border: if dark { "#475569" } else { "#94A3B8" },
+    text: if dark { "#F1F5F9" } else { "#0F172A" },
+    line: safe_brand,
+    accent: if dark { "#1E293B" } else { "#EFF6FF" },
+    muted: if dark { "#111827" } else { "#F8FAFC" },
+    brand: safe_brand,
+    font_size: 12.0,
+  }
+}
+
+/// Render Mermaid source to a complete standalone SVG string.
+pub fn mermaid_svg(src : String, dark : Bool, accent_hex : String = "#3B82F6") -> Result[String, String] {
+  if src.trim().is_empty() {
+    return Err("mermaid_svg: diagram source must not be empty")
+  }
+  let opts = mermaid::RenderOptions::{
+    ..mermaid::RenderOptions::default(),
+    theme: Some(mermaid_theme(dark, accent_hex)),
+    fill_background: false,
+  }
+  match mermaid::render_with_options(src, opts) {
+    Ok(chart) => Ok(chart.svg)
+    Err(e) => Err("mermaid parse error (line " + e.line.to_string() + ", col " + e.col.to_string() + "): " + e.message)
+  }
+}
+
+fn arrow_poly(tip_x : Double, tip_y : Double, dx : Double, dy : Double, sz : Double) -> String {
+  let len = (dx * dx + dy * dy).sqrt()
+  if len <= 1.0e-6 {
+    return ""
+  }
+  let ux = dx / len
+  let uy = dy / len
+  let bx = tip_x - ux * sz
+  let by = tip_y - uy * sz
+  let px = -uy * (sz * 0.56)
+  let py = ux * (sz * 0.56)
+  a_fmt(tip_x) + "," + a_fmt(tip_y) + " " +
+  a_fmt(bx + px) + "," + a_fmt(by + py) + " " +
+  a_fmt(bx - px) + "," + a_fmt(by - py)
+}
+
+fn split_mermaid_lines(label : String) -> Array[String] {
+  let norm = label
+    .replace("<br/>", "\n")
+    .replace("<br />", "\n")
+    .replace("<br>", "\n")
+  let parts = norm.split("\n")
+  let out : Array[String] = []
+  for p in parts {
+    out.push(p)
+  }
+  if out.length() == 0 { out.push("") }
+  out
+}
+
+/// Mount a Mermaid diagram using crisp pure-SVG shapes/arrows plus native Invar text labels.
+pub fn mermaid_view(
+  parent : view::View,
+  src : String,
+  width : Double,
+  height : Double,
+  dark : Bool,
+  accent_hex : String = "#3B82F6",
+) -> Result[view::View, String] {
+  if src.trim().is_empty() {
+    return Err("mermaid_view: diagram source must not be empty")
+  }
+  if !film_core::is_finite(width) || !film_core::is_finite(height) || width <= 0.0 || height <= 0.0 {
+    return Err("mermaid_view: width and height must be positive and finite")
+  }
+  let diagram = match mermaid::parse(src) {
+    Ok(d) => d
+    Err(e) => return Err("mermaid parse error (line " + e.line.to_string() + ", col " + e.col.to_string() + "): " + e.message)
+  }
+  let theme = mermaid_theme(dark, accent_hex)
+  let opts = mermaid::RenderOptions::{
+    ..mermaid::RenderOptions::default(),
+    theme: Some(theme),
+    fill_background: false,
+  }
+  let scene = mermaid::layout_with_options(diagram, opts)
+  let sw = if scene.width > 1.0 { scene.width } else { 1.0 }
+  let sh = if scene.height > 1.0 { scene.height } else { 1.0 }
+  let pad = 8.0
+  let avail_w = if width > pad * 2.0 { width - pad * 2.0 } else { width }
+  let avail_h = if height > pad * 2.0 { height - pad * 2.0 } else { height }
+  let sx = avail_w / sw
+  let sy = avail_h / sh
+  let k = if sx < sy { sx } else { sy }
+  let ox = (width - sw * k) * 0.5
+  let oy = (height - sh * k) * 0.5
+
+  let group_fill = if dark { "#1E293B" } else { "#F1F5F9" }
+  let group_stroke = if dark { "#334155" } else { "#CBD5E1" }
+  let node_fill = if dark { "#162032" } else { "#FFFFFF" }
+  let node_stroke = if dark { "#475569" } else { "#94A3B8" }
+  let note_fill = if dark { "#1E293B" } else { "#FEF9C3" }
+  let edge_hex = if a_is_safe_color(accent_hex) { accent_hex } else { "#3B82F6" }
+  let text_ink = if dark { 0xF1F5F9FFL } else { 0x0F172AFFL }
+  let muted_ink = if dark { 0x94A3B8FFL } else { 0x475569FFL }
+  let edge_label_bg = if dark { 0x0F172AEEL } else { 0xFFFFFFEEL }
+
+  // Build text-free geometry SVG for crisp vector rasterization
+  let sb = StringBuilder::new()
+  sb.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+  sb.write_string(a_fmt(sw))
+  sb.write_string(" ")
+  sb.write_string(a_fmt(sh))
+  sb.write_string("\" width=\"")
+  sb.write_string(a_fmt(sw))
+  sb.write_string("\" height=\"")
+  sb.write_string(a_fmt(sh))
+  sb.write_string("\">")
+
+  // Groups
+  for g in scene.groups {
+    sb.write_string("<rect x=\"")
+    sb.write_string(a_fmt(g.x))
+    sb.write_string("\" y=\"")
+    sb.write_string(a_fmt(g.y))
+    sb.write_string("\" width=\"")
+    sb.write_string(a_fmt(g.width))
+    sb.write_string("\" height=\"")
+    sb.write_string(a_fmt(g.height))
+    sb.write_string("\" rx=\"8\" fill=\"")
+    sb.write_string(group_fill)
+    sb.write_string("\" stroke=\"")
+    sb.write_string(group_stroke)
+    sb.write_string("\" stroke-width=\"1.2\"/>")
+  }
+
+  // Lifelines first
+  for e in scene.edges {
+    if e.stroke == "lifeline" && e.points.length() >= 2 {
+      sb.write_string("<polyline fill=\"none\" stroke=\"")
+      sb.write_string(group_stroke)
+      sb.write_string("\" stroke-width=\"1\" stroke-dasharray=\"3 3\" points=\"")
+      for i in 0..<e.points.length() {
+        if i > 0 { sb.write_string(" ") }
+        sb.write_string(a_fmt(e.points[i].x))
+        sb.write_string(",")
+        sb.write_string(a_fmt(e.points[i].y))
+      }
+      sb.write_string("\"/>")
+    }
+  }
+
+  // Edges + explicit triangle arrowheads (avoids SVG <marker> quirks)
+  for e in scene.edges {
+    if e.stroke == "invisible" || e.stroke == "lifeline" || e.points.length() < 2 {
+      continue
+    }
+    let sw_e = if e.stroke == "thick" { "2.8" } else { "1.6" }
+    let dash = if e.stroke == "dotted" { " stroke-dasharray=\"4 3\"" } else { "" }
+    sb.write_string("<polyline fill=\"none\" stroke=\"")
+    sb.write_string(a_xml_esc(edge_hex))
+    sb.write_string("\" stroke-width=\"")
+    sb.write_string(sw_e)
+    sb.write_string("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"")
+    sb.write_string(dash)
+    sb.write_string(" points=\"")
+    for i in 0..<e.points.length() {
+      if i > 0 { sb.write_string(" ") }
+      sb.write_string(a_fmt(e.points[i].x))
+      sb.write_string(",")
+      sb.write_string(a_fmt(e.points[i].y))
+    }
+    sb.write_string("\"/>")
+    let np = e.points.length()
+    if e.end_arrow != "none" && np >= 2 {
+      let p1 = e.points[np - 2]
+      let p2 = e.points[np - 1]
+      let poly = arrow_poly(p2.x, p2.y, p2.x - p1.x, p2.y - p1.y, 7.0)
+      if !poly.is_empty() {
+        sb.write_string("<polygon points=\"")
+        sb.write_string(poly)
+        sb.write_string("\" fill=\"")
+        sb.write_string(a_xml_esc(edge_hex))
+        sb.write_string("\"/>")
+      }
+    }
+    if e.start_arrow != "none" && np >= 2 {
+      let p0 = e.points[0]
+      let p1 = e.points[1]
+      let poly = arrow_poly(p0.x, p0.y, p0.x - p1.x, p0.y - p1.y, 7.0)
+      if !poly.is_empty() {
+        sb.write_string("<polygon points=\"")
+        sb.write_string(poly)
+        sb.write_string("\" fill=\"")
+        sb.write_string(a_xml_esc(edge_hex))
+        sb.write_string("\"/>")
+      }
+    }
+  }
+
+  // Node shapes
+  for n in scene.nodes {
+    let x0 = n.x - n.width * 0.5
+    let y0 = n.y - n.height * 0.5
+    let fill = if n.shape == "start" {
+      edge_hex
+    } else if n.shape == "note" {
+      note_fill
+    } else {
+      node_fill
+    }
+    let stroke = if n.shape == "note" { edge_hex } else { node_stroke }
+    if n.shape == "circle" || n.shape == "double_circle" || n.shape == "start" || n.shape == "end" {
+      let r = (if n.width < n.height { n.width } else { n.height }) * 0.5
+      sb.write_string("<circle cx=\"" + a_fmt(n.x) + "\" cy=\"" + a_fmt(n.y) + "\" r=\"" + a_fmt(r) +
+        "\" fill=\"" + fill + "\" stroke=\"" + stroke + "\" stroke-width=\"1.4\"/>")
+      if n.shape == "double_circle" || n.shape == "end" {
+        let ir = if r > 4.0 { r - 4.0 } else { r * 0.6 }
+        sb.write_string("<circle cx=\"" + a_fmt(n.x) + "\" cy=\"" + a_fmt(n.y) + "\" r=\"" + a_fmt(ir) +
+          "\" fill=\"" + (if n.shape == "end" { edge_hex } else { "none" }) + "\" stroke=\"" + stroke + "\" stroke-width=\"1.2\"/>")
+      }
+    } else if n.shape == "diamond" {
+      sb.write_string("<polygon points=\"" +
+        a_fmt(n.x) + "," + a_fmt(y0) + " " +
+        a_fmt(x0 + n.width) + "," + a_fmt(n.y) + " " +
+        a_fmt(n.x) + "," + a_fmt(y0 + n.height) + " " +
+        a_fmt(x0) + "," + a_fmt(n.y) +
+        "\" fill=\"" + fill + "\" stroke=\"" + edge_hex + "\" stroke-width=\"1.4\"/>")
+    } else if n.shape == "hexagon" {
+      let dx = n.height * 0.30
+      sb.write_string("<polygon points=\"" +
+        a_fmt(x0 + dx) + "," + a_fmt(y0) + " " +
+        a_fmt(x0 + n.width - dx) + "," + a_fmt(y0) + " " +
+        a_fmt(x0 + n.width) + "," + a_fmt(n.y) + " " +
+        a_fmt(x0 + n.width - dx) + "," + a_fmt(y0 + n.height) + " " +
+        a_fmt(x0 + dx) + "," + a_fmt(y0 + n.height) + " " +
+        a_fmt(x0) + "," + a_fmt(n.y) +
+        "\" fill=\"" + fill + "\" stroke=\"" + stroke + "\" stroke-width=\"1.4\"/>")
+    } else if n.shape == "cylinder" {
+      let rx = n.width * 0.5
+      let ry = 6.0
+      let y1 = y0 + n.height
+      sb.write_string("<path d=\"M " + a_fmt(x0) + " " + a_fmt(y0 + ry) +
+        " A " + a_fmt(rx) + " " + a_fmt(ry) + " 0 0 1 " + a_fmt(x0 + n.width) + " " + a_fmt(y0 + ry) +
+        " L " + a_fmt(x0 + n.width) + " " + a_fmt(y1 - ry) +
+        " A " + a_fmt(rx) + " " + a_fmt(ry) + " 0 0 1 " + a_fmt(x0) + " " + a_fmt(y1 - ry) +
+        " Z\" fill=\"" + fill + "\" stroke=\"" + stroke + "\" stroke-width=\"1.4\"/>")
+      sb.write_string("<ellipse cx=\"" + a_fmt(n.x) + "\" cy=\"" + a_fmt(y0 + ry) +
+        "\" rx=\"" + a_fmt(rx) + "\" ry=\"" + a_fmt(ry) +
+        "\" fill=\"" + fill + "\" stroke=\"" + stroke + "\" stroke-width=\"1.2\"/>")
+    } else {
+      let rx = if n.shape == "stadium" {
+        a_fmt(n.height * 0.5)
+      } else if n.shape == "round" {
+        "7"
+      } else {
+        "5"
+      }
+      sb.write_string("<rect x=\"" + a_fmt(x0) + "\" y=\"" + a_fmt(y0) +
+        "\" width=\"" + a_fmt(n.width) + "\" height=\"" + a_fmt(n.height) +
+        "\" rx=\"" + rx + "\" fill=\"" + fill + "\" stroke=\"" + stroke + "\" stroke-width=\"1.4\"/>")
+    }
+  }
+  sb.write_string("</svg>")
+  let geo_xml = sb.to_string()
+
+  let node_fs = if 10.5 * k < 6.4 { 6.4 } else if 10.5 * k > 12.0 { 12.0 } else { 10.5 * k }
+  let edge_fs = if 8.4 * k < 5.8 { 5.8 } else if 8.4 * k > 9.5 { 9.5 } else { 8.4 * k }
+  let grp_fs = if 8.5 * k < 6.0 { 6.0 } else if 8.5 * k > 10.0 { 10.0 } else { 8.5 * k }
+
+  let out_view = parent.box(fn(box) {
+    let _ = box.size(width, height).clip()
+    let _ = ui_svg::Svg(box, xml=view::live(geo_xml), width=sw * k, height=sh * k, max_px=2400).over_xy(ox, oy)
+
+    // Group title labels
+    for g in scene.groups {
+      if !g.title.is_empty() && g.kind != "activation" {
+        let _ = box.box(fn(gl) {
+          let _ = gl.over_xy(ox + (g.x + 8.0) * k, oy + (g.y + 4.0) * k)
+            .label(g.title, size=grp_fs, color=muted_ink, weight=700)
+        })
+      }
+    }
+
+    // Node labels centered inside each shape
+    for n in scene.nodes {
+      if !n.label.is_empty() && n.shape != "start" && n.shape != "end" {
+        let nw = n.width * k
+        let nh = n.height * k
+        let nx = ox + (n.x - n.width * 0.5) * k
+        let ny = oy + (n.y - n.height * 0.5) * k
+        let lines = split_mermaid_lines(n.label)
+        let _ = box.box(fn(nl) {
+          let _ = nl.over_xy(nx, ny).size(nw, nh)
+            .as_col().align_items(view::Along::Middle).justify(view::Lies::Middle)
+          for ln in lines {
+            let _ = nl.box(fn(t) {
+              let _ = t.label(ln, size=node_fs, color=text_ink, weight=600)
+            })
+          }
+        })
+      }
+    }
+
+    // Edge labels in subtle pill capsules
+    for e in scene.edges {
+      if !e.label.is_empty() && e.points.length() >= 2 {
+        let mid_idx = e.points.length() / 2
+        let p_a = e.points[mid_idx - 1]
+        let p_b = e.points[mid_idx]
+        let mx = ox + ((p_a.x + p_b.x) * 0.5) * k
+        let my = oy + ((p_a.y + p_b.y) * 0.5) * k
+        let pw = e.label.length().to_double() * (edge_fs * 0.58) + 8.0
+        let ph = edge_fs + 5.0
+        let _ = box.box(fn(pill) {
+          let _ = pill.over_xy(mx - pw * 0.5, my - ph * 0.5)
+            .min_w(pw).h(ph).pad_xy(4.0, 0.0).r(ph * 0.5)
+            .bg(edge_label_bg)
+            .as_row().align_items(view::Along::Middle).justify(view::Lies::Middle)
+          let _ = pill.box(fn(t) {
+            let _ = t.label(e.label, size=edge_fs, color=muted_ink, weight=600)
+          })
+        })
+      }
+    }
+  })
+  Ok(out_view)
+}
+
+// --- TeX math rendering (positive-up math baseline coords -> top-down SVG / View coords) ---
+
+fn tex_radical_surd_path(x : Double, y_top : Double, surd_w : Double, body_h : Double, rule_h : Double) -> String {
+  let y_bot = y_top + body_h
+  let y_mid = y_top + body_h * 0.56
+  "M " + a_fmt(x + surd_w * 0.06) + " " + a_fmt(y_mid) +
+  " L " + a_fmt(x + surd_w * 0.28) + " " + a_fmt(y_mid - body_h * 0.04) +
+  " L " + a_fmt(x + surd_w * 0.50) + " " + a_fmt(y_bot - rule_h * 0.5) +
+  " L " + a_fmt(x + surd_w * 0.96) + " " + a_fmt(y_top + rule_h * 0.5)
+}
+
+fn tex_walk_svg(
+  sb : StringBuilder,
+  b : texmath::LayoutBox,
+  ox : Double,
+  oy : Double,
+  base_y : Double,
+  font_px : Double,
+  color_hex : String,
+) -> Unit {
+  match b {
+    texmath::LayoutBox::Glyph(ch, g, _) => {
+      let x = (ox + g.x) * font_px
+      let y = (base_y - (oy + g.y)) * font_px
+      let sz = font_px * g.scale
+      let italic = g.font_style == "Math-Italic" || g.font_style == "Math-BoldItalic"
+      let bold = g.font_style.contains("Bold")
+      sb.write_string("<text x=\"" + a_fmt(x) + "\" y=\"" + a_fmt(y) +
+        "\" font-size=\"" + a_fmt(sz) + "\" fill=\"" + a_xml_esc(color_hex) + "\"" +
+        " font-family=\"serif\"" +
+        (if italic { " font-style=\"italic\"" } else { "" }) +
+        (if bold { " font-weight=\"700\"" } else { "" }) +
+        ">" + a_xml_esc(ch) + "</text>")
+    }
+    texmath::LayoutBox::HBox(children, g) => {
+      for c in children {
+        tex_walk_svg(sb, c, ox + g.x, oy + g.y, base_y, font_px, color_hex)
+      }
+    }
+    texmath::LayoutBox::VBox(children, g) => {
+      for c in children {
+        tex_walk_svg(sb, c, ox + g.x, oy + g.y, base_y, font_px, color_hex)
+      }
+    }
+    texmath::LayoutBox::Rule(g) => {
+      let x = (ox + g.x) * font_px
+      let y_top = (base_y - (oy + g.y + g.height)) * font_px
+      let w = g.width * font_px
+      let h_raw = (g.height + g.depth) * font_px
+      let h = if h_raw < 1.0 { 1.0 } else { h_raw }
+      sb.write_string("<rect x=\"" + a_fmt(x) + "\" y=\"" + a_fmt(y_top) +
+        "\" width=\"" + a_fmt(w) + "\" height=\"" + a_fmt(h) +
+        "\" fill=\"" + a_xml_esc(color_hex) + "\"/>")
+    }
+    texmath::LayoutBox::Kern(_, _) => ()
+    texmath::LayoutBox::Delim(ch, g) => {
+      let x = (ox + g.x) * font_px
+      let y_top = (base_y - (oy + g.y + g.height)) * font_px
+      let span_h = (g.height + g.depth) * font_px
+      let sz = if span_h > font_px * g.scale { span_h * 0.92 } else { font_px * g.scale }
+      let y = y_top + span_h * 0.84
+      sb.write_string("<text x=\"" + a_fmt(x) + "\" y=\"" + a_fmt(y) +
+        "\" font-size=\"" + a_fmt(sz) + "\" fill=\"" + a_xml_esc(color_hex) +
+        "\" font-family=\"serif\">" + a_xml_esc(ch) + "</text>")
+    }
+    texmath::LayoutBox::Radical(inner, idx_opt, g) => {
+      let sc = g.scale
+      let surd_adv = 0.833 * sc
+      let mut idx_shift = 0.0
+      match idx_opt {
+        Some(ib) => {
+          let ig = texmath::box_geom(ib)
+          if ig.width > 0.3 * sc {
+            idx_shift = ig.width - 0.3 * sc
+          }
+          tex_walk_svg(sb, ib, ox + g.x, oy + g.y + g.height * 0.48, base_y, font_px, color_hex)
+        }
+        None => ()
+      }
+      let rx = (ox + g.x + idx_shift) * font_px
+      let ry_top = (base_y - (oy + g.y + g.height)) * font_px
+      let body_h = (g.height + g.depth) * font_px
+      let surd_w = surd_adv * font_px
+      let inner_w = texmath::box_geom(inner).width * font_px
+      let rule_h = if 0.05 * sc * font_px < 1.2 { 1.2 } else { 0.05 * sc * font_px }
+      let d = tex_radical_surd_path(rx, ry_top, surd_w, body_h, rule_h)
+      sb.write_string("<path d=\"" + d + "\" fill=\"none\" stroke=\"" + a_xml_esc(color_hex) +
+        "\" stroke-width=\"" + a_fmt(rule_h) + "\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+      sb.write_string("<rect x=\"" + a_fmt(rx + surd_w * 0.94) + "\" y=\"" + a_fmt(ry_top) +
+        "\" width=\"" + a_fmt(inner_w + 2.0) + "\" height=\"" + a_fmt(rule_h) +
+        "\" fill=\"" + a_xml_esc(color_hex) + "\"/>")
+      tex_walk_svg(sb, inner, ox + g.x + idx_shift + surd_adv, oy + g.y, base_y, font_px, color_hex)
+    }
+    texmath::LayoutBox::ColorBox(c, inner, g) => {
+      let col = if a_is_safe_color(c) { c } else { color_hex }
+      tex_walk_svg(sb, inner, ox + g.x, oy + g.y, base_y, font_px, col)
+    }
+    texmath::LayoutBox::ShiftBox(shift, inner, g) => {
+      tex_walk_svg(sb, inner, ox + g.x, oy + g.y + shift, base_y, font_px, color_hex)
+    }
+  }
+}
+
+/// Convert TeX math source into a standalone SVG using `texmath::render_layout`.
+pub fn tex_svg(
+  latex : String,
+  color_hex : String = "#F8FAFC",
+  font_px : Double = 24.0,
+  display_mode : Bool = true,
+) -> Result[String, String] {
+  if latex.trim().is_empty() {
+    return Err("tex_svg: LaTeX source must not be empty")
+  }
+  if !film_core::is_finite(font_px) || font_px <= 0.0 {
+    return Err("tex_svg: font_px must be positive and finite")
+  }
+  if !a_is_safe_color(color_hex) {
+    return Err("tex_svg: invalid color_hex")
+  }
+  let root = match texmath::render_layout(latex, display_mode) {
+    Ok(b) => b
+    Err(e) => return Err(e.to_string())
+  }
+  let g = texmath::box_geom(root)
+  let pad_em = 0.16
+  let w_em = (if g.width > 0.2 { g.width } else { 0.5 }) + pad_em * 2.0
+  let h_em = (if g.height + g.depth > 0.4 { g.height + g.depth } else { 1.0 }) + pad_em * 2.0
+  let base_y = g.height + pad_em
+  let w_px = w_em * font_px
+  let h_px = h_em * font_px
+
+  let sb = StringBuilder::new()
+  sb.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+  sb.write_string(a_fmt(w_px))
+  sb.write_string(" ")
+  sb.write_string(a_fmt(h_px))
+  sb.write_string("\" width=\"")
+  sb.write_string(a_fmt(w_px))
+  sb.write_string("\" height=\"")
+  sb.write_string(a_fmt(h_px))
+  sb.write_string("\">")
+  tex_walk_svg(sb, root, pad_em, 0.0, base_y, font_px, color_hex)
+  sb.write_string("</svg>")
+  Ok(sb.to_string())
+}
+
+fn tex_walk_view(
+  parent : view::View,
+  b : texmath::LayoutBox,
+  ox : Double,
+  oy : Double,
+  base_y : Double,
+  font_px : Double,
+  ink : Int64,
+  ink_hex : String,
+) -> Unit {
+  match b {
+    texmath::LayoutBox::Glyph(ch, g, _) => {
+      if ch.trim().is_empty() {
+        return
+      }
+      let sz = font_px * g.scale
+      let x = (ox + g.x) * font_px
+      // Anchor top from font ascent (~0.92 * sz above baseline)
+      let y_top = (base_y - (oy + g.y)) * font_px - sz * 0.90
+      let bold = g.font_style.contains("Bold")
+      let italic = g.font_style == "Math-Italic" || g.font_style == "Math-BoldItalic"
+      let serif = g.font_style != "Sans-Regular"
+      let _ = parent.box(fn(gl) {
+        let _ = gl.over_xy(x, y_top).words_runs(
+          view::live([text::span(ch, color=ink, italic=italic, serif=serif, weight=if bold { 700 } else { 500 })]),
+          ink=ink,
+          look=view::WordsLook::of(sz, weight=if bold { 700 } else { 500 }, wrap=false),
+        )
+      })
+    }
+    texmath::LayoutBox::HBox(children, g) => {
+      for c in children {
+        tex_walk_view(parent, c, ox + g.x, oy + g.y, base_y, font_px, ink, ink_hex)
+      }
+    }
+    texmath::LayoutBox::VBox(children, g) => {
+      for c in children {
+        tex_walk_view(parent, c, ox + g.x, oy + g.y, base_y, font_px, ink, ink_hex)
+      }
+    }
+    texmath::LayoutBox::Rule(g) => {
+      let x = (ox + g.x) * font_px
+      let y_top = (base_y - (oy + g.y + g.height)) * font_px
+      let w = g.width * font_px
+      let h_raw = (g.height + g.depth) * font_px
+      let h = if h_raw < 1.1 { 1.1 } else { h_raw }
+      let _ = parent.box(fn(rl) {
+        let _ = rl.over_xy(x, y_top).size(w, h).bg(ink)
+      })
+    }
+    texmath::LayoutBox::Kern(_, _) => ()
+    texmath::LayoutBox::Delim(ch, g) => {
+      let x = (ox + g.x) * font_px
+      let span_h = (g.height + g.depth) * font_px
+      let sz = if span_h > font_px * g.scale { span_h * 0.90 } else { font_px * g.scale }
+      let y_top = (base_y - (oy + g.y + g.height)) * font_px
+      let _ = parent.box(fn(dl) {
+        let _ = dl.over_xy(x, y_top).label(ch, size=sz, color=ink, weight=400)
+      })
+    }
+    texmath::LayoutBox::Radical(inner, idx_opt, g) => {
+      let sc = g.scale
+      let surd_adv = 0.833 * sc
+      let mut idx_shift = 0.0
+      match idx_opt {
+        Some(ib) => {
+          let ig = texmath::box_geom(ib)
+          if ig.width > 0.3 * sc {
+            idx_shift = ig.width - 0.3 * sc
+          }
+          tex_walk_view(parent, ib, ox + g.x, oy + g.y + g.height * 0.48, base_y, font_px, ink, ink_hex)
+        }
+        None => ()
+      }
+      let rx = (ox + g.x + idx_shift) * font_px
+      let ry_top = (base_y - (oy + g.y + g.height)) * font_px
+      let body_h = (g.height + g.depth) * font_px
+      let surd_w = surd_adv * font_px
+      let inner_w = texmath::box_geom(inner).width * font_px
+      let rule_h = if 0.05 * sc * font_px < 1.2 { 1.2 } else { 0.05 * sc * font_px }
+      let pad = 2.0
+      let svg_w = surd_w + inner_w + pad * 2.0
+      let svg_h = body_h + pad * 2.0
+      let d = tex_radical_surd_path(pad, pad, surd_w, body_h, rule_h)
+      let xml = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + a_fmt(svg_w) + " " + a_fmt(svg_h) +
+        "\" width=\"" + a_fmt(svg_w) + "\" height=\"" + a_fmt(svg_h) + "\">" +
+        "<path d=\"" + d + "\" fill=\"none\" stroke=\"" + a_xml_esc(ink_hex) +
+        "\" stroke-width=\"" + a_fmt(rule_h) + "\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>" +
+        "<rect x=\"" + a_fmt(pad + surd_w * 0.94) + "\" y=\"" + a_fmt(pad) +
+        "\" width=\"" + a_fmt(inner_w + 1.5) + "\" height=\"" + a_fmt(rule_h) + "\" fill=\"" + a_xml_esc(ink_hex) + "\"/>" +
+        "</svg>"
+      let _ = ui_svg::Svg(parent, xml=view::live(xml), width=svg_w, height=svg_h, max_px=1024).over_xy(rx - pad, ry_top - pad)
+      tex_walk_view(parent, inner, ox + g.x + idx_shift + surd_adv, oy + g.y, base_y, font_px, ink, ink_hex)
+    }
+    texmath::LayoutBox::ColorBox(c, inner, g) => {
+      let next_ink = a_parse_color_or(c, ink)
+      let next_hex = if a_is_safe_color(c) { c } else { ink_hex }
+      tex_walk_view(parent, inner, ox + g.x, oy + g.y, base_y, font_px, next_ink, next_hex)
+    }
+    texmath::LayoutBox::ShiftBox(shift, inner, g) => {
+      tex_walk_view(parent, inner, ox + g.x, oy + g.y + shift, base_y, font_px, ink, ink_hex)
+    }
+  }
+}
+
+/// Mount a TeX math formula using `texmath::render_layout` with native glyph labels & crisp SVG radicals.
+pub fn tex_view(
+  parent : view::View,
+  latex : String,
+  color_hex : String = "#F8FAFC",
+  font_px : Double = 22.0,
+  display_mode : Bool = true,
+) -> Result[view::View, String] {
+  if latex.trim().is_empty() {
+    return Err("tex_view: LaTeX source must not be empty")
+  }
+  if !film_core::is_finite(font_px) || font_px <= 0.0 {
+    return Err("tex_view: font_px must be positive and finite")
+  }
+  let root = match texmath::render_layout(latex, display_mode) {
+    Ok(b) => b
+    Err(e) => return Err(e.to_string())
+  }
+  let ink = a_parse_color_or(color_hex, 0xF8FAFCFFL)
+  let g = texmath::box_geom(root)
+  let pad_em = 0.14
+  let w_px = ((if g.width > 0.2 { g.width } else { 0.5 }) + pad_em * 2.0) * font_px
+  let h_px = ((if g.height + g.depth > 0.4 { g.height + g.depth } else { 1.0 }) + pad_em * 2.0) * font_px
+  let base_y = g.height + pad_em
+  let node = parent.box(fn(box) {
+    let _ = box.size(w_px, h_px)
+    tex_walk_view(box, root, pad_em, 0.0, base_y, font_px, ink, color_hex)
+  })
+  Ok(node)
+}
+
+// --- Syntax-highlighted code card (highlight-v0.3.0 + native mono words_runs) ---
+
+fn token_color(kind : highlight::TokenKind, dark : Bool) -> Int64 {
+  if dark {
+    match kind {
+      highlight::TokenKind::Keyword => 0xC084FCFFL
+      highlight::TokenKind::Type => 0xFBBF24FFL
+      highlight::TokenKind::Function => 0x60A5FAFFL
+      highlight::TokenKind::String => 0x4ADE80FFL
+      highlight::TokenKind::Number => 0x38BDF8FFL
+      highlight::TokenKind::Comment => 0x64748BFFL
+      highlight::TokenKind::Operator => 0x94A3B8FFL
+      highlight::TokenKind::Punctuation => 0x94A3B8FFL
+      highlight::TokenKind::Constant => 0xF59E0BFFL
+      highlight::TokenKind::Attribute => 0xE879F9FFL
+      highlight::TokenKind::Property => 0x7DD3FCFFL
+      highlight::TokenKind::Tag => 0xFB7185FFL
+      highlight::TokenKind::Variable => 0xE2E8F0FFL
+      highlight::TokenKind::Namespace => 0xFCD34DFFL
+      highlight::TokenKind::DiffAdd => 0x4ADE80FFL
+      highlight::TokenKind::DiffDel => 0xFB7185FFL
+      highlight::TokenKind::DiffHeader => 0x38BDF8FFL
+      highlight::TokenKind::Plain => 0xE2E8F0FFL
+    }
+  } else {
+    match kind {
+      highlight::TokenKind::Keyword => 0x7C3AEDFFL
+      highlight::TokenKind::Type => 0xB45309FFL
+      highlight::TokenKind::Function => 0x1D4ED8FFL
+      highlight::TokenKind::String => 0x15803DFFL
+      highlight::TokenKind::Number => 0x0369A1FFL
+      highlight::TokenKind::Comment => 0x64748BFFL
+      highlight::TokenKind::Operator => 0x475569FFL
+      highlight::TokenKind::Punctuation => 0x64748BFFL
+      highlight::TokenKind::Constant => 0xC2410CFFL
+      highlight::TokenKind::Attribute => 0xA21CAFFFL
+      highlight::TokenKind::Property => 0x0284C7FFL
+      highlight::TokenKind::Tag => 0xBE123CFFL
+      highlight::TokenKind::Variable => 0x0F172AFFL
+      highlight::TokenKind::Namespace => 0xB45309FFL
+      highlight::TokenKind::DiffAdd => 0x15803DFFL
+      highlight::TokenKind::DiffDel => 0xBE123CFFL
+      highlight::TokenKind::DiffHeader => 0x0369A1FFL
+      highlight::TokenKind::Plain => 0x1E293BFFL
+    }
+  }
+}
+
+fn split_code_lines(code : String) -> Array[String] {
+  let parts = code.replace("\r\n", "\n").split("\n")
+  let out : Array[String] = []
+  for p in parts {
+    out.push(p)
+  }
+  if out.length() == 0 { out.push("") }
+  out
+}
+
+/// Syntax-highlighted source code card rendered with `highlight-v0.3.0` token spans
+/// and native monospaced `View::words_runs`.
+pub fn code_card_view(
+  parent : view::View,
+  title : String,
+  code : String,
+  lang : String,
+  dark : Bool,
+  width : Double,
+  font_size : Double = 8.4,
+  show_line_numbers : Bool = true,
+) -> Result[view::View, String] {
+  let hl_lang = match highlight::resolve_language(lang) {
+    Some(l) => l
+    None => return Err("code_card_view: unsupported language '" + lang + "'")
+  }
+  let lines = split_code_lines(code)
+  let body_bg = if dark { 0x0D131FFFL } else { 0xFAFBFDFFL }
+  let hdr_bg = if dark { 0x161E2EFFL } else { 0xF1F5F9FFL }
+  let edge = if dark { 0xFFFFFF1EL } else { 0x0F172A18L }
+  let title_ink = if dark { 0xCBD5E1FFL } else { 0x334155FFL }
+  let badge_bg = if dark { 0x1E293BFFL } else { 0xE2E8F0FFL }
+  let badge_ink = if dark { 0x93C5FDFFL } else { 0x1E40AFFFL }
+  let gutter_ink = if dark { 0x475569FFL } else { 0x94A3B8FFL }
+  let plain_ink = if dark { 0xE2E8F0FFL } else { 0x1E293BFFL }
+  let look = view::WordsLook::of(font_size, line=font_size * 1.48, wrap=false)
+  let ln_look = view::WordsLook::of(font_size * 0.9, line=font_size * 1.48, wrap=false)
+
+  let node = parent.box(fn(card) {
+    let _ = card.w(width).r(8.0).bg(body_bg).border(edge, 0.85).clip().as_col()
+    // Compact header
+    let _ = card.box(fn(hdr) {
+      let _ = hdr.w(width).h(22.0).bg(hdr_bg).pad_xy(9.0, 0.0)
+        .as_row().align_items(view::Along::Middle).justify(view::Lies::Between)
+      let _ = hdr.box(fn(l) {
+        let _ = l.as_row().gap_px(6.0).align_items(view::Along::Middle)
+        let _ = l.box(fn(dots) {
+          let _ = dots.as_row().gap_px(4.0)
+          for c in [0xFF5F57FFL, 0xFEBC2EFFL, 0x28C840FFL] {
+            let _ = dots.box(fn(d) { let _ = d.size(6.0, 6.0).r(3.0).bg(c) })
+          }
+        })
+        let _ = l.box(fn(tt) { let _ = tt.label(title, size=7.8, color=title_ink, weight=600) })
+      })
+      let _ = hdr.box(fn(bd) {
+        let _ = bd.pad_xy(5.0, 1.5).r(4.0).bg(badge_bg)
+        let _ = bd.box(fn(bt) { let _ = bt.label(highlight::language_name(hl_lang), size=6.8, color=badge_ink, weight=700) })
+      })
+    })
+    let _ = card.box(fn(hr) { let _ = hr.size(width, 1.0).bg(edge) })
+
+    // Highlighted code rows
+    let _ = card.box(fn(body) {
+      let _ = body.w(width).pad_xy(9.0, 7.0).as_col().gap_px(0.5)
+      let mut state = highlight::LineState::initial()
+      for idx in 0..<lines.length() {
+        let line = lines[idx]
+        let (spans, next_state) = highlight::highlight_line(hl_lang, state, line)
+        state = next_state
+        let runs : Array[text::Run] = []
+        if spans.length() == 0 || line.is_empty() {
+          runs.push(text::span(" ", mono=true, color=plain_ink))
+        } else {
+          for sp in spans {
+            if sp.end > sp.start && sp.end <= line.length() {
+              let seg = line.slice(sp.start, sp.end)
+              runs.push(text::span(seg, mono=true, color=token_color(sp.kind, dark)))
+            }
+          }
+          if runs.length() == 0 {
+            runs.push(text::span(line, mono=true, color=plain_ink))
+          }
+        }
+        let _ = body.box(fn(row) {
+          let _ = row.as_row().align_items(view::Along::Middle).gap_px(7.0)
+          if show_line_numbers {
+            let num_s = (idx + 1).to_string()
+            let _ = row.box(fn(gn) {
+              let _ = gn.w(14.0).as_row().justify(view::Lies::End)
+              let _ = gn.box(fn(nt) {
+                let _ = nt.words_runs(
+                  view::live([text::span(num_s, mono=true, color=gutter_ink)]),
+                  ink=gutter_ink,
+                  look=ln_look,
+                )
+              })
+            })
+          }
+          let _ = row.box(fn(code_ln) {
+            let _ = code_ln.words_runs(view::live(runs), ink=plain_ink, look=look)
+          })
+        })
+      }
+    })
+  })
+  Ok(node)
+}
+
+// --- QR code rendering (qrcode-v0.2.0) ---
+
+/// Encode text into a crisp standalone QR SVG string.
+pub fn qr_svg(
+  data : String,
+  dark : Bool,
+  fg_hex : String = "",
+  bg_hex : String = "",
+  quiet_zone : Int = 2,
+) -> Result[String, String] {
+  if data.is_empty() {
+    return Err("qr_svg: QR payload must not be empty")
+  }
+  let qr = match qrcode::encode(data, qrcode::EcLevel::M) {
+    Ok(q) => q
+    Err(e) => return Err("qr encode failed: " + e.to_string())
+  }
+  let dark_c = if !fg_hex.is_empty() { fg_hex } else if dark { "#F8FAFC" } else { "#0F172A" }
+  let light_c = if !bg_hex.is_empty() { bg_hex } else if dark { "#0F172A" } else { "#FFFFFF" }
+  let opts = qrcode::SvgOptions::{
+    quiet_zone,
+    dark_color: dark_c,
+    light_color: light_c,
+    compact_path: true,
+    module_size: 4,
+  }
+  match qrcode::render_svg_checked(qr, opts) {
+    Ok(s) => Ok(s)
+    Err(e) => Err("qr svg render failed: " + e.to_string())
+  }
+}
+
+/// Mount a pixel-aligned crisp QR code view via `qrcode-v0.2.0` + `ui_svg::Svg`.
+pub fn qr_view(
+  parent : view::View,
+  data : String,
+  size_px : Double,
+  dark : Bool,
+  fg_hex : String = "",
+  bg_hex : String = "",
+  quiet_zone : Int = 2,
+) -> Result[view::View, String] {
+  if !film_core::is_finite(size_px) || size_px <= 0.0 {
+    return Err("qr_view: size_px must be positive and finite")
+  }
+  let xml = qr_svg(data, dark, fg_hex=fg_hex, bg_hex=bg_hex, quiet_zone=quiet_zone)?
+  let node = parent.box(fn(box) {
+    let _ = box.size(size_px, size_px).r(6.0).clip()
+    let _ = ui_svg::Svg(box, xml=view::live(xml), size=size_px, max_px=1024)
+  })
+  Ok(node)
+}
+
+// --- Declarative font loading & strict glyph validation ---
+
+pub struct FontDecl {
+  pub face_id : Int
+  pub face_name : String
+  pub path : String
+  pub weight : Int
+  pub required_glyphs : String
+}
+
+pub fn font_decl(
+  face_id : Int,
+  face_name : String,
+  path : String,
+  weight : Int = 0,
+  required_glyphs : String = "",
+) -> FontDecl {
+  FontDecl::{ face_id, face_name, path, weight, required_glyphs }
+}
+
+fn asset_approx_eq(a : Double, b : Double) -> Bool {
+  let d = a - b
+  (if d < 0.0 { -d } else { d }) < 1.0e-4
+}
+
+fn asset_sig_matches(a : FixedArray[Double], b : FixedArray[Double]) -> Bool {
+  asset_approx_eq(a[2], b[2]) &&
+  asset_approx_eq(a[3], b[3]) &&
+  asset_approx_eq(a[4], b[4]) &&
+  asset_approx_eq(a[5], b[5]) &&
+  asset_approx_eq(a[6], b[6])
+}
+
+fn verify_font_glyphs(face_id : Int, face_name : String, required : String) -> Result[Unit, String] {
+  if required.is_empty() {
+    return Ok(())
+  }
+  let ref1 = FixedArray::make(14, 0.0)
+  let ref2 = FixedArray::make(14, 0.0)
+  let r1 = hostapi::glyph_ink_bbox("\u{FFFF}", 24.0, 400, face_id, ref1)
+  let r2 = hostapi::glyph_ink_bbox("\u{FFFE}", 24.0, 400, face_id, ref2)
+  let has_tofu = r1 > 0 && r2 > 0 && (ref1[5] - ref1[3]) > 0.0 && (ref1[6] - ref1[4]) > 0.0 && asset_sig_matches(ref1, ref2)
+  let out = FixedArray::make(14, 0.0)
+  let len = required.length()
+  let mut i = 0
+  while i < len {
+    let b0 = required.code_unit_at(i) & 0xFF
+    let step = if b0 < 0x80 {
+      1
+    } else if b0 < 0xE0 && i + 1 < len {
+      2
+    } else if b0 < 0xF0 && i + 2 < len {
+      3
+    } else if i + 3 < len {
+      4
+    } else {
+      len - i
+    }
+    if step == 1 && b0 <= 32 {
+      i = i + 1
+      continue
+    }
+    let ch = required.slice(i, i + step)
+    let n = hostapi::glyph_ink_bbox(ch, 24.0, 400, face_id, out)
+    let is_tofu = has_tofu && n > 0 && asset_sig_matches(out, ref1)
+    if n <= 0 || (out[5] - out[3]) <= 0.0 || (out[6] - out[4]) <= 0.0 || is_tofu {
+      return Err("font '" + face_name + "' is missing required glyph '" + ch + "'")
+    }
+    i = i + step
+  }
+  Ok(())
+}
+
+/// Strictly install declarative fonts, failing loudly on missing files, invalid face slots,
+/// failed host registration, or missing/tofu required glyphs.
+pub fn install_font_decls(w : World, decls : Array[FontDecl]) -> Result[Unit, String] {
+  for d in decls {
+    if d.face_id <= 0 || d.face_id >= hostapi::faces_most {
+      return Err("font '" + d.face_name + "': face_id " + d.face_id.to_string() + " out of range (1.." + (hostapi::faces_most - 1).to_string() + ")")
+    }
+    if d.path.is_empty() {
+      return Err("font '" + d.face_name + "': path must not be empty")
+    }
+    match fs::read_file(w, d.path) {
+      Ok(bytes) => {
+        if bytes.length() == 0 {
+          return Err("font '" + d.face_name + "': font file is empty: " + d.path)
+        }
+      }
+      Err(_) => return Err("font '" + d.face_name + "': missing or unreadable font file: " + d.path)
+    }
+    if !ui::face_add(d.face_id, d.path, weight=d.weight) {
+      return Err("font '" + d.face_name + "': host failed to register font file: " + d.path)
+    }
+    verify_font_glyphs(d.face_id, d.face_name, d.required_glyphs)?
+  }
+  Ok(())
+}

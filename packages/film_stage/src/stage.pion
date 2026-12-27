@@ -1,0 +1,289 @@
+// Stage presets, multi-layer studio backdrops, and desktop/mobile device frames.
+
+import "paint"
+import "view"
+
+#derive(Eq)
+pub enum StagePreset {
+  Landscape16x9
+  Vertical9x16
+  Square1x1
+  Wide2x1
+  Concept3x
+  MacDesktop
+  IPhonePortrait
+  AndroidPhone
+}
+
+/// Returns `(logical_width, logical_height, native_scale)` for a standard stage preset.
+pub fn stage_dimensions(preset : StagePreset) -> (Double, Double, Double) {
+  match preset {
+    Landscape16x9 => (1920.0, 1080.0, 1.0)
+    Vertical9x16 => (1080.0, 1920.0, 1.0)
+    Square1x1 => (1080.0, 1080.0, 1.0)
+    Wide2x1 => (2000.0, 1000.0, 1.0)
+    Concept3x => (800.0, 450.0, 3.0)
+    MacDesktop => (1440.0, 900.0, 2.0)
+    IPhonePortrait => (390.0, 844.0, 3.0)
+    AndroidPhone => (412.0, 915.0, 3.0)
+  }
+}
+
+pub fn stage_preset_name(preset : StagePreset) -> String {
+  match preset {
+    Landscape16x9 => "16:9 Landscape"
+    Vertical9x16 => "9:16 Vertical"
+    Square1x1 => "1:1 Square"
+    Wide2x1 => "2:1 Wide"
+    Concept3x => "3x Concept"
+    MacDesktop => "Mac Desktop"
+    IPhonePortrait => "iPhone Portrait"
+    AndroidPhone => "Android Phone"
+  }
+}
+
+pub fn stage_pixel_size(preset : StagePreset) -> (Int, Int) {
+  let (w, h, s) = stage_dimensions(preset)
+  ((w * s + 0.5).to_int(), (h * s + 0.5).to_int())
+}
+
+fn with_alpha(rgba : Int64, alpha : Int) -> Int64 {
+  let a = if alpha < 0 { 0 } else if alpha > 255 { 255 } else { alpha }
+  (rgba & 0xFFFFFF00L) | a.to_int64()
+}
+
+/// Multi-layer editorial studio backdrop with directional lighting gradient,
+/// subtle accent atmospheric wash, and hairline framing border.
+pub fn studio_backdrop(
+  parent : view::View,
+  width : Double,
+  height : Double,
+  dark : Bool,
+  accent : Int64,
+  child : (view::View) -> Unit,
+) -> view::View {
+  let bg_top = if dark { 0x0B1018FFL } else { 0xFAF8F4FFL }
+  let bg_bot = if dark { 0x06090EFFL } else { 0xEDEAE2FFL }
+  let glow_a = if dark { 42 } else { 22 }
+  let glow_b = if dark { 24 } else { 14 }
+  let cool = if dark { 0x38BDF8FFL } else { 0x64748BFFL }
+  let rim = if dark { 0xFFFFFF12L } else { 0x0F172A0FL }
+  parent.box(fn(root) {
+    let _ = root.size(width, height)
+      .bg(bg_top)
+      .gradient(view::live(Some(paint::linear_gradient(from=bg_top, to=bg_bot, angle=155.0))))
+      .clip()
+
+    // Upper-left soft key wash
+    let _ = root.box(fn(orb) {
+      let _ = orb.over_xy(-width * 0.14, -height * 0.28)
+        .size(width * 0.62, height * 0.72)
+        .r(height * 0.45)
+        .bg(with_alpha(accent, glow_a))
+        .blur(view::live(width * 0.08))
+    })
+
+    // Lower-right ambient counterbalance wash
+    let _ = root.box(fn(orb) {
+      let _ = orb.over_xy(width * 0.62, height * 0.48)
+        .size(width * 0.54, height * 0.68)
+        .r(height * 0.4)
+        .bg(with_alpha(cool, glow_b))
+        .blur(view::live(width * 0.09))
+    })
+
+    // Subtle inset framing hairline so edges feel finished at 3x
+    let _ = root.box(fn(frame) {
+      let _ = frame.over_xy(0.0, 0.0)
+        .size(width, height)
+        .border(rim, 1.0)
+    })
+
+    let _ = root.box(fn(slot) {
+      let _ = slot.over_xy(0.0, 0.0).size(width, height)
+      child(slot)
+    })
+  })
+}
+
+/// macOS desktop window shell with traffic-light controls, titlebar separator,
+/// concentric radii, layered shadow, and clipped content slot.
+pub fn mac_window_frame(
+  parent : view::View,
+  title : String,
+  width : Double,
+  height : Double,
+  dark : Bool,
+  child : (view::View) -> Unit,
+  titlebar_h : Double = 28.0,
+  outer_r : Double = 10.0,
+) -> view::View {
+  let shell_bg = if dark { 0x131924FFL } else { 0xFFFFFFFFL }
+  let bar_bg = if dark { 0x1A2231FFL } else { 0xF5F6F8FFL }
+  let edge = if dark { 0xFFFFFF22L } else { 0x0F172A1AL }
+  let sep = if dark { 0xFFFFFF16L } else { 0x0F172A12L }
+  let title_ink = if dark { 0xCBD5E1FFL } else { 0x334155FFL }
+  let shadow_a = if dark { 0x0000007AL } else { 0x0F172A24L }
+  let shadow_b = if dark { 0x00000038L } else { 0x0F172A10L }
+  let body_h = if height > titlebar_h { height - titlebar_h } else { 0.0 }
+  parent.box(fn(win) {
+    let _ = win.size(width, height)
+      .r(outer_r)
+      .bg(shell_bg)
+      .border(edge, 0.9)
+      .shadows(view::live([
+        paint::drop_shadow(color=shadow_a, dy=12.0, blur=28.0),
+        paint::drop_shadow(color=shadow_b, dy=2.0, blur=6.0),
+      ]))
+      .clip()
+      .as_col()
+
+    // Titlebar
+    let _ = win.box(fn(bar) {
+      let _ = bar.size(width, titlebar_h)
+        .bg(bar_bg)
+        .pad_xy(10.0, 0.0)
+        .as_row()
+        .align_items(view::Along::Middle)
+        .justify(view::Lies::Between)
+
+      let _ = bar.box(fn(dots) {
+        let _ = dots.as_row().gap_px(5.5).align_items(view::Along::Middle)
+        let cols = [0xFF5F57FFL, 0xFEBC2EFFL, 0x28C840FFL]
+        for c in cols {
+          let _ = dots.box(fn(d) {
+            let _ = d.size(8.0, 8.0).r(4.0).bg(c).border(0x00000024L, 0.5)
+          })
+        }
+      })
+
+      let _ = bar.box(fn(ttl) {
+        let _ = ttl.label(title, size=8.6, color=title_ink, weight=600)
+      })
+
+      // Balance right side so title stays centered
+      let _ = bar.box(fn(sp) {
+        let _ = sp.size(35.0, 1.0)
+      })
+    })
+
+    let _ = win.box(fn(hr) {
+      let _ = hr.size(width, 1.0).bg(sep)
+    })
+
+    let _ = win.box(fn(content) {
+      let _ = content.size(width, body_h).clip()
+      child(content)
+    })
+  })
+}
+
+/// iPhone hardware frame with concentric bezel/screen radii, Dynamic Island pill,
+/// specular rim highlight, and home indicator bar.
+pub fn iphone_device_frame(
+  parent : view::View,
+  width : Double,
+  height : Double,
+  dark : Bool,
+  child : (view::View) -> Unit,
+  bezel : Double = 8.0,
+) -> view::View {
+  let outer_r = if width * 0.14 < 44.0 { width * 0.14 } else { 44.0 }
+  let inner_r = if outer_r > bezel { outer_r - bezel } else { 6.0 }
+  let body_bg = if dark { 0x1D2026FFL } else { 0x262930FFL }
+  let rim = if dark { 0xFFFFFF38L } else { 0xFFFFFF44L }
+  let screen_bg = if dark { 0x0B0F17FFL } else { 0xFFFFFFFFL }
+  let indicator = if dark { 0xFFFFFFB0L } else { 0x0F172A88L }
+  let screen_w = if width > bezel * 2.0 { width - bezel * 2.0 } else { 0.0 }
+  let screen_h = if height > bezel * 2.0 { height - bezel * 2.0 } else { 0.0 }
+  let island_w = screen_w * 0.30
+  let island_h = if screen_h * 0.036 < 22.0 { screen_h * 0.036 } else { 22.0 }
+  let ind_w = screen_w * 0.36
+  parent.box(fn(dev) {
+    let _ = dev.size(width, height)
+      .r(outer_r)
+      .bg(body_bg)
+      .border(rim, 1.2)
+      .pad_xy(bezel, bezel)
+      .shadows(view::live([
+        paint::drop_shadow(color=0x00000058L, dy=14.0, blur=32.0),
+        paint::drop_shadow(color=0x00000028L, dy=3.0, blur=8.0),
+      ]))
+
+    let _ = dev.box(fn(scr) {
+      let _ = scr.size(screen_w, screen_h).r(inner_r).bg(screen_bg).clip()
+      child(scr)
+
+      // Dynamic Island overlay
+      let _ = scr.box(fn(isl) {
+        let _ = isl.over_xy((screen_w - island_w) * 0.5, 7.0)
+          .size(island_w, island_h)
+          .r(island_h * 0.5)
+          .bg(0x050608FFL)
+      })
+
+      // Home indicator pill
+      let _ = scr.box(fn(bar) {
+        let _ = bar.over_xy((screen_w - ind_w) * 0.5, screen_h - 9.0)
+          .size(ind_w, 3.2)
+          .r(1.6)
+          .bg(indicator)
+      })
+    })
+  })
+}
+
+/// Android hardware frame with slim uniform bezel, center punch-hole camera,
+/// and subtle gesture navigation bar.
+pub fn android_device_frame(
+  parent : view::View,
+  width : Double,
+  height : Double,
+  dark : Bool,
+  child : (view::View) -> Unit,
+  bezel : Double = 6.0,
+) -> view::View {
+  let outer_r = if width * 0.095 < 28.0 { width * 0.095 } else { 28.0 }
+  let inner_r = if outer_r > bezel { outer_r - bezel } else { 4.0 }
+  let body_bg = if dark { 0x16191FFFL } else { 0x20242CFFL }
+  let rim = if dark { 0xFFFFFF30L } else { 0xFFFFFF3AL }
+  let screen_bg = if dark { 0x0C1018FFL } else { 0xFFFFFFFFL }
+  let indicator = if dark { 0xFFFFFF99L } else { 0x0F172A77L }
+  let screen_w = if width > bezel * 2.0 { width - bezel * 2.0 } else { 0.0 }
+  let screen_h = if height > bezel * 2.0 { height - bezel * 2.0 } else { 0.0 }
+  let cam_d = if screen_w * 0.036 < 9.0 { screen_w * 0.036 } else { 9.0 }
+  let ind_w = screen_w * 0.28
+  parent.box(fn(dev) {
+    let _ = dev.size(width, height)
+      .r(outer_r)
+      .bg(body_bg)
+      .border(rim, 1.0)
+      .pad_xy(bezel, bezel)
+      .shadows(view::live([
+        paint::drop_shadow(color=0x00000050L, dy=12.0, blur=26.0),
+        paint::drop_shadow(color=0x00000024L, dy=2.0, blur=6.0),
+      ]))
+
+    let _ = dev.box(fn(scr) {
+      let _ = scr.size(screen_w, screen_h).r(inner_r).bg(screen_bg).clip()
+      child(scr)
+
+      // Center punch-hole camera
+      let _ = scr.box(fn(cam) {
+        let _ = cam.over_xy((screen_w - cam_d) * 0.5, 6.0)
+          .size(cam_d, cam_d)
+          .r(cam_d * 0.5)
+          .bg(0x050608FFL)
+          .border(0x334155AAL, 0.7)
+      })
+
+      // Gesture navigation pill
+      let _ = scr.box(fn(bar) {
+        let _ = bar.over_xy((screen_w - ind_w) * 0.5, screen_h - 8.0)
+          .size(ind_w, 2.8)
+          .r(1.4)
+          .bg(indicator)
+      })
+    })
+  })
+}

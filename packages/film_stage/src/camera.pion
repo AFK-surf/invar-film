@@ -1,0 +1,227 @@
+// Stateless causal CameraRig with analytical spring interpolation and automatic
+// native render-scale boosting for crisp zoomed close-ups (with 256 MiB safety cap).
+
+import "film_core"
+import "view"
+
+let max_render_bytes : Int64 = 268435456L // 256 MiB
+let max_render_side : Double = 16384.0
+let deg_to_rad : Double = 3.1415926535897932 / 180.0
+
+pub struct CameraKeyframe {
+  pub at_ns : Int64
+  pub focus_x : Double
+  pub focus_y : Double
+  pub zoom : Double
+  pub rotation_deg : Double
+  pub spring : film_core::SpringSpec
+}
+
+pub fn camera_keyframe(
+  at_ns : Int64,
+  focus_x : Double,
+  focus_y : Double,
+  zoom : Double = 1.0,
+  rotation_deg : Double = 0.0,
+  spring : film_core::SpringSpec = film_core::spring_camera(),
+) -> CameraKeyframe {
+  CameraKeyframe::{ at_ns, focus_x, focus_y, zoom, rotation_deg, spring }
+}
+
+pub struct CameraState {
+  pub focus_x : Double
+  pub focus_y : Double
+  pub zoom : Double
+  pub rotation_deg : Double
+}
+
+fn validate_keyframe(kf : CameraKeyframe) -> Result[Unit, String] {
+  if !film_core::is_finite(kf.focus_x) || !film_core::is_finite(kf.focus_y) {
+    return Err("camera keyframe focus coordinates must be finite")
+  }
+  if !film_core::is_finite(kf.zoom) || kf.zoom <= 0.0 {
+    return Err("camera keyframe zoom must be finite and > 0")
+  }
+  if !film_core::is_finite(kf.rotation_deg) {
+    return Err("camera keyframe rotation_deg must be finite")
+  }
+  if !film_core::is_finite(kf.spring.stiffness) || kf.spring.stiffness <= 0.0 ||
+     !film_core::is_finite(kf.spring.mass) || kf.spring.mass <= 0.0 ||
+     !film_core::is_finite(kf.spring.damping) || kf.spring.damping < 0.0 {
+    return Err("camera keyframe spring parameters are invalid")
+  }
+  Ok(())
+}
+
+fn sort_keyframes(src : Array[CameraKeyframe]) -> Array[CameraKeyframe] {
+  let out : Array[CameraKeyframe] = []
+  for kf in src {
+    out.push(kf)
+  }
+  // Stable insertion sort by timestamp ascending
+  let mut i = 1
+  while i < out.length() {
+    let cur = out[i]
+    let mut j = i - 1
+    while j >= 0 && out[j].at_ns > cur.at_ns {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = cur
+    i = i + 1
+  }
+  out
+}
+
+/// Pure stateless causal spring evaluation of camera keyframes at timestamp `t_ns`.
+/// Interpolates zoom in log-space so dolly pushes stay perceptually linear and strictly positive.
+pub fn try_evaluate_camera(t_ns : Int64, keyframes : Array[CameraKeyframe]) -> Result[CameraState, String] {
+  if keyframes.length() == 0 {
+    return Err("evaluate_camera requires at least one keyframe")
+  }
+  for kf in keyframes {
+    validate_keyframe(kf)?
+  }
+  let sorted = sort_keyframes(keyframes)
+  let k0 = sorted[0]
+  let mut fx = k0.focus_x
+  let mut fy = k0.focus_y
+  let mut log_z = k0.zoom.ln()
+  let mut rot = k0.rotation_deg
+
+  let mut i = 1
+  while i < sorted.length() {
+    let prev = sorted[i - 1]
+    let cur = sorted[i]
+    if t_ns > cur.at_ns {
+      let dt_ns = t_ns - cur.at_ns
+      let p = cur.spring.sample_ns(dt_ns)
+      fx = fx + (cur.focus_x - prev.focus_x) * p
+      fy = fy + (cur.focus_y - prev.focus_y) * p
+      log_z = log_z + (cur.zoom.ln() - prev.zoom.ln()) * p
+      rot = rot + (cur.rotation_deg - prev.rotation_deg) * p
+    }
+    i = i + 1
+  }
+  let zoom = log_z.exp()
+  if !film_core::is_finite(fx) || !film_core::is_finite(fy) || !film_core::is_finite(zoom) || zoom <= 0.0 || !film_core::is_finite(rot) {
+    return Err("camera evaluation produced non-finite or non-positive state")
+  }
+  Ok(CameraState::{ focus_x: fx, focus_y: fy, zoom, rotation_deg: rot })
+}
+
+/// Convenience wrapper returning `try_evaluate_camera` or a neutral identity state on invalid input.
+pub fn evaluate_camera(t_ns : Int64, keyframes : Array[CameraKeyframe]) -> CameraState {
+  match try_evaluate_camera(t_ns, keyframes) {
+    Ok(st) => st
+    Err(_) => CameraState::{ focus_x: 0.0, focus_y: 0.0, zoom: 1.0, rotation_deg: 0.0 }
+  }
+}
+
+/// Compute a safe native render scale boosted for `max_zoom` close-ups, capped by
+/// a 256 MiB RGBA8 frame budget, 16384 px max dimension, and `Int32` byte-count safety.
+pub fn recommended_render_scale(
+  base_scale : Double,
+  max_zoom : Double,
+  width : Double,
+  height : Double,
+) -> Result[Double, String] {
+  if !film_core::is_finite(base_scale) || base_scale <= 0.0 {
+    return Err("base_scale must be finite and > 0")
+  }
+  if !film_core::is_finite(max_zoom) || max_zoom <= 0.0 {
+    return Err("max_zoom must be finite and > 0")
+  }
+  if !film_core::is_finite(width) || !film_core::is_finite(height) || width <= 0.0 || height <= 0.0 {
+    return Err("stage width and height must be finite and > 0")
+  }
+  // Check base dimensions fit memory and Int32 limits first
+  let base_pw_d = width * base_scale + 0.5
+  let base_ph_d = height * base_scale + 0.5
+  if !film_core::is_finite(base_pw_d) || !film_core::is_finite(base_ph_d) ||
+     base_pw_d < 1.0 || base_ph_d < 1.0 || base_pw_d > max_render_side || base_ph_d > max_render_side {
+    return Err("base pixel dimensions exceed safe render side limit (16384 px)")
+  }
+  let base_px = film_core::checked_mul_i64(base_pw_d.to_int64(), base_ph_d.to_int64())?
+  let base_bytes = film_core::checked_mul_i64(base_px, 4L)?
+  if base_bytes > max_render_bytes || base_bytes > 2147483647L {
+    return Err("base frame buffer exceeds 256 MiB safety limit")
+  }
+
+  let boost = if max_zoom > 1.0 { max_zoom } else { 1.0 }
+  let desired = base_scale * boost
+  let max_by_w = max_render_side / width
+  let max_by_h = max_render_side / height
+  let area = width * height
+  let max_pixels = (max_render_bytes / 4L).to_double()
+  let max_by_mem = (max_pixels / area).sqrt()
+
+  let mut capped = desired
+  if max_by_w < capped { capped = max_by_w }
+  if max_by_h < capped { capped = max_by_h }
+  if max_by_mem < capped { capped = max_by_mem }
+
+  // Step down slightly if rounding pushes pixel bytes over budget
+  let mut safe = capped
+  while safe > base_scale {
+    let pw = (width * safe + 0.5).to_int64()
+    let ph = (height * safe + 0.5).to_int64()
+    if pw >= 1L && ph >= 1L && pw.to_double() <= max_render_side && ph.to_double() <= max_render_side {
+      let bytes = pw * ph * 4L
+      if bytes <= max_render_bytes && bytes <= 2147483647L {
+        break
+      }
+    }
+    safe = safe * 0.99
+  }
+  if safe < base_scale { safe = base_scale }
+  Ok(safe)
+}
+
+/// Compute the visible stage rectangle `(left, top, view_w, view_h)` centered at `state.focus`.
+pub fn camera_viewport_rect(
+  state : CameraState,
+  stage_w : Double,
+  stage_h : Double,
+) -> Result[(Double, Double, Double, Double), String] {
+  if !film_core::is_finite(stage_w) || !film_core::is_finite(stage_h) || stage_w <= 0.0 || stage_h <= 0.0 {
+    return Err("stage dimensions must be finite and > 0")
+  }
+  if !film_core::is_finite(state.focus_x) || !film_core::is_finite(state.focus_y) ||
+     !film_core::is_finite(state.zoom) || state.zoom <= 0.0 {
+    return Err("camera state must be finite with zoom > 0")
+  }
+  let vw = stage_w / state.zoom
+  let vh = stage_h / state.zoom
+  Ok((state.focus_x - vw * 0.5, state.focus_y - vh * 0.5, vw, vh))
+}
+
+/// Apply camera zoom, focus offset, and rotation (converted degrees -> radians) to a clipped viewport container.
+pub fn apply_camera_view(
+  parent : view::View,
+  state : CameraState,
+  stage_w : Double,
+  stage_h : Double,
+  child : (view::View) -> Unit,
+) -> Result[view::View, String] {
+  let _ = camera_viewport_rect(state, stage_w, stage_h)?
+  if !film_core::is_finite(state.rotation_deg) {
+    return Err("camera rotation_deg must be finite")
+  }
+  let tx = stage_w * 0.5 - state.focus_x
+  let ty = stage_h * 0.5 - state.focus_y
+  let rad = state.rotation_deg * deg_to_rad
+  let vp = parent.box(fn(clip_box) {
+    let _ = clip_box.size(stage_w, stage_h).clip()
+    let _ = clip_box.box(fn(rig) {
+      let _ = rig.size(stage_w, stage_h)
+        .scale(view::live(state.zoom), about=view::Pivot::At(0.5, 0.5))
+        .turn(view::live(rad))
+      let _ = rig.box(fn(world) {
+        let _ = world.over_xy(tx, ty).size(stage_w, stage_h)
+        child(world)
+      })
+    })
+  })
+  Ok(vp)
+}

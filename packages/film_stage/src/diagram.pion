@@ -1,0 +1,617 @@
+// Concept & architecture diagram primitives: crisp SVG connectors with native label
+// capsules, callout badges, rounded spotlight masks, and magnifying loupe lenses.
+
+import "film_core"
+import "paint"
+import "ui_svg"
+import "view"
+
+#derive(Eq)
+pub enum ConnectorRoute {
+  Straight
+  Elbow
+  Bezier
+}
+
+#derive(Eq)
+pub enum ArrowStyle {
+  None
+  End
+  Both
+}
+
+pub struct ConnectorSpec {
+  pub x1 : Double
+  pub y1 : Double
+  pub x2 : Double
+  pub y2 : Double
+  pub route : ConnectorRoute
+  pub arrows : ArrowStyle
+  pub color_hex : String
+  pub stroke_width : Double
+  pub dashed : Bool
+  pub progress : Double
+  pub label : String
+  pub label_bg : Int64
+  pub label_ink : Int64
+  pub label_border : Int64
+}
+
+pub fn connector_spec(
+  x1 : Double,
+  y1 : Double,
+  x2 : Double,
+  y2 : Double,
+  route : ConnectorRoute = ConnectorRoute::Bezier,
+  arrows : ArrowStyle = ArrowStyle::End,
+  color_hex : String = "#3B82F6",
+  stroke_width : Double = 1.8,
+  dashed : Bool = false,
+  progress : Double = 1.0,
+  label : String = "",
+  label_bg : Int64 = 0x111827EEFFL,
+  label_ink : Int64 = 0xF8FAFCFFL,
+  label_border : Int64 = 0xFFFFFF28L,
+) -> ConnectorSpec {
+  ConnectorSpec::{
+    x1,
+    y1,
+    x2,
+    y2,
+    route,
+    arrows,
+    color_hex,
+    stroke_width,
+    dashed,
+    progress,
+    label,
+    label_bg,
+    label_ink,
+    label_border,
+  }
+}
+
+fn clamp01(v : Double) -> Double {
+  if !film_core::is_finite(v) {
+    0.0
+  } else if v < 0.0 {
+    0.0
+  } else if v > 1.0 {
+    1.0
+  } else {
+    v
+  }
+}
+
+fn fmt2(v : Double) -> String {
+  let scaled = if v >= 0.0 { (v * 100.0 + 0.5).to_int() } else { (v * 100.0 - 0.5).to_int() }
+  let neg = scaled < 0
+  let abs_v = if neg { -scaled } else { scaled }
+  let whole = abs_v / 100
+  let frac = abs_v % 100
+  let frac_s = if frac < 10 { "0" + frac.to_string() } else { frac.to_string() }
+  (if neg { "-" } else { "" }) + whole.to_string() + "." + frac_s
+}
+
+fn xml_esc(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i) & 0xFF
+    if b == 38 {
+      sb.write_string("&amp;")
+    } else if b == 60 {
+      sb.write_string("&lt;")
+    } else if b == 62 {
+      sb.write_string("&gt;")
+    } else if b == 34 {
+      sb.write_string("&quot;")
+    } else if b == 39 {
+      sb.write_string("&#39;")
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn is_safe_color(c : String) -> Bool {
+  let n = c.length()
+  if n == 0 || n > 32 {
+    return false
+  }
+  if c.code_unit_at(0) == 35 {
+    if n != 4 && n != 5 && n != 7 && n != 9 {
+      return false
+    }
+    for i in 1..<n {
+      let b = c.code_unit_at(i)
+      let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+      if !ok { return false }
+    }
+    return true
+  }
+  for i in 0..<n {
+    let b = c.code_unit_at(i)
+    if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) {
+      return false
+    }
+  }
+  true
+}
+
+// Compute cubic Bezier control points for smooth horizontal/vertical flow.
+fn bezier_controls(x1 : Double, y1 : Double, x2 : Double, y2 : Double) -> (Double, Double, Double, Double) {
+  let dx = x2 - x1
+  let dy = y2 - y1
+  let adx = if dx < 0.0 { -dx } else { dx }
+  let ady = if dy < 0.0 { -dy } else { dy }
+  if adx >= ady {
+    let off = if adx * 0.48 > 22.0 { adx * 0.48 } else { 22.0 }
+    let sgn = if dx >= 0.0 { 1.0 } else { -1.0 }
+    (x1 + off * sgn, y1, x2 - off * sgn, y2)
+  } else {
+    let off = if ady * 0.48 > 22.0 { ady * 0.48 } else { 22.0 }
+    let sgn = if dy >= 0.0 { 1.0 } else { -1.0 }
+    (x1, y1 + off * sgn, x2, y2 - off * sgn)
+  }
+}
+
+fn eval_cubic(p0 : Double, p1 : Double, p2 : Double, p3 : Double, t : Double) -> Double {
+  let u = 1.0 - t
+  u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+}
+
+fn eval_cubic_deriv(p0 : Double, p1 : Double, p2 : Double, p3 : Double, t : Double) -> Double {
+  let u = 1.0 - t
+  3.0 * (u * u * (p1 - p0) + 2.0 * u * t * (p2 - p1) + t * t * (p3 - p2))
+}
+
+// De Casteljau split of cubic Bezier at `t` returning left half `(p0, q0, q1, q2)`.
+fn split_cubic_left(
+  x0 : Double, y0 : Double,
+  x1 : Double, y1 : Double,
+  x2 : Double, y2 : Double,
+  x3 : Double, y3 : Double,
+  t : Double,
+) -> (Double, Double, Double, Double, Double, Double) {
+  let ax = x0 + (x1 - x0) * t
+  let ay = y0 + (y1 - y0) * t
+  let bx = x1 + (x2 - x1) * t
+  let by = y1 + (y2 - y1) * t
+  let cx = x2 + (x3 - x2) * t
+  let cy = y2 + (y3 - y2) * t
+  let dx = ax + (bx - ax) * t
+  let dy = ay + (by - ay) * t
+  let ex = bx + (cx - bx) * t
+  let ey = by + (cy - by) * t
+  let fx = dx + (ex - dx) * t
+  let fy = dy + (ey - dy) * t
+  (ax, ay, dx, dy, fx, fy)
+}
+
+fn arrowhead_polygon(tip_x : Double, tip_y : Double, dir_x : Double, dir_y : Double, size : Double) -> String {
+  let len = (dir_x * dir_x + dir_y * dir_y).sqrt()
+  if len <= 1.0e-6 {
+    return ""
+  }
+  let ux = dir_x / len
+  let uy = dir_y / len
+  let bx = tip_x - ux * size
+  let by = tip_y - uy * size
+  let px = -uy * (size * 0.56)
+  let py = ux * (size * 0.56)
+  fmt2(tip_x) + "," + fmt2(tip_y) + " " +
+  fmt2(bx + px) + "," + fmt2(by + py) + " " +
+  fmt2(bx - px) + "," + fmt2(by - py)
+}
+
+fn elbow_points(x1 : Double, y1 : Double, x2 : Double, y2 : Double) -> Array[(Double, Double)] {
+  let dx = x2 - x1
+  let dy = y2 - y1
+  let adx = if dx < 0.0 { -dx } else { dx }
+  let ady = if dy < 0.0 { -dy } else { dy }
+  if adx >= ady {
+    let mx = (x1 + x2) * 0.5
+    [(x1, y1), (mx, y1), (mx, y2), (x2, y2)]
+  } else {
+    let my = (y1 + y2) * 0.5
+    [(x1, y1), (x1, my), (x2, my), (x2, y2)]
+  }
+}
+
+fn truncate_polyline(pts : Array[(Double, Double)], progress : Double) -> (Array[(Double, Double)], Double, Double, Double, Double) {
+  let n = pts.length()
+  if n < 2 {
+    return (pts, 0.0, 0.0, 1.0, 0.0)
+  }
+  let mut total = 0.0
+  for i in 0..<(n - 1) {
+    let dx = pts[i + 1].0 - pts[i].0
+    let dy = pts[i + 1].1 - pts[i].1
+    total = total + (dx * dx + dy * dy).sqrt()
+  }
+  let target = total * progress
+  let out : Array[(Double, Double)] = [pts[0]]
+  let mut acc = 0.0
+  let mut tx = pts[n - 1].0
+  let mut ty = pts[n - 1].1
+  let mut dx_out = pts[n - 1].0 - pts[n - 2].0
+  let mut dy_out = pts[n - 1].1 - pts[n - 2].1
+  for i in 0..<(n - 1) {
+    let p0 = pts[i]
+    let p1 = pts[i + 1]
+    let sx = p1.0 - p0.0
+    let sy = p1.1 - p0.1
+    let seg = (sx * sx + sy * sy).sqrt()
+    if seg <= 1.0e-6 {
+      continue
+    }
+    if acc + seg >= target {
+      let f = clamp01((target - acc) / seg)
+      tx = p0.0 + sx * f
+      ty = p0.1 + sy * f
+      dx_out = sx
+      dy_out = sy
+      out.push((tx, ty))
+      break
+    }
+    out.push(p1)
+    acc = acc + seg
+    dx_out = sx
+    dy_out = sy
+  }
+  (out, tx, ty, dx_out, dy_out)
+}
+
+pub fn connector_midpoint(spec : ConnectorSpec) -> (Double, Double) {
+  match spec.route {
+    Straight => ((spec.x1 + spec.x2) * 0.5, (spec.y1 + spec.y2) * 0.5)
+    Elbow => {
+      let pts = elbow_points(spec.x1, spec.y1, spec.x2, spec.y2)
+      ((pts[1].0 + pts[2].0) * 0.5, (pts[1].1 + pts[2].1) * 0.5)
+    }
+    Bezier => {
+      let (c1x, c1y, c2x, c2y) = bezier_controls(spec.x1, spec.y1, spec.x2, spec.y2)
+      (
+        eval_cubic(spec.x1, c1x, c2x, spec.x2, 0.5),
+        eval_cubic(spec.y1, c1y, c2y, spec.y2, 0.5),
+      )
+    }
+  }
+}
+
+/// Generate a standalone SVG vector connector (zero `<text>` dependencies so pure-SVG rasterization
+/// stays 100% crisp without bundled fonts).
+pub fn connector_svg(spec : ConnectorSpec, canvas_w : Double, canvas_h : Double) -> Result[String, String] {
+  if !film_core::is_finite(canvas_w) || !film_core::is_finite(canvas_h) || canvas_w <= 0.0 || canvas_h <= 0.0 {
+    return Err("connector canvas dimensions must be positive and finite")
+  }
+  if !film_core::is_finite(spec.x1) || !film_core::is_finite(spec.y1) ||
+     !film_core::is_finite(spec.x2) || !film_core::is_finite(spec.y2) {
+    return Err("connector coordinates must be finite")
+  }
+  if !film_core::is_finite(spec.stroke_width) || spec.stroke_width <= 0.0 {
+    return Err("connector stroke_width must be positive and finite")
+  }
+  if !is_safe_color(spec.color_hex) {
+    return Err("connector color_hex is not a valid safe CSS color")
+  }
+  let p = clamp01(spec.progress)
+  let sw = spec.stroke_width
+  let head_sz = if sw * 3.8 > 6.5 { sw * 3.8 } else { 6.5 }
+  let dash_attr = if spec.dashed { " stroke-dasharray=\"5 4\"" } else { "" }
+
+  let sb = StringBuilder::new()
+  sb.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+  sb.write_string(fmt2(canvas_w))
+  sb.write_string(" ")
+  sb.write_string(fmt2(canvas_h))
+  sb.write_string("\" width=\"")
+  sb.write_string(fmt2(canvas_w))
+  sb.write_string("\" height=\"")
+  sb.write_string(fmt2(canvas_h))
+  sb.write_string("\">")
+
+  if p > 0.001 {
+    let mut start_dx = spec.x2 - spec.x1
+    let mut start_dy = spec.y2 - spec.y1
+    let mut end_x = spec.x2
+    let mut end_y = spec.y2
+    let mut end_dx = spec.x2 - spec.x1
+    let mut end_dy = spec.y2 - spec.y1
+
+    let d_str = match spec.route {
+      Straight => {
+        end_x = spec.x1 + (spec.x2 - spec.x1) * p
+        end_y = spec.y1 + (spec.y2 - spec.y1) * p
+        "M " + fmt2(spec.x1) + " " + fmt2(spec.y1) + " L " + fmt2(end_x) + " " + fmt2(end_y)
+      }
+      Elbow => {
+        let pts = elbow_points(spec.x1, spec.y1, spec.x2, spec.y2)
+        if pts.length() >= 2 {
+          start_dx = pts[1].0 - pts[0].0
+          start_dy = pts[1].1 - pts[0].1
+        }
+        let (sub, tx, ty, dx, dy) = truncate_polyline(pts, p)
+        end_x = tx
+        end_y = ty
+        end_dx = dx
+        end_dy = dy
+        let mut path = ""
+        for i in 0..<sub.length() {
+          path = path + (if i == 0 { "M " } else { " L " }) + fmt2(sub[i].0) + " " + fmt2(sub[i].1)
+        }
+        path
+      }
+      Bezier => {
+        let (c1x, c1y, c2x, c2y) = bezier_controls(spec.x1, spec.y1, spec.x2, spec.y2)
+        start_dx = eval_cubic_deriv(spec.x1, c1x, c2x, spec.x2, 0.0)
+        start_dy = eval_cubic_deriv(spec.y1, c1y, c2y, spec.y2, 0.0)
+        let (ax, ay, dx, dy, fx, fy) = split_cubic_left(spec.x1, spec.y1, c1x, c1y, c2x, c2y, spec.x2, spec.y2, p)
+        end_x = fx
+        end_y = fy
+        end_dx = eval_cubic_deriv(spec.x1, c1x, c2x, spec.x2, p)
+        end_dy = eval_cubic_deriv(spec.y1, c1y, c2y, spec.y2, p)
+        "M " + fmt2(spec.x1) + " " + fmt2(spec.y1) +
+        " C " + fmt2(ax) + " " + fmt2(ay) + " " + fmt2(dx) + " " + fmt2(dy) + " " + fmt2(fx) + " " + fmt2(fy)
+      }
+    }
+
+    sb.write_string("<path d=\"")
+    sb.write_string(d_str)
+    sb.write_string("\" fill=\"none\" stroke=\"")
+    sb.write_string(xml_esc(spec.color_hex))
+    sb.write_string("\" stroke-width=\"")
+    sb.write_string(fmt2(sw))
+    sb.write_string("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"")
+    sb.write_string(dash_attr)
+    sb.write_string("/>")
+
+    let show_end = match spec.arrows {
+      ArrowStyle::End => true
+      ArrowStyle::Both => true
+      ArrowStyle::None => false
+    }
+    let show_start = match spec.arrows {
+      ArrowStyle::Both => true
+      _ => false
+    }
+    if show_end {
+      let poly = arrowhead_polygon(end_x, end_y, end_dx, end_dy, head_sz)
+      if !poly.is_empty() {
+        sb.write_string("<polygon points=\"")
+        sb.write_string(poly)
+        sb.write_string("\" fill=\"")
+        sb.write_string(xml_esc(spec.color_hex))
+        sb.write_string("\"/>")
+      }
+    }
+    if show_start {
+      let poly = arrowhead_polygon(spec.x1, spec.y1, -start_dx, -start_dy, head_sz)
+      if !poly.is_empty() {
+        sb.write_string("<polygon points=\"")
+        sb.write_string(poly)
+        sb.write_string("\" fill=\"")
+        sb.write_string(xml_esc(spec.color_hex))
+        sb.write_string("\"/>")
+      }
+    }
+  }
+  sb.write_string("</svg>")
+  Ok(sb.to_string())
+}
+
+/// Mounts a vector SVG connector with an optional native-rendered midpoint label pill.
+pub fn connector_view(
+  parent : view::View,
+  spec : ConnectorSpec,
+  canvas_w : Double,
+  canvas_h : Double,
+) -> Result[view::View, String] {
+  let xml = connector_svg(spec, canvas_w, canvas_h)?
+  let node = parent.box(fn(layer) {
+    let _ = layer.over_xy(0.0, 0.0).size(canvas_w, canvas_h)
+    let _ = ui_svg::Svg(
+      layer,
+      xml=view::live(xml),
+      width=canvas_w,
+      height=canvas_h,
+      max_px=2400,
+    ).over_xy(0.0, 0.0)
+    if !spec.label.is_empty() && clamp01(spec.progress) > 0.45 {
+      let (mx, my) = connector_midpoint(spec)
+      let est_w = if spec.label.length().to_double() * 5.0 + 14.0 < 22.0 { 22.0 } else { spec.label.length().to_double() * 5.0 + 14.0 }
+      let _ = layer.box(fn(pill) {
+        let _ = pill.over_xy(mx - est_w * 0.5, my - 9.0)
+          .min_w(est_w)
+          .h(18.0)
+          .pad_xy(6.0, 0.0)
+          .r(9.0)
+          .bg(spec.label_bg)
+          .border(spec.label_border, 0.75)
+          .as_row()
+          .align_items(view::Along::Middle)
+          .justify(view::Lies::Middle)
+        let _ = pill.box(fn(tx) {
+          let _ = tx.label(spec.label, size=7.2, color=spec.label_ink, weight=600)
+        })
+      })
+    }
+  })
+  Ok(node)
+}
+
+/// Numbered callout annotation badge with optional leader line pointing at `(target_x, target_y)`.
+pub fn callout_badge_view(
+  parent : view::View,
+  badge_x : Double,
+  badge_y : Double,
+  number : String,
+  title : String,
+  dark : Bool,
+  accent : Int64,
+  target_x : Double = -1.0,
+  target_y : Double = -1.0,
+  accent_hex : String = "#3B82F6",
+  canvas_w : Double = 800.0,
+  canvas_h : Double = 450.0,
+) -> view::View {
+  let pill_bg = if dark { 0x161E2CEEL } else { 0xFFFFFFF2L }
+  let ink = if dark { 0xF8FAFCFFL } else { 0x0F172AFFL }
+  let edge = if dark { 0xFFFFFF26L } else { 0x0F172A1AL }
+  parent.box(fn(layer) {
+    let _ = layer.over_xy(0.0, 0.0).size(canvas_w, canvas_h)
+    if target_x >= 0.0 && target_y >= 0.0 {
+      let safe_hex = if is_safe_color(accent_hex) { accent_hex } else { "#3B82F6" }
+      let xml = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + fmt2(canvas_w) + " " + fmt2(canvas_h) +
+        "\" width=\"" + fmt2(canvas_w) + "\" height=\"" + fmt2(canvas_h) + "\">" +
+        "<line x1=\"" + fmt2(badge_x + 12.0) + "\" y1=\"" + fmt2(badge_y + 11.0) +
+        "\" x2=\"" + fmt2(target_x) + "\" y2=\"" + fmt2(target_y) +
+        "\" stroke=\"" + safe_hex + "\" stroke-width=\"1.2\" stroke-dasharray=\"3 2.5\" stroke-linecap=\"round\"/>" +
+        "<circle cx=\"" + fmt2(target_x) + "\" cy=\"" + fmt2(target_y) + "\" r=\"3.2\" fill=\"" + safe_hex + "\"/>" +
+        "<circle cx=\"" + fmt2(target_x) + "\" cy=\"" + fmt2(target_y) + "\" r=\"6.2\" fill=\"none\" stroke=\"" + safe_hex + "\" stroke-opacity=\"0.4\" stroke-width=\"1.2\"/>" +
+        "</svg>"
+      let _ = ui_svg::Svg(layer, xml=view::live(xml), width=canvas_w, height=canvas_h, max_px=2400).over_xy(0.0, 0.0)
+    }
+    let _ = layer.box(fn(pill) {
+      let _ = pill.over_xy(badge_x, badge_y)
+        .h(22.0)
+        .pad_xy(4.0, 0.0)
+        .r(11.0)
+        .bg(pill_bg)
+        .border(edge, 0.85)
+        .shadows(view::live([paint::drop_shadow(color=0x00000038L, dy=3.0, blur=8.0)]))
+        .as_row()
+        .gap_px(5.0)
+        .align_items(view::Along::Middle)
+      let _ = pill.box(fn(num) {
+        let _ = num.size(15.0, 15.0).r(7.5).bg(accent)
+          .as_row().align_items(view::Along::Middle).justify(view::Lies::Middle)
+        let _ = num.box(fn(nt) {
+          let _ = nt.label(number, size=7.2, color=0xFFFFFFFFL, weight=700)
+        })
+      })
+      let _ = pill.box(fn(tx) {
+        let _ = tx.pad_xy(0.0, 0.0).label(title, size=7.8, color=ink, weight=600)
+      })
+      let _ = pill.box(fn(sp) { let _ = sp.size(4.0, 1.0) })
+    })
+  })
+}
+
+/// Generate an even-odd dimmed spotlight mask SVG with a rounded rectangular cutout `[x, y, w, h]`.
+pub fn spotlight_mask_svg(
+  canvas_w : Double,
+  canvas_h : Double,
+  x : Double,
+  y : Double,
+  w : Double,
+  h : Double,
+  corner_r : Double = 8.0,
+  dim_opacity : Double = 0.42,
+  border_hex : String = "#60A5FA",
+) -> Result[String, String] {
+  if !film_core::is_finite(canvas_w) || !film_core::is_finite(canvas_h) || canvas_w <= 0.0 || canvas_h <= 0.0 {
+    return Err("spotlight canvas dimensions must be positive and finite")
+  }
+  if !film_core::is_finite(w) || !film_core::is_finite(h) || w < 0.0 || h < 0.0 {
+    return Err("spotlight cutout width and height must be non-negative and finite")
+  }
+  let op = clamp01(dim_opacity)
+  let r_max = (if w < h { w } else { h }) * 0.5
+  let r = if corner_r < 0.0 { 0.0 } else if corner_r > r_max { r_max } else { corner_r }
+  let safe_b = if is_safe_color(border_hex) { border_hex } else { "#60A5FA" }
+  let d = "M 0 0 H " + fmt2(canvas_w) + " V " + fmt2(canvas_h) + " H 0 Z " +
+    "M " + fmt2(x + r) + " " + fmt2(y) +
+    " H " + fmt2(x + w - r) +
+    " A " + fmt2(r) + " " + fmt2(r) + " 0 0 1 " + fmt2(x + w) + " " + fmt2(y + r) +
+    " V " + fmt2(y + h - r) +
+    " A " + fmt2(r) + " " + fmt2(r) + " 0 0 1 " + fmt2(x + w - r) + " " + fmt2(y + h) +
+    " H " + fmt2(x + r) +
+    " A " + fmt2(r) + " " + fmt2(r) + " 0 0 1 " + fmt2(x) + " " + fmt2(y + h - r) +
+    " V " + fmt2(y + r) +
+    " A " + fmt2(r) + " " + fmt2(r) + " 0 0 1 " + fmt2(x + r) + " " + fmt2(y) + " Z"
+  let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + fmt2(canvas_w) + " " + fmt2(canvas_h) +
+    "\" width=\"" + fmt2(canvas_w) + "\" height=\"" + fmt2(canvas_h) + "\">" +
+    "<path d=\"" + d + "\" fill=\"#020617\" fill-opacity=\"" + fmt2(op) + "\" fill-rule=\"evenodd\"/>" +
+    "<rect x=\"" + fmt2(x) + "\" y=\"" + fmt2(y) + "\" width=\"" + fmt2(w) + "\" height=\"" + fmt2(h) +
+    "\" rx=\"" + fmt2(r) + "\" fill=\"none\" stroke=\"" + safe_b + "\" stroke-width=\"1.6\" stroke-opacity=\"0.95\"/>" +
+    "</svg>"
+  Ok(svg)
+}
+
+/// Dimmed spotlight overlay that leaves `[x, y, w, h]` crisp and highlighted.
+pub fn spotlight_mask_view(
+  parent : view::View,
+  canvas_w : Double,
+  canvas_h : Double,
+  x : Double,
+  y : Double,
+  w : Double,
+  h : Double,
+  corner_r : Double = 8.0,
+  dim_opacity : Double = 0.42,
+  border_hex : String = "#60A5FA",
+) -> Result[view::View, String] {
+  let xml = spotlight_mask_svg(canvas_w, canvas_h, x, y, w, h, corner_r=corner_r, dim_opacity=dim_opacity, border_hex=border_hex)?
+  Ok(ui_svg::Svg(parent, xml=view::live(xml), width=canvas_w, height=canvas_h, max_px=2400).over_xy(0.0, 0.0))
+}
+
+/// Circular magnifying loupe lens frame with tether line to its source coordinate and zoom badge.
+pub fn loupe_lens_view(
+  parent : view::View,
+  cx : Double,
+  cy : Double,
+  radius : Double,
+  source_x : Double,
+  source_y : Double,
+  zoom_label : String,
+  dark : Bool,
+  accent : Int64,
+  accent_hex : String,
+  canvas_w : Double,
+  canvas_h : Double,
+  content : (view::View) -> Unit,
+) -> view::View {
+  let d = radius * 2.0
+  let lens_bg = if dark { 0x0F172AFFL } else { 0xFFFFFFFFL }
+  let safe_hex = if is_safe_color(accent_hex) { accent_hex } else { "#3B82F6" }
+  let tether_xml = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + fmt2(canvas_w) + " " + fmt2(canvas_h) +
+    "\" width=\"" + fmt2(canvas_w) + "\" height=\"" + fmt2(canvas_h) + "\">" +
+    "<circle cx=\"" + fmt2(source_x) + "\" cy=\"" + fmt2(source_y) + "\" r=\"7\" fill=\"none\" stroke=\"" + safe_hex + "\" stroke-width=\"1.2\" stroke-dasharray=\"2.5 2\"/>" +
+    "<line x1=\"" + fmt2(source_x) + "\" y1=\"" + fmt2(source_y) + "\" x2=\"" + fmt2(cx) + "\" y2=\"" + fmt2(cy) +
+    "\" stroke=\"" + safe_hex + "\" stroke-width=\"1.1\" stroke-opacity=\"0.75\"/>" +
+    "</svg>"
+  parent.box(fn(layer) {
+    let _ = layer.over_xy(0.0, 0.0).size(canvas_w, canvas_h)
+    let _ = ui_svg::Svg(layer, xml=view::live(tether_xml), width=canvas_w, height=canvas_h, max_px=2400).over_xy(0.0, 0.0)
+    let _ = layer.box(fn(lens) {
+      let _ = lens.over_xy(cx - radius, cy - radius)
+        .size(d, d)
+        .r(radius)
+        .bg(lens_bg)
+        .border(accent, 2.0)
+        .shadows(view::live([
+          paint::drop_shadow(color=0x00000060L, dy=8.0, blur=20.0),
+        ]))
+        .clip()
+      content(lens)
+    })
+    if !zoom_label.is_empty() {
+      let _ = layer.box(fn(chip) {
+        let _ = chip.over_xy(cx - 18.0, cy + radius - 9.0)
+          .min_w(36.0)
+          .h(16.0)
+          .pad_xy(6.0, 0.0)
+          .r(8.0)
+          .bg(accent)
+          .as_row()
+          .align_items(view::Along::Middle)
+          .justify(view::Lies::Middle)
+        let _ = chip.box(fn(t) {
+          let _ = t.label(zoom_label, size=7.2, color=0xFFFFFFFFL, weight=700)
+        })
+      })
+    }
+  })
+}

@@ -1,0 +1,391 @@
+// Unit & integration tests for film_stage and AppSpec parity fields.
+
+import "film_core"
+import "film_encode"
+import "film_host"
+import "fs"
+import "highlight"
+import "signals"
+import "svg"
+import "ui"
+import "view"
+
+test "stage presets report exact logical dimensions and scales" {
+  let cases = [
+    (StagePreset::Landscape16x9, 1920.0, 1080.0, 1.0),
+    (StagePreset::Vertical9x16, 1080.0, 1920.0, 1.0),
+    (StagePreset::Square1x1, 1080.0, 1080.0, 1.0),
+    (StagePreset::Wide2x1, 2000.0, 1000.0, 1.0),
+    (StagePreset::Concept3x, 800.0, 450.0, 3.0),
+    (StagePreset::MacDesktop, 1440.0, 900.0, 2.0),
+    (StagePreset::IPhonePortrait, 390.0, 844.0, 3.0),
+    (StagePreset::AndroidPhone, 412.0, 915.0, 3.0),
+  ]
+  for c in cases {
+    let (p, ew, eh, es) = c
+    let (w, h, s) = stage_dimensions(p)
+    assert(w == ew && h == eh && s == es, "dimension mismatch for " + stage_preset_name(p))
+  }
+  let (cw, ch) = stage_pixel_size(StagePreset::Concept3x)
+  assert(cw == 2400 && ch == 1350)
+}
+
+test "recommended_render_scale boosts close-ups and enforces 256 MiB cap" {
+  // 800x450 @ 1x zoomed 3x -> exactly 3.0x (13.5 MB RGBA8, well under cap)
+  let s1 = match recommended_render_scale(1.0, 3.0, 800.0, 450.0) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  assert((s1 - 3.0).abs() < 1.0e-6, "expected 3.0, got " + s1.to_string())
+
+  // Zoom < 1.0 never lowers below base_scale
+  let s2 = match recommended_render_scale(2.0, 0.5, 800.0, 450.0) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  assert((s2 - 2.0).abs() < 1.0e-6, "expected base_scale 2.0, got " + s2.to_string())
+
+  // Extreme zoom on 1920x1080 must cap safely under 256 MiB and 16384px
+  let s3 = match recommended_render_scale(1.0, 20.0, 1920.0, 1080.0) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  let pw = (1920.0 * s3 + 0.5).to_int64()
+  let ph = (1080.0 * s3 + 0.5).to_int64()
+  assert(s3 > 3.0 && s3 < 6.0, "expected capped scale in (3, 6), got " + s3.to_string())
+  assert(pw * ph * 4L <= 268435456L, "capped buffer exceeded 256 MiB")
+  assert(pw <= 16384L && ph <= 16384L)
+
+  // Invalid parameters return Err
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  assert(recommended_render_scale(0.0, 2.0, 800.0, 450.0).is_err())
+  assert(recommended_render_scale(-1.0, 2.0, 800.0, 450.0).is_err())
+  assert(recommended_render_scale(1.0, 0.0, 800.0, 450.0).is_err())
+  assert(recommended_render_scale(1.0, 2.0, nan, 450.0).is_err())
+  assert(recommended_render_scale(inf, 2.0, 800.0, 450.0).is_err())
+  assert(recommended_render_scale(20.0, 1.0, 1920.0, 1080.0).is_err())
+}
+
+test "CameraRig causal spring evaluation is deterministic and validates inputs" {
+  let kfs = [
+    camera_keyframe(film_core::ns_of_sec(1.0), 600.0, 300.0, zoom=2.0, rotation_deg=4.0, spring=film_core::spring_camera()),
+    camera_keyframe(0L, 400.0, 225.0, zoom=1.0, rotation_deg=0.0, spring=film_core::spring_camera()),
+  ]
+  // Before second keyframe, camera stays exactly at initial keyframe (causal)
+  let st0 = match try_evaluate_camera(film_core::ns_of_ms(500.0), kfs) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  assert((st0.focus_x - 400.0).abs() < 1.0e-6)
+  assert((st0.zoom - 1.0).abs() < 1.0e-6)
+  assert(st0.rotation_deg.abs() < 1.0e-6)
+
+  // Mid-transition strictly deterministic
+  let st1a = match try_evaluate_camera(film_core::ns_of_ms(1250.0), kfs) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  let st1b = match try_evaluate_camera(film_core::ns_of_ms(1250.0), kfs) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  assert((st1a.focus_x - st1b.focus_x).abs() < 1.0e-9)
+  assert(st1a.focus_x > 400.0 && st1a.zoom > 1.0 && st1a.rotation_deg > 0.0)
+
+  // Settled well after keyframe
+  let st2 = match try_evaluate_camera(film_core::ns_of_sec(6.0), kfs) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  assert((st2.focus_x - 600.0).abs() < 0.1)
+  assert((st2.focus_y - 300.0).abs() < 0.1)
+  assert((st2.zoom - 2.0).abs() < 0.01)
+  assert((st2.rotation_deg - 4.0).abs() < 0.01)
+
+  let (lx, ly, vw, vh) = match camera_viewport_rect(st2, 800.0, 450.0) {
+    Ok(r) => r
+    Err(e) => { assert(false, e); return }
+  }
+  assert((vw - 400.0).abs() < 3.0 && (vh - 225.0).abs() < 2.0)
+  assert((lx - 400.0).abs() < 3.0 && (ly - 187.5).abs() < 2.0)
+
+  // Reject empty, NaN, and non-positive zoom
+  let nan = 0.0 / 0.0
+  assert(try_evaluate_camera(0L, []).is_err())
+  assert(try_evaluate_camera(0L, [camera_keyframe(0L, nan, 0.0, zoom=1.0)]).is_err())
+  assert(try_evaluate_camera(0L, [camera_keyframe(0L, 0.0, 0.0, zoom=0.0)]).is_err())
+  assert(try_evaluate_camera(0L, [camera_keyframe(0L, 0.0, 0.0, zoom=-2.0)]).is_err())
+}
+
+test "diagram connectors and spotlight masks emit valid SVG and reject bad input" {
+  let straight = connector_spec(10.0, 20.0, 120.0, 20.0, route=ConnectorRoute::Straight, arrows=ArrowStyle::Both, dashed=true)
+  let s_xml = match connector_svg(straight, 200.0, 100.0) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  assert(s_xml.contains("<path") && s_xml.contains("stroke-dasharray") && s_xml.contains("<polygon"))
+  assert(svg::SvgDoc::parse(s_xml.to_bytes()).is_some())
+
+  let elbow = connector_spec(20.0, 20.0, 180.0, 80.0, route=ConnectorRoute::Elbow, arrows=ArrowStyle::End, progress=0.6)
+  let e_xml = match connector_svg(elbow, 200.0, 100.0) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  assert(svg::SvgDoc::parse(e_xml.to_bytes()).is_some())
+
+  let bezier = connector_spec(20.0, 20.0, 180.0, 80.0, route=ConnectorRoute::Bezier, arrows=ArrowStyle::End, progress=0.5)
+  let b_xml = match connector_svg(bezier, 200.0, 100.0) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  assert(b_xml.contains(" C ") && svg::SvgDoc::parse(b_xml.to_bytes()).is_some())
+
+  let zero_xml = match connector_svg(connector_spec(0.0, 0.0, 100.0, 100.0, progress=0.0), 200.0, 100.0) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  assert(!zero_xml.contains("<path"))
+
+  // Reject unsafe color / bad dimensions / NaN
+  assert(connector_svg(connector_spec(0.0, 0.0, 10.0, 10.0, color_hex="url(#x)"), 200.0, 100.0).is_err())
+  assert(connector_svg(connector_spec(0.0, 0.0, 10.0, 10.0, stroke_width=0.0), 200.0, 100.0).is_err())
+  assert(connector_svg(straight, 0.0, 100.0).is_err())
+
+  let sp_xml = match spotlight_mask_svg(800.0, 450.0, 100.0, 80.0, 220.0, 140.0, corner_r=12.0, dim_opacity=0.45) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  assert(sp_xml.contains("evenodd") && svg::SvgDoc::parse(sp_xml.to_bytes()).is_some())
+  assert(spotlight_mask_svg(800.0, 450.0, 0.0, 0.0, -5.0, 10.0).is_err())
+}
+
+test "mermaid, texmath, highlight, and qrcode parse cleanly and fail on invalid input" {
+  // Mermaid
+  let m_ok = match mermaid_svg("flowchart LR\n  A[Stage] --> B[Encode]", true, accent_hex="#60A5FA") {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  assert(m_ok.contains("<svg") && m_ok.contains("</svg>"))
+  assert(mermaid_svg("", true).is_err())
+  assert(mermaid_svg("not_a_valid_diagram {{{", true).is_err())
+
+  // TeX math (fraction + radical + superscript)
+  let t_ok = match tex_svg("x(t) = 1 - e^{-\\zeta \\omega_0 t} \\sqrt{1 - \\zeta^2}", "#F8FAFC", font_px=20.0) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  assert(t_ok.contains("<svg") && t_ok.contains("<path"))
+  assert(tex_svg("", "#FFFFFF").is_err())
+  assert(tex_svg("\\frac{a}{", "#FFFFFF").is_err())
+  assert(tex_svg("x + 1", "javascript:bad").is_err())
+
+  // Highlight
+  let lang = match highlight::resolve_language("pion") {
+    Some(l) => l
+    None => { assert(false, "expected pion language to resolve"); return }
+  }
+  let (spans, _) = highlight::highlight_line(lang, highlight::LineState::initial(), "pub fn render(x : Int) -> Int { 42 }")
+  assert(spans.length() >= 4, "expected multiple syntax spans")
+  assert(highlight::resolve_language("no_such_lang_xyz").is_none())
+
+  // QR code
+  let q_ok = match qr_svg("https://github.com/AFK-surf/invar-film", false) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  assert(q_ok.contains("<svg") && svg::SvgDoc::parse(q_ok.to_bytes()).is_some())
+  assert(qr_svg("", false).is_err())
+  assert(qr_svg("hello", false, fg_hex="bad\"color").is_err())
+}
+
+test "VideoPlate extracts matching pixels in memory and rejects bad inputs" (w : World) {
+  let dir = match film_encode::make_temp_dir(w, "film-stage-plate-test") {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
+  let mp4 = dir + "/blue_sample.mp4"
+  let pw = 160
+  let ph = 90
+  let wr = match film_encode::open_video_writer(mp4, pw, ph, 30, 1, film_encode::EncodeProfile::Draft, 0) {
+    Ok(v) => v
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  let blue = Bytes::new(pw * ph * 4)
+  let mut i = 0
+  while i < blue.length() {
+    blue[i] = (24).to_byte()
+    blue[i + 1] = (112).to_byte()
+    blue[i + 2] = (232).to_byte()
+    blue[i + 3] = (255).to_byte()
+    i = i + 4
+  }
+  for _ in 0..<15 {
+    match wr.write_frame(blue) {
+      Ok(()) => ()
+      Err(e) => { wr.close(); let _ = fs::remove_file(w, mp4); let _ = fs::remove_dir(w, dir); assert(false, e); return }
+    }
+  }
+  match wr.finish() {
+    Ok(()) => ()
+    Err(e) => { let _ = fs::remove_file(w, mp4); let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+
+  let plate = match VideoPlate::open(mp4, key_prefix="t") {
+    Ok(p) => p
+    Err(e) => { let _ = fs::remove_file(w, mp4); let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  assert(plate.width == pw && plate.height == ph && plate.duration_us >= 400000L)
+
+  let (fw, fh, rgba) = match plate.extract_frame_rgba(film_core::ns_of_ms(200.0)) {
+    Ok(v) => v
+    Err(e) => { let _ = fs::remove_file(w, mp4); let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  assert(fw == pw && fh == ph)
+  let mid = (45 * pw + 80) * 4
+  let mr = rgba[mid].to_int() & 0xFF
+  let mg = rgba[mid + 1].to_int() & 0xFF
+  let mb = rgba[mid + 2].to_int() & 0xFF
+  assert(mb > 200 && mr < 60 && mg > 80 && mg < 145, "unexpected plate RGB: " + mr.to_string() + "," + mg.to_string() + "," + mb.to_string())
+
+  let (_, _, png_bytes) = match plate.extract_frame_png(film_core::ns_of_ms(100.0)) {
+    Ok(v) => v
+    Err(e) => { let _ = fs::remove_file(w, mp4); let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  assert(png_bytes.length() > 16)
+  assert((png_bytes[0].to_int() & 0xFF) == 137 && (png_bytes[1].to_int() & 0xFF) == 80)
+
+  // Error boundaries
+  assert(plate.extract_frame_rgba(-1000L).is_err())
+  assert(plate.extract_frame_rgba((plate.duration_us + 500000L) * 1000L).is_err())
+  assert(VideoPlate::open("").is_err())
+  assert(VideoPlate::open(dir + "/missing.mp4").is_err())
+
+  let _ = fs::remove_file(w, mp4)
+  let _ = fs::remove_dir(w, dir)
+}
+
+test "PostPass vignette and cinema grade transform pixels and reject invalid buffers" {
+  let w = 16
+  let h = 16
+  let buf = Bytes::new(w * h * 4)
+  let mut i = 0
+  while i < buf.length() {
+    buf[i] = (180).to_byte()
+    buf[i + 1] = (180).to_byte()
+    buf[i + 2] = (180).to_byte()
+    buf[i + 3] = (200).to_byte()
+    i = i + 4
+  }
+  let vig = vignette_pass(strength=0.45, inner_radius=0.3)
+  let out_v = match (vig.apply)(w, h, buf) {
+    Ok(b) => b
+    Err(e) => { assert(false, e); return }
+  }
+  let center = (8 * w + 8) * 4
+  let corner = 0
+  assert((out_v[center].to_int() & 0xFF) == 180, "center pixel should remain unaffected")
+  assert((out_v[corner].to_int() & 0xFF) < 120, "corner pixel should be darkened by vignette")
+  assert((out_v[corner + 3].to_int() & 0xFF) == 200, "alpha must be preserved")
+
+  let grade = cinema_grade_pass(contrast=1.1, warmth=0.08, saturation=1.05)
+  let out_g = match apply_post_passes(w, h, buf, [vig, grade]) {
+    Ok(b) => b
+    Err(e) => { assert(false, e); return }
+  }
+  assert((out_g[center].to_int() & 0xFF) > (out_g[center + 2].to_int() & 0xFF), "warmth should shift R > B")
+  assert((out_g[center + 3].to_int() & 0xFF) == 200, "alpha must be preserved through pass chain")
+
+  // Invalid buffer / parameters
+  assert((vig.apply)(w, h, Bytes::new(10)).is_err())
+  assert((grade.apply)(w, h, Bytes::new(0)).is_err())
+  assert((vignette_pass(strength=1.5).apply)(w, h, buf).is_err())
+  assert((cinema_grade_pass(contrast=0.0).apply)(w, h, buf).is_err())
+}
+
+test "FontDecl fails loudly on missing font files and invalid face slots" (w : World) {
+  let bad_path = [font_decl(4, "MissingFace", "/nonexistent_invar_film_font.ttf", required_glyphs="A")]
+  assert(install_font_decls(w, bad_path).is_err())
+  let bad_slot = [font_decl(0, "InvalidSlot", "dummy.ttf")]
+  assert(install_font_decls(w, bad_slot).is_err())
+}
+
+test "AppSpec parity fields write last_png and copied text and reject path collisions" (w : World) {
+  if !film_host::gpu_backend_available() {
+    return
+  }
+  let dir = match film_encode::make_temp_dir(w, "film-stage-appspec-test") {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
+  let mp4 = dir + "/demo.mp4"
+  let last_png = dir + "/last.png"
+  let copied_txt = dir + "/copied.txt"
+  let copied_val = signals::signal(false)
+
+  let app = film_host::app_spec(
+    "parity_app",
+    160.0,
+    90.0,
+    fn(root : view::View) {
+      let _ = root.w(160.0).h(90.0).bg(0x0F172AFFL)
+      root.switch_by(fn() { if copied_val.get() { 1 } else { 0 } }, fn(v : view::View, k : Int) {
+        let col = if k == 1 { 0x10B981FFL } else { 0x2563EBFFL }
+        let _ = v.box(fn(b) {
+          let _ = b.over_xy(20.0, 20.0).size(120.0, 50.0).r(8.0)
+            .bg(col)
+            .words("Copy")
+            .on_press(fn() {
+              let _ = ui::clipboard_set("stage-parity-ok")
+              copied_val.set(true)
+            })
+        })
+      })
+    },
+    scale=1.0,
+    dark=true,
+    platform=1,
+    inset=true,
+    window_corner=12.0,
+    corners_held=false,
+    scrolls_held=true,
+    allow_incomplete=false,
+    last_png=last_png,
+    copied=copied_txt,
+  )
+
+  match film_host::run_app_film(w, app, "wait 60\ntap Copy\nwait 60", mp4, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Draft) {
+    Ok(rep) => {
+      assert(rep.written_files.length() == 3, "expected mp4 + last_png + copied in written_files")
+    }
+    Err(e) => {
+      let _ = fs::remove_file(w, mp4)
+      let _ = fs::remove_file(w, last_png)
+      let _ = fs::remove_file(w, copied_txt)
+      let _ = fs::remove_dir(w, dir)
+      assert(false, e)
+      return
+    }
+  }
+  match fs::read_to_string(w, copied_txt) {
+    Ok(txt) => assert(txt == "stage-parity-ok", "unexpected copied clipboard text: " + txt)
+    Err(_) => assert(false, "copied text file missing")
+  }
+  let (lw, lh, lrgba) = match film_encode::decode_first_video_frame_rgba(last_png) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  assert(lw == 160 && lh == 90)
+  // Center pixel of last_png must be green (post-tap state)
+  let cpx = (45 * 160 + 80) * 4
+  assert((lrgba[cpx + 1].to_int() & 0xFF) > 150 && (lrgba[cpx].to_int() & 0xFF) < 60, "expected green last_png after tap")
+
+  // Path collision between out_path and last_png must be rejected
+  let collide_app = film_host::AppSpec::{ ..app, last_png: mp4, copied: "" }
+  assert(film_host::run_app_film(w, collide_app, "wait 30", mp4, fps=30, max_frames=10, profile=film_encode::EncodeProfile::Draft).is_err())
+
+  let _ = fs::remove_file(w, mp4)
+  let _ = fs::remove_file(w, last_png)
+  let _ = fs::remove_file(w, copied_txt)
+  let _ = fs::remove_dir(w, dir)
+}

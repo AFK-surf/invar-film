@@ -104,6 +104,14 @@ jobs:
           echo "Linux apt install took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::Linux apt install took ${dt}s (>60s)"; fi
 
+      - name: Test film_stage (CPU stage, assets, VideoPlate, PostPass)
+        run: |
+          t0=$(date +%s)
+          pionc test --json packages/film_stage
+          dt=$(( $(date +%s) - t0 ))
+          echo "film_stage tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::film_stage tests took ${dt}s (>60s)"; fi
+
       - name: Build invar-film CLI on Linux
         run: |
           t0=$(date +%s)
@@ -171,6 +179,14 @@ jobs:
           dt=$(( $(date +%s) - t0 ))
           echo "film_host tests took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::film_host tests took ${dt}s (>60s)"; fi
+
+      - name: Test film_stage (Metal AppSpec parity, assets, VideoPlate, PostPass)
+        run: |
+          t0=$(date +%s)
+          pionc test --json packages/film_stage
+          dt=$(( $(date +%s) - t0 ))
+          echo "film_stage tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::film_stage tests took ${dt}s (>60s)"; fi
 
       - name: Test invar_film_cli (init sentinel & templates)
         run: |

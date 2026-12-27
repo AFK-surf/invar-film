@@ -1,0 +1,29 @@
+[package]
+name = "film_stage"
+version = "0.1.0"
+license = "MIT"
+description = "Stage presets, device frames, causal CameraRig, diagram primitives, vector/Mermaid/TeX/highlight/QR assets, UI interaction HUD, external VideoPlate, PostPass, and Scene3DSlot for invar-film"
+
+[dependencies]
+film_core = { path = "../film_core" }
+film_encode = { path = "../film_encode" }
+film_host = { path = "../film_host" }
+ffmpeg = { git = "https://github.com/AFK-surf/pion-native.git", tag = "ffmpeg-v0.39.0", subdir = "packages/ffmpeg" }
+mermaid = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "mermaid-v0.5.0", subdir = "packages/mermaid" }
+texmath = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "texmath-v0.3.5", subdir = "packages/texmath" }
+highlight = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "highlight-v0.3.0", subdir = "packages/highlight" }
+qrcode = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "qrcode-v0.2.0", subdir = "packages/qrcode" }
+color = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/color" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/hostapi" }
+paint = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/paint" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/signals" }
+svg = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/svg" }
+text = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/text" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/ui" }
+ui_svg = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/ui_svg" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/view" }
+fs = { std = true }
+
+[link.macos]
+flags = ["-Wl,-objc_stubs_small"]
+frameworks = ["Foundation", "Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit"]

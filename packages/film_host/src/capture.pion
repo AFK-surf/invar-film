@@ -124,6 +124,14 @@ pub struct AppSpec {
   pub build : (view::View) -> Unit
   pub install_fonts : Option[() -> Result[Unit, String]]
   pub required_glyphs : String
+  pub platform : Int
+  pub inset : Bool
+  pub window_corner : Double
+  pub corners_held : Bool
+  pub scrolls_held : Bool
+  pub allow_incomplete : Bool
+  pub last_png : String
+  pub copied : String
 }
 
 pub fn app_spec(
@@ -141,6 +149,14 @@ pub fn app_spec(
   clear_b : Double = 0.99,
   install_fonts : Option[() -> Result[Unit, String]] = None,
   required_glyphs : String = "",
+  platform : Int = 0,
+  inset : Bool = false,
+  window_corner : Double = 0.0,
+  corners_held : Bool = false,
+  scrolls_held : Bool = true,
+  allow_incomplete : Bool = false,
+  last_png : String = "",
+  copied : String = "",
 ) -> AppSpec {
   AppSpec::{
     id,
@@ -157,6 +173,14 @@ pub fn app_spec(
     build,
     install_fonts,
     required_glyphs,
+    platform,
+    inset,
+    window_corner,
+    corners_held,
+    scrolls_held,
+    allow_incomplete,
+    last_png,
+    copied,
   }
 }
 
@@ -1099,10 +1123,11 @@ fn open_app_tester(app : AppSpec, fps : Int) -> Result[ui::Tester, String] {
       scale=app.scale,
       dark=app.dark,
       nav_able=app.nav_able,
+      platform=app.platform,
       pointing=pt,
-      window_inset=false,
-      window_corner=0.0,
-      corners_held=false,
+      window_inset=app.inset,
+      window_corner=app.window_corner,
+      corners_held=app.corners_held,
       unnamed_press_held=false,
       unseen_press_held=false,
       effect_in_view_held=false,
@@ -1119,9 +1144,10 @@ fn open_app_tester(app : AppSpec, fps : Int) -> Result[ui::Tester, String] {
       scale=app.scale,
       dark=app.dark,
       nav_able=app.nav_able,
-      window_inset=false,
-      window_corner=0.0,
-      corners_held=false,
+      platform=app.platform,
+      window_inset=app.inset,
+      window_corner=app.window_corner,
+      corners_held=app.corners_held,
       unnamed_press_held=false,
       unseen_press_held=false,
       effect_in_view_held=false,
@@ -1149,6 +1175,71 @@ fn open_app_tester(app : AppSpec, fps : Int) -> Result[ui::Tester, String] {
   Ok(t)
 }
 
+fn check_app_tester_gates(app : AppSpec, t : ui::Tester) -> Result[Unit, String] {
+  if app.scrolls_held {
+    let sf = t.scroll_faults()
+    if sf.length() > 0 {
+      return Err("app scroll fault for " + app.id + ": " + sf[0])
+    }
+  }
+  if app.corners_held {
+    let cf = t.corner_faults()
+    if cf.length() > 0 {
+      return Err("app corner fault for " + app.id + ": " + cf[0])
+    }
+  }
+  if !app.allow_incomplete {
+    let failed = t.failed_images()
+    if failed.length() > 0 {
+      return Err("app has " + failed.length().to_string() + " failed image decode(s) for " + app.id)
+    }
+    if ui::images_pending() {
+      return Err("app still has pending image decode(s) for " + app.id)
+    }
+    let pend = t.pending()
+    if pend.length() > 0 {
+      return Err("app still has " + pend.length().to_string() + " pending host resource(s) for " + app.id)
+    }
+  }
+  Ok(())
+}
+
+fn append_app_side_outputs(app : AppSpec, out : Array[String]) -> Unit {
+  if !app.last_png.is_empty() {
+    out.push(app.last_png)
+  }
+  if !app.copied.is_empty() {
+    out.push(app.copied)
+  }
+}
+
+fn write_app_side_outputs(
+  w : World,
+  app : AppSpec,
+  last_png_bytes : Option[Bytes],
+  clipboard_text : String,
+  written : Array[String],
+) -> Result[Unit, String] {
+  match last_png_bytes {
+    Some(b) => {
+      ensure_parent_dir(w, app.last_png)?
+      match fs::write_file(w, app.last_png, b) {
+        Ok(()) => written.push(app.last_png)
+        Err(_) => return Err("failed to write last_png: " + app.last_png)
+      }
+    }
+    None => ()
+  }
+  if !app.copied.is_empty() {
+    ensure_parent_dir(w, app.copied)?
+    match fs::write_file(w, app.copied, clipboard_text.to_bytes()) {
+      Ok(()) => written.push(app.copied)
+      Err(_) => return Err("failed to write copied clipboard text: " + app.copied)
+    }
+  }
+  Ok(())
+}
+
 /// Render a stateful interactive app purely via `ui::Tester::tree` + `ui::Tester::film`
 /// + `capture_raw_rgba` + `film_encode::VideoWriter` (zero system `ffmpeg` / `libx264`).
 /// Calls `t.set_frame_period(1000.0 / fps)`, captures frame 0 before the first drive step,
@@ -1170,7 +1261,9 @@ pub fn run_app_film(
   if max_frames <= 0 {
     return Err("max_frames must be positive")
   }
-  film_encode::check_no_path_collisions(w, protected_inputs, [out_path])?
+  let final_outputs : Array[String] = [out_path]
+  append_app_side_outputs(app, final_outputs)
+  film_encode::check_no_path_collisions(w, protected_inputs, final_outputs)?
   let pw = checked_pixel_dim(app.width, app.scale, "width")?
   let ph = checked_pixel_dim(app.height, app.scale, "height")?
   let _ = checked_rgba_len(pw, ph)?
@@ -1270,6 +1363,32 @@ pub fn run_app_film(
     }
     return Err("app film drive script failed for " + app.id)
   }
+  let gate_res = check_app_tester_gates(app, t)
+  match gate_res {
+    Ok(()) => ()
+    Err(e) => {
+      wr.close()
+      t.dispose(keep_glyph_atlas=true)
+      let _ = fs::remove_file(w, tmp_path)
+      let _ = fs::remove_dir(w, tmp_dir)
+      return Err(e)
+    }
+  }
+  let last_png_bytes : Option[Bytes] = if !app.last_png.is_empty() {
+    match film_encode::encode_still_bytes(pw, ph, last_rgba.v, film_encode::EncodeProfile::Png) {
+      Ok(b) => Some(b)
+      Err(e) => {
+        wr.close()
+        t.dispose(keep_glyph_atlas=true)
+        let _ = fs::remove_file(w, tmp_path)
+        let _ = fs::remove_dir(w, tmp_dir)
+        return Err("failed to encode last_png: " + e)
+      }
+    }
+  } else {
+    None
+  }
+  let clip_text = if !app.copied.is_empty() { t.clipboard() } else { "" }
   let enc_name = wr.choice.encoder
   match wr.finish() {
     Ok(()) => ()
@@ -1291,9 +1410,11 @@ pub fn run_app_film(
       return Err("failed to rename temp video to " + out_path)
     }
   }
+  let written_files : Array[String] = [out_path]
+  write_app_side_outputs(w, app, last_png_bytes, clip_text, written_files)?
   Ok(RenderReport::{
     out_path,
-    written_files: [out_path],
+    written_files,
     width: pw,
     height: ph,
     frames_total: written.v,
@@ -1348,6 +1469,7 @@ pub fn run_app_stills(
     }
     final_outputs.push(out_file)
   }
+  append_app_side_outputs(app, final_outputs)
   film_encode::check_no_path_collisions(w, protected_inputs, final_outputs)?
   if max_req >= max_frames {
     return Err("requested frame " + max_req.to_string() + " exceeds max_frames=" + max_frames.to_string())
@@ -1448,8 +1570,21 @@ pub fn run_app_stills(
       return Err("failed to reach app frame(s) " + missing)
     }
   }
+  match check_app_tester_gates(app, t) {
+    Ok(()) => ()
+    Err(e) => {
+      t.dispose(keep_glyph_atlas=true)
+      return Err(e)
+    }
+  }
+  let clip_text = if !app.copied.is_empty() { t.clipboard() } else { "" }
   t.dispose(keep_glyph_atlas=true)
 
+  let last_png_bytes : Option[Bytes] = if !app.last_png.is_empty() {
+    Some(film_encode::encode_still_bytes(pw, ph, last_rgba.v, film_encode::EncodeProfile::Png)?)
+  } else {
+    None
+  }
   let written : Array[String] = []
   for idx in 0..<req_frames.length() {
     let sf = req_frames[idx]
@@ -1471,6 +1606,7 @@ pub fn run_app_stills(
       Err(_) => return Err("failed to write app still: " + out_file)
     }
   }
+  write_app_side_outputs(w, app, last_png_bytes, clip_text, written)?
   Ok(RenderReport::{
     out_path: written[0],
     written_files: written,
