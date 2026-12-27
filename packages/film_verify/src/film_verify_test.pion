@@ -228,6 +228,40 @@ test "verify red/green catches OOB, zero-size, low contrast, overlap, and bad sp
   let al_rep = verify_film(alpha_low_c, params, sample_frames=[0])
   assert(!al_rep.ok && has_issue_code(al_rep, "contrast_aa"), "expected translucent src_over contrast_aa failure")
 
+  // Red 8 (P1-3): Blurred translucent box extending off-canvas must STILL fail out_of_bounds.
+  let blur_oob = make_base_spec("blur_oob", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(-50.0, 20.0).size(80.0, 40.0).bg(0x2563EB7FL).blur_is(1.0)
+    })
+  })
+  let bo_rep = verify_film(blur_oob, params, sample_frames=[0])
+  assert(!bo_rep.ok && has_issue_code(bo_rep, "out_of_bounds"), "blurred translucent OOB rect must fail out_of_bounds")
+
+  // Red 9 (P1-3): Overlapping single-char wide glyphs ('W' and 'M' at size=20, x=40/46) must fail text_overlap.
+  let wm_ov = make_base_spec("wm_ov", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.box(fn(a : view::View) {
+      let _ = a.over_xy(40.0, 40.0).label("W", size=20.0, color=0xFFFFFFFFL, weight=600)
+    })
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(46.0, 40.0).label("M", size=20.0, color=0xFFFFFFFFL, weight=600)
+    })
+  })
+  let wm_rep = verify_film(wm_ov, params, sample_frames=[0])
+  assert(!wm_rep.ok && has_issue_code(wm_rep, "text_overlap"), "overlapping 'W'/'M' at size=20 x=40/46 must fail text_overlap")
+
+  // P1-2: required_glyphs must either verify via native glyph backend (passing 'A0→', rejecting U+E000)
+  // or emit explicit warning 'required_glyphs_unchecked' (never silently pass with 0 issues).
+  let req_good = film_host::FilmSpec::{ ..good, required_glyphs: "A0→" }
+  let rg_rep = verify_film(req_good, params, sample_frames=[0])
+  let req_bad = film_host::FilmSpec::{ ..good, required_glyphs: "\u{E000}" }
+  let rb_rep = verify_film(req_bad, params, sample_frames=[0])
+  if has_issue_code(rg_rep, "required_glyphs_unchecked") {
+    assert(has_issue_code(rb_rep, "required_glyphs_unchecked"), "missing backend must warn consistently")
+  } else {
+    assert(rg_rep.ok && rg_rep.issues.length() == 0, "expected native glyph check pass for 'A0→': " + rg_rep.format_text())
+    assert(!rb_rep.ok && has_issue_code(rb_rep, "font_setup"), "expected native glyph check failure for U+E000: " + rb_rep.format_text())
+  }
+
   // Red 8: Two identical overlapping 80x40 sibling cards at same parent/depth MUST fail card_overlap.
   let twin_cards = make_base_spec("twin_cards", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
     let _ = root.box(fn(a : view::View) {

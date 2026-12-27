@@ -451,15 +451,49 @@ fn rel_luminance_rgba(rgba : Int64) -> Double {
   0.0722 * film_core::srgb_to_linear(b.to_double() / 255.0)
 }
 
-fn contrast_ink_on_accent(bg : Int64) -> Int64 {
-  let lb = rel_luminance_rgba(bg)
-  let lw = 1.0
-  let ld = rel_luminance_rgba(0x0F172AFFL)
-  let cr_w = (lw + 0.05) / (lb + 0.05)
-  let hi_d = if lb > ld { lb } else { ld }
-  let lo_d = if lb > ld { ld } else { lb }
-  let cr_d = (hi_d + 0.05) / (lo_d + 0.05)
-  if cr_d >= cr_w { 0x0F172AFFL } else { 0xFFFFFFFFL }
+fn src_over_rgba_opaque(fg : Int64, bg : Int64) -> Int64 {
+  let (fr, fg_g, fb, fa) = film_core::unpack_rgba8(fg)
+  let a = fa.to_double() / 255.0
+  if a >= 0.999999 {
+    return fg | 0xFFL
+  }
+  if a <= 0.0 {
+    return bg | 0xFFL
+  }
+  let (br, bg_g, bb, _) = film_core::unpack_rgba8(bg)
+  let inv = 1.0 - a
+  film_core::pack_rgba8(
+    (fr.to_double() * a + br.to_double() * inv + 0.5).to_int(),
+    (fg_g.to_double() * a + bg_g.to_double() * inv + 0.5).to_int(),
+    (fb.to_double() * a + bb.to_double() * inv + 0.5).to_int(),
+    255,
+  )
+}
+
+fn wcag_ratio_rgba(a : Int64, b : Int64) -> Double {
+  let la = rel_luminance_rgba(a)
+  let lb = rel_luminance_rgba(b)
+  let hi = if la > lb { la } else { lb }
+  let lo = if la > lb { lb } else { la }
+  (hi + 0.05) / (lo + 0.05)
+}
+
+fn contrast_ink_on_accent(accent : Int64, backdrop : Int64) -> Int64 {
+  let eff_bg = src_over_rgba_opaque(accent, backdrop)
+  let cr_slate = wcag_ratio_rgba(0x0F172AFFL, eff_bg)
+  let cr_white = wcag_ratio_rgba(0xFFFFFFFFL, eff_bg)
+  let cr_black = wcag_ratio_rgba(0x000000FFL, eff_bg)
+  if cr_white >= 4.5 && cr_white >= cr_slate {
+    0xFFFFFFFFL
+  } else if cr_slate >= 4.5 {
+    0x0F172AFFL
+  } else if cr_white >= cr_slate && cr_white >= cr_black {
+    0xFFFFFFFFL
+  } else if cr_slate >= cr_black {
+    0x0F172AFFL
+  } else {
+    0x000000FFL
+  }
 }
 
 /// Numbered callout annotation badge with optional leader line pointing at `(target_x, target_y)`.
@@ -509,7 +543,7 @@ pub fn callout_badge_view(
         let _ = num.size(15.0, 15.0).r(7.5).bg(accent)
           .as_row().align_items(view::Along::Middle).justify(view::Lies::Middle)
         let _ = num.box(fn(nt) {
-          let _ = nt.label(number, size=7.2, color=contrast_ink_on_accent(accent), weight=700)
+          let _ = nt.label(number, size=7.2, color=contrast_ink_on_accent(accent, pill_bg), weight=700)
         })
       })
       let _ = pill.box(fn(tx) {
@@ -652,7 +686,7 @@ pub fn try_loupe_lens_view(
           .align_items(view::Along::Middle)
           .justify(view::Lies::Middle)
         let _ = chip.box(fn(t) {
-          let _ = t.label(zoom_label, size=7.2, color=contrast_ink_on_accent(accent), weight=700)
+          let _ = t.label(zoom_label, size=7.2, color=contrast_ink_on_accent(accent, lens_bg), weight=700)
         })
       })
     }
