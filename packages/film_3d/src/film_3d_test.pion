@@ -1,0 +1,1032 @@
+// Unit tests for `film_3d`: determinism across out-of-order timestamps, premultiplied
+// transparent background compositing, `project_to_2d` positive/negative controls,
+// procedural studio softbox IBL + AgX metallic reflection contrast, `chisel_to_glb` /
+// `chisel_to_scene` / `load_glb_bytes` / OBJ / STL loaders, `StudioPost` (Bloom + OutputPass),
+// and deterministic `seek_clip_at` animation seeking.
+
+import "film_core"
+import "hostapi"
+import "threep"
+import "ui"
+import "view"
+
+fn px_at(buf : Bytes, w : Int, x : Int, y : Int) -> (Int, Int, Int, Int) {
+  let i = (y * w + x) * 4
+  (
+    buf[i].to_int() & 0xFF,
+    buf[i + 1].to_int() & 0xFF,
+    buf[i + 2].to_int() & 0xFF,
+    buf[i + 3].to_int() & 0xFF,
+  )
+}
+
+fn bytes_equal(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  let n = a.length()
+  while i < n {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn avg_luma_region(buf : Bytes, w : Int, x0 : Int, y0 : Int, x1 : Int, y1 : Int) -> Double {
+  let mut sum = 0.0
+  let mut count = 0.0
+  let mut y = y0
+  while y < y1 {
+    let mut x = x0
+    while x < x1 {
+      let (r, g, b, _) = px_at(buf, w, x, y)
+      sum = sum + 0.2126 * r.to_double() + 0.7152 * g.to_double() + 0.0722 * b.to_double()
+      count = count + 1.0
+      x = x + 1
+    }
+    y = y + 1
+  }
+  if count <= 0.0 { 0.0 } else { sum / count }
+}
+
+fn count_opaque_pixels(buf : Bytes) -> Int {
+  let mut count = 0
+  let mut i = 3
+  let n = buf.length()
+  while i < n {
+    if (buf[i].to_int() & 0xFF) == 255 {
+      count = count + 1
+    }
+    i = i + 4
+  }
+  count
+}
+
+fn count_nonzero_rgb(buf : Bytes) -> Int {
+  let mut count = 0
+  let mut i = 0
+  let n = buf.length()
+  while i + 3 < n {
+    if (buf[i].to_int() & 0xFF) > 0 || (buf[i + 1].to_int() & 0xFF) > 0 || (buf[i + 2].to_int() & 0xFF) > 0 {
+      count = count + 1
+    }
+    i = i + 4
+  }
+  count
+}
+
+fn make_determinism_scene() -> (threep::Object3D, threep::Object3D, threep::Object3D) {
+  let scene = threep::Scene::new()
+  let _ = add_studio_lights(scene, preset=StudioIblPreset::DarkKeynote, shadow_map_size=512, shadow_extent=3.0)
+  let _ = add_shadow_floor(scene, radius=6.0, y=-0.8)
+  let geo = threep::BoxGeometry::new(width=1.0, height=0.7, depth=1.0)
+  let mat = threep::MeshStandardMaterial::new(color=0x38BDF8, metalness=0.82, roughness=0.22)
+  let cube = threep::Mesh::new(geo, mat)
+  cube.cast_shadow = true
+  cube.receive_shadow = true
+  scene.add(cube)
+  let cam = CameraRig3D::orbit_at(threep::Vector3::new(0.0, 0.0, 0.0), 3.4, 0.55, 0.35, fov=36.0, aspect=1.0).to_camera()
+  (scene, cam, cube)
+}
+
+test "Studio3D out-of-order timestamp renders are byte-identical" {
+  let studio = match Studio3D::new(96, 96, antialias=true, clear_color=0x090D14, clear_alpha=1.0) {
+    Ok(s) => s
+    Err(e) => { assert(false, "Studio3D::new failed: " + e); return }
+  }
+  let (scene, cam, cube) = make_determinism_scene()
+  match studio.install_ibl(scene, preset=StudioIblPreset::DarkKeynote, intensity=1.0, width=64, height=32) {
+    Ok(()) => ()
+    Err(e) => { studio.dispose(); assert(false, "install_ibl failed: " + e); return }
+  }
+
+  let apply_at = fn(t_ns : Int64) {
+    let t = film_core::sec_of_ns(t_ns)
+    cube.set_rotation_xyz(0.2 * t, 1.15 * t, 0.0)
+    cube.set_position(0.0, 0.15 * (t * 2.0).sin(), 0.0)
+    let pose = CameraRig3D::turntable(threep::Vector3::new(0.0, 0.0, 0.0), 3.4, 0.38, 0.4, 0.9, t_ns, fov=36.0, aspect=1.0)
+    apply_camera_pose(cam, pose)
+  }
+
+  let t_half = film_core::ns_of_sec(0.5)
+  let t_late = film_core::ns_of_sec(2.5)
+
+  // Sequential pass: 0.5s -> 2.5s
+  apply_at(t_half)
+  let seq_half = match studio.render_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  apply_at(t_late)
+  let _ = match studio.render_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+
+  // Out-of-order jump back: 2.5s -> 0.5s
+  apply_at(t_late)
+  let jump_late = match studio.render_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  apply_at(t_half)
+  let jump_half = match studio.render_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+
+  assert(count_nonzero_rgb(seq_half) > 500, "expected rendered geometry pixels")
+  assert(!bytes_equal(seq_half, jump_late), "t=0.5s and t=2.5s frames must differ")
+  assert(bytes_equal(seq_half, jump_half), "same t_ns rendered out of order must be byte-identical")
+  studio.dispose()
+}
+
+test "Studio3D clear_alpha=0.0 produces clean transparent corners, opaque center, and premultiplied upload" {
+  let upload_count = [0]
+  let uploaded_buf : Array[Bytes] = [Bytes::new(0)]
+
+  let studio = match Studio3D::new(96, 96, antialias=true, clear_color=0x000000, clear_alpha=0.0) {
+    Ok(s) => s
+    Err(e) => { assert(false, "Studio3D::new failed: " + e); return }
+  }
+  let scene = threep::Scene::new()
+  let _ = add_studio_lights(scene, preset=StudioIblPreset::NeutralProduct, shadow_map_size=256, shadow_extent=2.0)
+  let sphere = threep::Mesh::new(
+    threep::SphereGeometry::new(radius=0.72, width_segments=24, height_segments=16),
+    threep::MeshStandardMaterial::new(color=0xF97316, metalness=0.2, roughness=0.4),
+  )
+  scene.add(sphere)
+  let cam = CameraRig3D::orbit_at(threep::Vector3::new(0.0, 0.0, 0.0), 3.6, 0.0, 0.0, fov=40.0, aspect=1.0).to_camera()
+
+  let raw = match studio.render_straight_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  let (cr, cg, cb, ca) = px_at(raw, 96, 0, 0)
+  assert(cr == 0 && cg == 0 && cb == 0 && ca == 0, "corner pixel must be (0,0,0,0), got (" + cr.to_string() + "," + cg.to_string() + "," + cb.to_string() + "," + ca.to_string() + ")")
+  let (_, _, _, ma) = px_at(raw, 96, 48, 48)
+  assert(ma == 255, "sphere center alpha must be 255, got " + ma.to_string())
+
+  // Verify semi-transparent premultiplication & unpremultiplication math directly
+  let semi = Bytes::new(8)
+  semi[0] = b'\xff'; semi[1] = b'\x80'; semi[2] = b'\x40'; semi[3] = b'\x80'
+  semi[4] = b'\xff'; semi[5] = b'\xff'; semi[6] = b'\xff'; semi[7] = b'\x00'
+  let pm = premultiply_rgba(semi)
+  assert((pm[0].to_int() & 0xFF) == 128 && (pm[1].to_int() & 0xFF) == 64 && (pm[2].to_int() & 0xFF) == 32 && (pm[3].to_int() & 0xFF) == 128)
+  assert((pm[4].to_int() & 0xFF) == 0 && (pm[5].to_int() & 0xFF) == 0 && (pm[6].to_int() & 0xFF) == 0 && (pm[7].to_int() & 0xFF) == 0)
+  let upm = unpremultiply_rgba(pm)
+  assert(((upm[0].to_int() & 0xFF) - 255).abs() <= 2 && ((upm[1].to_int() & 0xFF) - 128).abs() <= 2 && ((upm[2].to_int() & 0xFF) - 64).abs() <= 2 && (upm[3].to_int() & 0xFF) == 128)
+  assert((upm[4].to_int() & 0xFF) == 0 && (upm[5].to_int() & 0xFF) == 0 && (upm[6].to_int() & 0xFF) == 0 && (upm[7].to_int() & 0xFF) == 0)
+
+  // Verify mounting via `mount_3d_viewport` uploads premultiplied pixels to Invar `ShaderTarget`
+  // (in production `film_host` installs native hooks before `Studio3D::new`).
+  let st2_holder : Array[Option[Studio3D]] = [None]
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      hostapi::set_layer_upload_hook(fn(_lid : Int, _w : Int, _h : Int, rgba : Bytes) -> Bool {
+        upload_count[0] = upload_count[0] + 1
+        uploaded_buf[0] = rgba
+        true
+      })
+      let st2 = match Studio3D::new(96, 96, antialias=true, clear_color=0x000000, clear_alpha=0.0) {
+        Ok(s) => s
+        Err(e) => { assert(false, "Studio3D::new inside Tester failed: " + e); return }
+      }
+      st2_holder[0] = Some(st2)
+      match mount_3d_viewport(root, st2, scene, cam, 96.0, 96.0, 0L, fn(_s, _c, _t) {}) {
+        Ok(_) => ()
+        Err(e) => assert(false, "mount_3d_viewport failed: " + e)
+      }
+    },
+    w=96.0,
+    h=96.0,
+  )
+  t.frame()
+  match st2_holder[0] {
+    Some(s) => s.dispose()
+    None => ()
+  }
+  assert(upload_count[0] >= 1, "expected ShaderTarget upload hook to fire")
+  let up = uploaded_buf[0]
+  assert(up.length() == 96 * 96 * 4)
+  let (ur, ug, ub, ua) = px_at(up, 96, 0, 0)
+  assert(ur == 0 && ug == 0 && ub == 0 && ua == 0, "uploaded transparent corner must stay zeroed")
+  let (_, _, _, uma) = px_at(up, 96, 48, 48)
+  assert(uma == 255, "uploaded sphere center alpha must stay 255")
+  // Every uploaded pixel must satisfy premultiplied invariant: r,g,b <= a
+  let mut i = 0
+  while i + 3 < up.length() {
+    let a = up[i + 3].to_int() & 0xFF
+    assert((up[i].to_int() & 0xFF) <= a && (up[i + 1].to_int() & 0xFF) <= a && (up[i + 2].to_int() & 0xFF) <= a)
+    i = i + 4
+  }
+  studio.dispose()
+}
+
+test "project_to_2d positive center, negative behind camera, and front off-edge" {
+  let pose = CameraRig3D::orbit_at(threep::Vector3::new(0.0, 0.0, 0.0), 5.0, 0.0, 0.0, fov=45.0, aspect=16.0 / 9.0, near=0.1, far=100.0)
+  let cam = pose.to_camera()
+
+  // Center point (0,0,0) projects to (w/2, h/2)
+  match project_to_2d(cam, threep::Vector3::new(0.0, 0.0, 0.0), 1280.0, 720.0) {
+    Some(p) => {
+      assert(p.visible, "center point must be visible")
+      assert((p.x - 640.0).abs() < 0.01, "expected x=640, got " + p.x.to_string())
+      assert((p.y - 360.0).abs() < 0.01, "expected y=360, got " + p.y.to_string())
+    }
+    None => assert(false, "center point must project to Some")
+  }
+
+  // Point behind camera (+Z > camera.z = 5.0) must return None
+  assert(project_to_2d(cam, threep::Vector3::new(0.0, 0.0, 8.0), 1280.0, 720.0).is_none(), "behind-camera point must return None")
+
+  // Point far to the right in front of camera returns Some with visible == false
+  match project_to_2d(cam, threep::Vector3::new(20.0, 0.0, 0.0), 1280.0, 720.0) {
+    Some(p) => {
+      assert(!p.visible, "off-edge point must report visible=false")
+      assert(p.x > 1280.0, "off-right point must have x > viewport_w")
+    }
+    None => assert(false, "in-front off-edge point should return Some(visible=false)")
+  }
+
+  // Invalid viewport or non-camera Object3D returns None
+  assert(project_to_2d(cam, threep::Vector3::new(0.0, 0.0, 0.0), 0.0, 720.0).is_none())
+  let empty = threep::Object3D::new()
+  assert(project_to_2d(empty, threep::Vector3::new(0.0, 0.0, 0.0), 1280.0, 720.0).is_none())
+}
+
+test "Studio IBL + AgX dramatically illuminates pure metallic sphere versus no IBL" {
+  let studio = match Studio3D::new(96, 96, antialias=true, clear_color=0x000000, clear_alpha=1.0) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  let scene = threep::Scene::new()
+  let sphere = threep::Mesh::new(
+    threep::SphereGeometry::new(radius=0.95, width_segments=32, height_segments=24),
+    threep::MeshStandardMaterial::new(color=0xE2E8F0, metalness=1.0, roughness=0.18),
+  )
+  scene.add(sphere)
+  let cam = CameraRig3D::orbit_at(threep::Vector3::new(0.0, 0.0, 0.0), 3.0, 0.0, 0.0, fov=40.0, aspect=1.0).to_camera()
+
+  // No lights, no IBL -> pure metal sphere is essentially black
+  let dark_px = match studio.render_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  let dark_luma = avg_luma_region(dark_px, 96, 28, 28, 68, 68)
+
+  // Install built-in procedural softbox IBL (still zero analytical lights!)
+  match studio.install_ibl(scene, preset=StudioIblPreset::DarkKeynote, intensity=1.1, width=128, height=64) {
+    Ok(()) => ()
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  let lit_px = match studio.render_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  let lit_luma = avg_luma_region(lit_px, 96, 28, 28, 68, 68)
+
+  assert(dark_luma < 2.0, "pure metallic sphere without IBL/lights must stay dark, got " + dark_luma.to_string())
+  assert(lit_luma > 35.0, "pure metallic sphere with studio softbox IBL must catch clear highlights, got " + lit_luma.to_string())
+  studio.dispose()
+}
+
+test "chisel_to_glb produces valid watertight GLB loaded cleanly by load_glb_bytes and Studio3D" {
+  let dsl_src =
+    "chassis = box(2.0, 2.0, 0.5) | bevel(all, 0.06) | mat(\"alu\", color=(0.58, 0.64, 0.72), metallic=0.9, roughness=0.28)\n" +
+    "die = box(0.8, 0.8, 0.22) | bevel(all, 0.03) | move(0.0, 0.0, 0.36) | mat(\"core\", color=(0.22, 0.74, 0.97), metallic=0.1, roughness=0.2, emissive=(0.06, 0.65, 0.91))\n" +
+    "clearance(chassis, die)\n"
+  let summary = match chisel_inspect_and_glb(dsl_src) {
+    Ok(s) => s
+    Err(e) => { assert(false, "chisel_inspect_and_glb failed: " + e); return }
+  }
+  assert(summary.part_count == 2, "expected 2 Chisel parts")
+  assert(summary.total_triangles > 20, "expected chamfered triangles")
+  assert(summary.all_watertight, "expected watertight Chisel solids")
+  assert(summary.glb_bytes.length() > 100)
+  // GLB magic bytes: 'g','l','T','F' (0x46546C67 LE)
+  assert(
+    summary.glb_bytes[0] == b'\x67' &&
+    summary.glb_bytes[1] == b'\x6c' &&
+    summary.glb_bytes[2] == b'\x54' &&
+    summary.glb_bytes[3] == b'\x46',
+    "invalid GLB magic header",
+  )
+
+  let gltf = match load_glb_bytes(summary.glb_bytes) {
+    Ok(g) => g
+    Err(e) => { assert(false, "load_glb_bytes failed: " + e); return }
+  }
+  assert(gltf.scene.get_object_by_name("chassis").is_some(), "expected named 'chassis' node")
+  assert(gltf.scene.get_object_by_name("die").is_some(), "expected named 'die' node")
+
+  let studio = match Studio3D::new(96, 96, antialias=true, clear_color=0x090D14, clear_alpha=1.0) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  let scene = threep::Scene::new()
+  let _ = add_studio_lights(scene, preset=StudioIblPreset::DarkKeynote, shadow_map_size=512, shadow_extent=3.0)
+  let _ = studio.install_ibl(scene, preset=StudioIblPreset::DarkKeynote, intensity=1.0, width=64, height=32)
+  scene.add(gltf.scene)
+  let cam = CameraRig3D::orbit_at(threep::Vector3::new(0.0, 0.0, 0.0), 4.0, 0.65, 0.55, fov=36.0, aspect=1.0).to_camera()
+  let px = match studio.render_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  assert(count_opaque_pixels(px) == 96 * 96)
+  assert(avg_luma_region(px, 96, 24, 24, 72, 72) > 20.0, "expected lit Chisel GLB assembly pixels")
+  studio.dispose()
+}
+
+test "load_obj_bytes and load_stl_bytes parse minimal geometry" {
+  let obj =
+    "v 0 0 0\n" +
+    "v 1 0 0\n" +
+    "v 0 1 0\n" +
+    "f 1 2 3\n"
+  match load_obj_bytes(obj.to_bytes()) {
+    Ok(grp) => assert(grp.children.length() >= 1, "OBJ loader should yield at least 1 mesh child")
+    Err(e) => assert(false, "load_obj_bytes failed: " + e)
+  }
+
+  let stl =
+    "solid tri\n" +
+    "  facet normal 0 0 1\n" +
+    "    outer loop\n" +
+    "      vertex 0 0 0\n" +
+    "      vertex 1 0 0\n" +
+    "      vertex 0 1 0\n" +
+    "    endloop\n" +
+    "  endfacet\n" +
+    "endsolid tri\n"
+  match load_stl_bytes(stl.to_bytes()) {
+    Ok(geo) => assert(geo.get_attribute("position").is_some(), "STL loader must populate position attribute")
+    Err(e) => assert(false, "load_stl_bytes failed: " + e)
+  }
+}
+
+test "StudioPost Bloom + OutputPass renders emissive halo cleanly" {
+  let studio = match Studio3D::new(96, 96, antialias=true, clear_color=0x05070C, clear_alpha=1.0) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  let scene = threep::Scene::new()
+  let mat = threep::MeshStandardMaterial::new(
+    color=0x111827,
+    emissive=0x38BDF8,
+    emissive_intensity=3.5,
+    metalness=0.1,
+    roughness=0.25,
+  )
+  let cube = threep::Mesh::new(threep::BoxGeometry::new(width=0.6, height=0.6, depth=0.6), mat)
+  scene.add(cube)
+  let cam = CameraRig3D::orbit_at(threep::Vector3::new(0.0, 0.0, 0.0), 3.6, 0.0, 0.0, fov=40.0, aspect=1.0).to_camera()
+
+  // Compare baseline without bloom vs StudioPost with bloom
+  let base_px = match studio.render_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  let post = match StudioPost::new(studio.renderer, scene, cam, enable_bloom=true, bloom_strength=0.45, bloom_radius=0.5, bloom_threshold=0.6) {
+    Ok(p) => p
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  studio.set_post(Some(post))
+  let bloom_px = match studio.render_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  // Check halo ring just outside the projected cube center: bloom should lift surrounding luma
+  let base_ring = avg_luma_region(base_px, 96, 62, 44, 70, 52)
+  let bloom_ring = avg_luma_region(bloom_px, 96, 62, 44, 70, 52)
+  assert(bloom_ring > base_ring + 3.0, "expected StudioPost bloom halo lift (base=" + base_ring.to_string() + ", bloom=" + bloom_ring.to_string() + ")")
+  studio.dispose()
+}
+
+test "seek_clip_at seeks AnimationMixer deterministically out of order" {
+  let node = threep::Object3D::new()
+  node.name = "mover"
+  let times = [0.0, 1.0, 2.0]
+  let vals = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 3.0, 0.0, 0.0]
+  let track = match threep::VectorKeyframeTrack::new("mover.position", times, vals) {
+    Ok(t) => t
+    Err(e) => { assert(false, "VectorKeyframeTrack::new failed: " + e); return }
+  }
+  let clip = threep::AnimationClip::new("slide", duration=2.0, [track])
+  let mixer = threep::AnimationMixer::new(node)
+  let action = mixer.clip_action(clip)
+
+  seek_clip_at(mixer, action, film_core::ns_of_sec(1.0))
+  let x1_seq = node.position.x
+  seek_clip_at(mixer, action, film_core::ns_of_sec(1.5))
+  let x15 = node.position.x
+  seek_clip_at(mixer, action, film_core::ns_of_sec(1.0))
+  let x1_back = node.position.x
+
+  assert((x1_seq - 1.0).abs() < 1.0e-4, "expected x=1.0 at t=1.0s, got " + x1_seq.to_string())
+  assert((x15 - 2.0).abs() < 1.0e-4, "expected x=2.0 at t=1.5s, got " + x15.to_string())
+  assert((x1_back - x1_seq).abs() < 1.0e-6, "out-of-order seek_clip_at drifted")
+
+  // Verify LoopOnce + clamp_when_finished clamps deterministically at the final keyframe.
+  action.loop = threep::LoopMode::LoopOnce
+  action.repetitions = 1.0
+  action.clamp_when_finished = true
+  seek_clip_at(mixer, action, film_core::ns_of_sec(2.5))
+  let x_clamped = node.position.x
+  seek_clip_at(mixer, action, film_core::ns_of_sec(0.5))
+  let x_mid = node.position.x
+  seek_clip_at(mixer, action, film_core::ns_of_sec(2.5))
+  let x_clamped_again = node.position.x
+  assert((x_clamped - 3.0).abs() < 1.0e-4, "expected clamped x=3.0 at t=2.5s, got " + x_clamped.to_string())
+  assert((x_mid - 0.5).abs() < 1.0e-4, "expected x=0.5 at t=0.5s, got " + x_mid.to_string())
+  assert((x_clamped_again - x_clamped).abs() < 1.0e-6, "LoopOnce seek_clip_at drifted")
+}
+
+fn near_i(actual : Int, expected : Int, tol : Int) -> Bool {
+  (actual - expected).abs() <= tol
+}
+
+fn count_partial_alpha(buf : Bytes) -> Int {
+  let mut count = 0
+  let mut i = 3
+  let n = buf.length()
+  while i < n {
+    let a = buf[i].to_int() & 0xFF
+    if a > 0 && a < 255 {
+      count = count + 1
+    }
+    i = i + 4
+  }
+  count
+}
+
+test "Studio3D preserves exact 50% red alpha without double premultiply across direct, ShaderTarget, OutputPass, and Bloom" {
+  let w = 128
+  let h = 64
+  let studio = match Studio3D::new(
+    w,
+    h,
+    antialias=true,
+    tone_mapping=threep::ToneMapping::NoToneMapping,
+    exposure=1.0,
+    shadow_map_enabled=false,
+    clear_color=0xFF0000,
+    clear_alpha=0.5,
+  ) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  let empty_scene = threep::Scene::new()
+  let cam = CameraRig3D::orbit_at(threep::Vector3::new(0.0, 0.0, 0.0), 4.0, 0.0, 0.0, fov=45.0, aspect=2.0).to_camera()
+
+  // 1. Direct path: premul (128,0,0,128), straight (255,0,0,128)
+  let premul = match studio.render_rgba(empty_scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  let (pr, pg, pb, pa) = px_at(premul, w, w / 2, h / 2)
+  assert(near_i(pr, 128, 2) && near_i(pg, 0, 2) && near_i(pb, 0, 2) && near_i(pa, 128, 2), "direct premul 50% red mismatch: (" + pr.to_string() + "," + pg.to_string() + "," + pb.to_string() + "," + pa.to_string() + ")")
+
+  let straight = match studio.render_straight_rgba(empty_scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  let (sr, sg, sb, sa) = px_at(straight, w, w / 2, h / 2)
+  assert(near_i(sr, 255, 2) && near_i(sg, 0, 2) && near_i(sb, 0, 2) && near_i(sa, 128, 2), "direct straight 50% red mismatch: (" + sr.to_string() + "," + sg.to_string() + "," + sb.to_string() + "," + sa.to_string() + ")")
+
+  // 2. ShaderTarget upload receives premultiplied (128,0,0,128) directly
+  let uploaded : Array[Bytes] = [Bytes::new(0)]
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      hostapi::set_layer_upload_hook(fn(_lid : Int, _uw : Int, _uh : Int, rgba : Bytes) -> Bool {
+        uploaded[0] = rgba
+        true
+      })
+      match mount_3d_viewport(root, studio, empty_scene, cam, w.to_double(), h.to_double(), 0L, fn(_s, _c, _ts) {}) {
+        Ok(_) => ()
+        Err(e) => assert(false, "mount_3d_viewport failed: " + e)
+      }
+    },
+    w=w.to_double(),
+    h=h.to_double(),
+  )
+  t.frame()
+  let (ur, ug, ub, ua) = px_at(uploaded[0], w, w / 2, h / 2)
+  assert(near_i(ur, 128, 2) && near_i(ug, 0, 2) && near_i(ub, 0, 2) && near_i(ua, 128, 2), "ShaderTarget upload 50% red mismatch: (" + ur.to_string() + "," + ug.to_string() + "," + ub.to_string() + "," + ua.to_string() + ")")
+  t.dispose()
+
+  // 3. Cross-Tester recovery: old ShaderTarget is retired after Tester::dispose, next Tester recovers cleanly!
+  assert(!studio.target.is_alive(), "expected Tester::dispose to retire ShaderTarget")
+  let upload2 = [0]
+  let t2 = ui::Tester::tree(
+    fn(root : view::View) {
+      hostapi::set_layer_upload_hook(fn(_lid : Int, _uw : Int, _uh : Int, _rgba : Bytes) -> Bool {
+        upload2[0] = upload2[0] + 1
+        true
+      })
+      match mount_3d_viewport(root, studio, empty_scene, cam, w.to_double(), h.to_double(), 0L, fn(_s, _c, _ts) {}) {
+        Ok(_) => ()
+        Err(e) => assert(false, "cross-Tester mount_3d_viewport failed: " + e)
+      }
+    },
+    w=w.to_double(),
+    h=h.to_double(),
+  )
+  t2.frame()
+  t2.dispose()
+  assert(upload2[0] >= 1, "expected second Tester upload to succeed after target recovery")
+
+  // 4. StudioPost with OutputPass (bloom off, samples=4) keeps exact 50% red alpha
+  let post_nobloom = match StudioPost::new(studio.renderer, empty_scene, cam, enable_bloom=false, samples=4) {
+    Ok(p) => p
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  studio.set_post(Some(post_nobloom))
+  // Idempotent set_post(Some(same_post)) must NOT dispose post_nobloom!
+  studio.set_post(Some(post_nobloom))
+  let post_pm = match studio.render_rgba(empty_scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, "idempotent set_post render failed: " + e); return }
+  }
+  let (opr, opg, opb, opa) = px_at(post_pm, w, w / 2, h / 2)
+  assert(near_i(opr, 128, 2) && near_i(opg, 0, 2) && near_i(opb, 0, 2) && near_i(opa, 128, 2), "OutputPass premul 50% red mismatch: (" + opr.to_string() + "," + opg.to_string() + "," + opb.to_string() + "," + opa.to_string() + ")")
+  let post_st = match studio.render_straight_rgba(empty_scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  let (osr, osg, osb, osa) = px_at(post_st, w, w / 2, h / 2)
+  assert(near_i(osr, 255, 2) && near_i(osg, 0, 2) && near_i(osb, 0, 2) && near_i(osa, 128, 2), "OutputPass straight 50% red mismatch: (" + osr.to_string() + "," + osg.to_string() + "," + osb.to_string() + "," + osa.to_string() + ")")
+
+  // 5. Rotated opaque red box over transparent black: partial-coverage MSAA edges stay > 0 and un-darkened!
+  let box_scene = threep::Scene::new()
+  let red_box = threep::Mesh::new(
+    threep::BoxGeometry::new(width=1.4, height=1.4, depth=1.4),
+    threep::MeshBasicMaterial::new(color=0xFF0000),
+  )
+  red_box.set_rotation_xyz(0.35, 0.55, 0.42)
+  box_scene.add(red_box)
+  studio.set_clear_color(0x000000, alpha=0.0)
+  studio.set_post(None)
+  let direct_box = match studio.render_rgba(box_scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  let direct_partial = count_partial_alpha(direct_box)
+  assert(direct_partial > 0, "expected MSAA partial-coverage edge pixels on direct render")
+  let mut idx = 0
+  while idx + 3 < direct_box.length() {
+    let r = direct_box[idx].to_int() & 0xFF
+    let a = direct_box[idx + 3].to_int() & 0xFF
+    if a > 8 && a < 245 {
+      assert(near_i(r, a, 3), "MSAA edge pixel double-premultiplied: r=" + r.to_string() + " a=" + a.to_string())
+    }
+    idx = idx + 4
+  }
+
+  let post_box_chain = match StudioPost::new(studio.renderer, box_scene, cam, enable_bloom=false, samples=4) {
+    Ok(p) => p
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  studio.set_post(Some(post_box_chain))
+  let post_box = match studio.render_rgba(box_scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  let post_partial = count_partial_alpha(post_box)
+  assert(post_partial > 0, "expected MSAA partial-coverage edge pixels with StudioPost samples=4")
+
+  // 6. Low-threshold bloom over transparent background must preserve premultiplied invariant (RGB <= A)
+  let bloom_post = match StudioPost::new(studio.renderer, box_scene, cam, enable_bloom=true, bloom_strength=0.6, bloom_radius=0.5, bloom_threshold=0.1, samples=4) {
+    Ok(p) => p
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  studio.set_post(Some(bloom_post))
+  let bloom_px = match studio.render_rgba(box_scene, cam) {
+    Ok(b) => b
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  let mut bi = 0
+  while bi + 3 < bloom_px.length() {
+    let r = bloom_px[bi].to_int() & 0xFF
+    let g = bloom_px[bi + 1].to_int() & 0xFF
+    let b = bloom_px[bi + 2].to_int() & 0xFF
+    let a = bloom_px[bi + 3].to_int() & 0xFF
+    assert(r <= a && g <= a && b <= a, "bloom pixel broke premultiplied invariant: (" + r.to_string() + "," + g.to_string() + "," + b.to_string() + "," + a.to_string() + ")")
+    bi = bi + 4
+  }
+  dispose_scene(box_scene)
+  dispose_scene(empty_scene)
+  studio.dispose()
+}
+
+test "project_to_2d handles near plane, parent transforms, non-finite overflow, and orthographic cameras" {
+  let cam = threep::PerspectiveCamera::new(fov=90.0, aspect=2.0, near=1.0, far=10.0)
+  // (0,0,-2) -> (100,50), (1,1,-2) -> (125,25)
+  match project_to_2d(cam, threep::Vector3::new(0.0, 0.0, -2.0), 200.0, 100.0) {
+    Some(p) => assert(p.visible && (p.x - 100.0).abs() < 0.01 && (p.y - 50.0).abs() < 0.01)
+    None => assert(false, "(0,0,-2) must project")
+  }
+  match project_to_2d(cam, threep::Vector3::new(1.0, 1.0, -2.0), 200.0, 100.0) {
+    Some(p) => assert(p.visible && (p.x - 125.0).abs() < 0.01 && (p.y - 25.0).abs() < 0.01)
+    None => assert(false, "(1,1,-2) must project")
+  }
+  // Exactly on near plane z = -1.0 -> Some(visible=true)
+  match project_to_2d(cam, threep::Vector3::new(0.0, 0.0, -1.0), 200.0, 100.0) {
+    Some(p) => assert(p.visible, "near plane z=-1 must be visible")
+    None => assert(false, "near plane z=-1 must return Some")
+  }
+  // Between eye plane and near plane z = -0.5 -> Some(visible=false)
+  match project_to_2d(cam, threep::Vector3::new(0.0, 0.0, -0.5), 200.0, 100.0) {
+    Some(p) => assert(!p.visible, "z=-0.5 inside near clip must be visible=false")
+    None => assert(false, "z=-0.5 in front of eye must return Some(visible=false)")
+  }
+  // Eye plane z = 0 and behind z = 1 -> None
+  assert(project_to_2d(cam, threep::Vector3::new(0.0, 0.0, 0.0), 200.0, 100.0).is_none())
+  assert(project_to_2d(cam, threep::Vector3::new(0.0, 0.0, 1.0), 200.0, 100.0).is_none())
+  // Non-finite pixel overflow -> None
+  assert(project_to_2d(cam, threep::Vector3::new(1.0e307, 0.0, -2.0), 200.0, 100.0).is_none())
+
+  // Parent transform must be picked up immediately without manual ancestor update
+  let parent = threep::Object3D::new()
+  let child_cam = threep::PerspectiveCamera::new(fov=90.0, aspect=2.0, near=1.0, far=10.0)
+  parent.add(child_cam)
+  parent.set_position(1.0, 0.0, 0.0)
+  match project_to_2d(child_cam, threep::Vector3::new(0.0, 0.0, -2.0), 200.0, 100.0) {
+    Some(p) => assert(p.visible && (p.x - 75.0).abs() < 0.01, "expected x=75 after parent translation, got " + p.x.to_string())
+    None => assert(false, "parented camera projection failed")
+  }
+  dispose_object3d(parent)
+
+  // Orthographic camera with negative near=-2.0 includes z=1.0 inside frustum
+  let ortho = threep::OrthographicCamera::new(left=-4.0, right=4.0, top=2.0, bottom=-2.0, near=-2.0, far=10.0)
+  match project_to_2d(ortho, threep::Vector3::new(0.0, 0.0, 1.0), 200.0, 100.0) {
+    Some(p) => assert(p.visible, "orthographic point inside [near=-2, far=10] must be visible")
+    None => assert(false, "orthographic point must return Some")
+  }
+  match project_to_2d(ortho, threep::Vector3::new(0.0, 0.0, 3.0), 200.0, 100.0) {
+    Some(p) => assert(!p.visible, "orthographic point outside near=-2 must be visible=false")
+    None => assert(false, "orthographic out-of-frustum point must return Some(visible=false)")
+  }
+}
+
+test "studio_ibl_texture rejects overflowing dimensions without panicking" {
+  assert(studio_ibl_texture(width=16777216, height=16).is_err())
+  assert(studio_ibl_texture(width=0, height=128).is_err())
+  assert(studio_ibl_texture(width=128, height=-1).is_err())
+  assert(studio_ibl_texture(width=64, height=32).is_ok())
+}
+
+test "dispose_scene recursively breaks parent-child cycles cleanly" {
+  for _i in 0..<25 {
+    let scene = threep::Scene::new()
+    let _ = add_studio_lights(scene, preset=StudioIblPreset::DarkKeynote, shadow_map_size=256, shadow_extent=2.0)
+    match chisel_to_scene("body = box(1.0, 2.0, 3.0)\n") {
+      Ok(asm) => scene.add(asm)
+      Err(e) => { dispose_scene(scene); assert(false, e); return }
+    }
+    dispose_scene(scene)
+    assert(scene.children.length() == 0, "dispose_scene must detach all children")
+  }
+}
+
+fn max_rgb_diff_pixels(a : Bytes, b : Bytes, tol : Int) -> Int {
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  let mut bad = 0
+  let mut i = 0
+  while i + 3 < n {
+    let dr = ((a[i].to_int() & 0xFF) - (b[i].to_int() & 0xFF)).abs()
+    let dg = ((a[i + 1].to_int() & 0xFF) - (b[i + 1].to_int() & 0xFF)).abs()
+    let db = ((a[i + 2].to_int() & 0xFF) - (b[i + 2].to_int() & 0xFF)).abs()
+    let da = ((a[i + 3].to_int() & 0xFF) - (b[i + 3].to_int() & 0xFF)).abs()
+    if dr > tol || dg > tol || db > tol || da > tol {
+      bad = bad + 1
+    }
+    i = i + 4
+  }
+  bad
+}
+
+test "StudioPost clears linear target without double sRGB across opaque, alpha=0.5, and AgX" {
+  let w = 128
+  let h = 64
+  let studio = match Studio3D::new(
+    w,
+    h,
+    antialias=false,
+    tone_mapping=threep::ToneMapping::NoToneMapping,
+    exposure=1.0,
+    shadow_map_enabled=false,
+    clear_color=0x8040BF,
+    clear_alpha=1.0,
+  ) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  let scene = threep::Scene::new()
+  let mat = threep::MeshBasicMaterial::new(color=0x8040BF)
+  let mesh = threep::Mesh::new(threep::BoxGeometry::new(width=1.2, height=1.2, depth=1.2), mat)
+  scene.add(mesh)
+  let cam = CameraRig3D::orbit_at(threep::Vector3::new(0.0, 0.0, 0.0), 4.0, 0.0, 0.0, fov=45.0, aspect=2.0).to_camera()
+
+  // 1. Opaque #8040BF box against #8040BF clear color (NoToneMapping, bloom off)
+  let direct_px = match studio.render_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { dispose_scene(scene); studio.dispose(); assert(false, e); return }
+  }
+  let (dbg_r, dbg_g, dbg_b, dbg_a) = px_at(direct_px, w, 4, 4)
+  let (dc_r, dc_g, dc_b, dc_a) = px_at(direct_px, w, w / 2, h / 2)
+  assert(near_i(dbg_r, 128, 1) && near_i(dbg_g, 64, 1) && near_i(dbg_b, 191, 1) && dbg_a == 255)
+  assert(near_i(dc_r, 128, 1) && near_i(dc_g, 64, 1) && near_i(dc_b, 191, 1) && dc_a == 255)
+
+  let post = match StudioPost::new(studio.renderer, scene, cam, enable_bloom=false, samples=0) {
+    Ok(p) => p
+    Err(e) => { dispose_scene(scene); studio.dispose(); assert(false, e); return }
+  }
+  studio.set_post(Some(post))
+  let post_px = match studio.render_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { dispose_scene(scene); studio.dispose(); assert(false, e); return }
+  }
+  let (pbg_r, pbg_g, pbg_b, pbg_a) = px_at(post_px, w, 4, 4)
+  let (pc_r, pc_g, pc_b, pc_a) = px_at(post_px, w, w / 2, h / 2)
+  assert(near_i(pbg_r, 128, 1) && near_i(pbg_g, 64, 1) && near_i(pbg_b, 191, 1) && pbg_a == 255, "StudioPost opaque bg double-encoded: (" + pbg_r.to_string() + "," + pbg_g.to_string() + "," + pbg_b.to_string() + "," + pbg_a.to_string() + ")")
+  assert(near_i(pc_r, 128, 1) && near_i(pc_g, 64, 1) && near_i(pc_b, 191, 1) && pc_a == 255, "StudioPost opaque center mismatch: (" + pc_r.to_string() + "," + pc_g.to_string() + "," + pc_b.to_string() + "," + pc_a.to_string() + ")")
+  let diff_bad = max_rgb_diff_pixels(direct_px, post_px, 0)
+  assert(diff_bad == 0, "expected 0 differing RGBA pixels between direct and StudioPost, got " + diff_bad.to_string())
+
+  // 2. Direct call to `post.render(scene, cam)` after unbound `set_clear_color` must also match!
+  studio.renderer.set_clear_color(0x8040BF, alpha=1.0)
+  match post.render(scene, cam) {
+    Ok(()) => ()
+    Err(e) => { dispose_scene(scene); studio.dispose(); assert(false, e); return }
+  }
+  let raw_direct_post = Bytes::new(w * h * 4)
+  match studio.renderer.read_pixels_rgba_into(raw_direct_post) {
+    Ok(()) => ()
+    Err(e) => { dispose_scene(scene); studio.dispose(); assert(false, e); return }
+  }
+  assert(max_rgb_diff_pixels(direct_px, raw_direct_post, 0) == 0, "direct post.render clear color mismatch")
+
+  // 3. Empty scene with alpha=0.5: direct and StudioPost must match (64,32,96,128) premul / (128,64,191,128) straight
+  let empty = threep::Scene::new()
+  studio.set_clear_color(0x8040BF, alpha=0.5)
+  let half_post_pm = match studio.render_rgba(empty, cam) {
+    Ok(b) => b
+    Err(e) => { dispose_scene(empty); dispose_scene(scene); studio.dispose(); assert(false, e); return }
+  }
+  let half_post_st = match studio.render_straight_rgba(empty, cam) {
+    Ok(b) => b
+    Err(e) => { dispose_scene(empty); dispose_scene(scene); studio.dispose(); assert(false, e); return }
+  }
+  let (hpr, hpg, hpb, hpa) = px_at(half_post_pm, w, 4, 4)
+  let (hsr, hsg, hsb, hsa) = px_at(half_post_st, w, 4, 4)
+  assert(near_i(hpr, 64, 1) && near_i(hpg, 32, 1) && near_i(hpb, 96, 1) && near_i(hpa, 128, 1), "alpha=0.5 premul mismatch: (" + hpr.to_string() + "," + hpg.to_string() + "," + hpb.to_string() + "," + hpa.to_string() + ")")
+  assert(near_i(hsr, 128, 2) && near_i(hsg, 64, 2) && near_i(hsb, 191, 2) && near_i(hsa, 128, 1), "alpha=0.5 straight mismatch: (" + hsr.to_string() + "," + hsg.to_string() + "," + hsb.to_string() + "," + hsa.to_string() + ")")
+
+  // 4. AgX tone mapping on showcase clear color #06090F:
+  // Direct rendering skips tone mapping on the clear pass (`(6,9,15)`), whereas `StudioPost`
+  // tone-maps the linear cleared `read_buffer` through AgX (`(1,2,5)` rather than double-sRGB `(43,59,77)`).
+  studio.renderer.tone_mapping = threep::ToneMapping::AgXToneMapping
+  studio.set_clear_color(0x06090F, alpha=1.0)
+  let agx_post = match studio.render_rgba(empty, cam) {
+    Ok(b) => b
+    Err(e) => { dispose_scene(empty); dispose_scene(scene); studio.dispose(); assert(false, e); return }
+  }
+  studio.set_post(None)
+  let agx_direct = match studio.render_rgba(empty, cam) {
+    Ok(b) => b
+    Err(e) => { dispose_scene(empty); dispose_scene(scene); studio.dispose(); assert(false, e); return }
+  }
+  let (dr0, dg0, db0, _) = px_at(agx_direct, w, 4, 4)
+  let (ar, ag, ab, _) = px_at(agx_post, w, 4, 4)
+  assert(near_i(dr0, 6, 1) && near_i(dg0, 9, 1) && near_i(db0, 15, 1), "AgX direct clear color mismatch: (" + dr0.to_string() + "," + dg0.to_string() + "," + db0.to_string() + ")")
+  assert(near_i(ar, 1, 2) && near_i(ag, 2, 2) && near_i(ab, 5, 2), "AgX #06090F StudioPost clear color must be ~(1,2,5), got (" + ar.to_string() + "," + ag.to_string() + "," + ab.to_string() + ")")
+
+  dispose_scene(empty)
+  dispose_scene(scene)
+  studio.dispose()
+}
+
+test "project_to_2d checks view-space far clip and left/top viewport float tolerance" {
+  let far_cam = threep::PerspectiveCamera::new(fov=45.0, aspect=1.0, near=0.1, far=2000.0)
+  match project_to_2d(far_cam, threep::Vector3::new(0.0, 0.0, -1990.0), 200.0, 200.0) {
+    Some(p) => assert(p.visible, "z=-1990 inside far=2000 must be visible")
+    None => assert(false, "z=-1990 must project")
+  }
+  match project_to_2d(far_cam, threep::Vector3::new(0.0, 0.0, -2005.0), 200.0, 200.0) {
+    Some(p) => assert(!p.visible, "z=-2005 beyond far=2000 must be visible=false")
+    None => assert(false, "z=-2005 must project to Some(visible=false)")
+  }
+  match project_to_2d(far_cam, threep::Vector3::new(0.0, 0.0, -2010.0), 200.0, 200.0) {
+    Some(p) => assert(!p.visible, "z=-2010 beyond far=2000 must be visible=false")
+    None => assert(false, "z=-2010 must project to Some(visible=false)")
+  }
+  let vfar_cam = threep::PerspectiveCamera::new(fov=45.0, aspect=1.0, near=0.001, far=10000.0)
+  match project_to_2d(vfar_cam, threep::Vector3::new(0.0, 0.0, -20000.0), 200.0, 200.0) {
+    Some(p) => assert(!p.visible, "z=-20000 beyond far=10000 must be visible=false")
+    None => assert(false, "z=-20000 must project to Some(visible=false)")
+  }
+  let edge_cam = threep::PerspectiveCamera::new(fov=90.0, aspect=2.0, near=0.1, far=100.0)
+  match project_to_2d(edge_cam, threep::Vector3::new(-4.0, 0.0, -2.0), 200.0, 100.0) {
+    Some(p) => assert(p.visible, "left edge (-4,0,-2) rounding must stay visible, got x=" + p.x.to_string())
+    None => assert(false, "left edge must project")
+  }
+  match project_to_2d(edge_cam, threep::Vector3::new(0.0, 2.0, -2.0), 200.0, 100.0) {
+    Some(p) => assert(p.visible, "top edge (0,2,-2) rounding must stay visible, got y=" + p.y.to_string())
+    None => assert(false, "top edge must project")
+  }
+  match project_to_2d(edge_cam, threep::Vector3::new(-4.01, 0.0, -2.0), 200.0, 100.0) {
+    Some(p) => assert(!p.visible, "clearly outside left edge must stay visible=false")
+    None => assert(false, "outside left edge must project")
+  }
+  match project_to_2d(edge_cam, threep::Vector3::new(0.0, 2.01, -2.0), 200.0, 100.0) {
+    Some(p) => assert(!p.visible, "clearly outside top edge must stay visible=false")
+    None => assert(false, "outside top edge must project")
+  }
+}
+
+test "StudioPost toggling bloom preserves exact opaque color and transparent 50% red alpha" {
+  let w = 128
+  let h = 64
+  let color = 0x8040BF
+  let studio = match Studio3D::new(w, h, antialias=false, clear_color=color, clear_alpha=1.0, tone_mapping=threep::ToneMapping::NoToneMapping) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  let scene = threep::Scene::new()
+  let cam = threep::PerspectiveCamera::new(fov=90.0, aspect=2.0, near=1.0, far=10.0)
+  let cube = threep::Mesh::new(
+    threep::BoxGeometry::new(width=2.0, height=2.0, depth=1.0),
+    threep::MeshBasicMaterial::new(color=color, tone_mapped=false),
+  )
+  cube.set_position(0.0, 0.0, -3.0)
+  cube.rotate_z(0.37)
+  scene.add(cube)
+  let direct = match studio.render_rgba(scene, cam) {
+    Ok(b) => b
+    Err(e) => { dispose_scene(scene); studio.dispose(); assert(false, e); return }
+  }
+  let seq = [true, false, false, true, true, false, true, true]
+  let raw_direct = Bytes::new(w * h * 4)
+  let straight_buf = Bytes::new(w * h * 4)
+
+  let post = match StudioPost::new(studio.renderer, scene, cam, enable_bloom=true, samples=4) {
+    Ok(p) => p
+    Err(e) => { dispose_scene(scene); studio.dispose(); assert(false, e); return }
+  }
+  assert(!post.is_disposed(), "fresh StudioPost must not be disposed")
+  assert(post.bloom_enabled(), "fresh StudioPost bloom must be enabled")
+  post.set_bloom(strength=0.18, radius=0.35, threshold=1.30)
+  studio.set_post(Some(post))
+
+  // 1. Opaque #8040BF box: toggling bloom across both Studio3D::render_rgba and direct post.render gives 0/8192 pixel diffs.
+  for use_direct in [false, true] {
+    for on in seq {
+      post.set_bloom_enabled(on)
+      assert(post.bloom_enabled() == on, "bloom_enabled getter must match setter")
+      let frame = if use_direct {
+        studio.renderer.set_clear_color(color, alpha=1.0)
+        match post.render(scene, cam) {
+          Ok(()) => ()
+          Err(e) => { dispose_scene(scene); studio.dispose(); assert(false, e); return }
+        }
+        match studio.renderer.read_pixels_rgba_into(raw_direct) {
+          Ok(()) => ()
+          Err(e) => { dispose_scene(scene); studio.dispose(); assert(false, e); return }
+        }
+        raw_direct
+      } else {
+        match studio.render_rgba(scene, cam) {
+          Ok(b) => b
+          Err(e) => { dispose_scene(scene); studio.dispose(); assert(false, e); return }
+        }
+      }
+      let (br, bg, bb, ba) = px_at(frame, w, 0, 0)
+      let (cr, cg, cb, ca) = px_at(frame, w, w / 2, h / 2)
+      let diff = max_rgb_diff_pixels(direct, frame, 0)
+      assert(br == 128 && bg == 64 && bb == 191 && ba == 255, "opaque toggle bg mismatch bloom=" + on.to_string() + " direct=" + use_direct.to_string() + " got=(" + br.to_string() + "," + bg.to_string() + "," + bb.to_string() + "," + ba.to_string() + ")")
+      assert(cr == 128 && cg == 64 && cb == 191 && ca == 255, "opaque toggle cube mismatch bloom=" + on.to_string() + " direct=" + use_direct.to_string() + " got=(" + cr.to_string() + "," + cg.to_string() + "," + cb.to_string() + "," + ca.to_string() + ")")
+      assert(diff == 0, "opaque toggle changed " + diff.to_string() + "/8192 pixels bloom=" + on.to_string() + " direct=" + use_direct.to_string())
+    }
+  }
+
+  // 2. Transparent empty scene + 50% translucent red box (NoToneMapping): corners stay (0,0,0,0), center stays exact 50% red.
+  let empty = threep::Scene::new()
+  let tscene = threep::Scene::new()
+  let red_half = threep::Mesh::new(
+    threep::BoxGeometry::new(width=2.0, height=2.0, depth=1.0),
+    threep::MeshBasicMaterial::new(color=0xFF0000, transparent=true, opacity=0.5, tone_mapped=false),
+  )
+  red_half.set_position(0.0, 0.0, -3.0)
+  tscene.add(red_half)
+  studio.set_clear_color(0x000000, alpha=0.0)
+  for use_direct in [false, true] {
+    for on in seq {
+      post.set_bloom_enabled(on)
+      // Empty transparent scene: all four corners stay strictly zero alpha.
+      let eframe = if use_direct {
+        studio.renderer.set_clear_color(0x000000, alpha=0.0)
+        match post.render(empty, cam) {
+          Ok(()) => ()
+          Err(e) => { dispose_scene(empty); dispose_scene(tscene); dispose_scene(scene); studio.dispose(); assert(false, e); return }
+        }
+        match studio.renderer.read_pixels_rgba_into(raw_direct) {
+          Ok(()) => ()
+          Err(e) => { dispose_scene(empty); dispose_scene(tscene); dispose_scene(scene); studio.dispose(); assert(false, e); return }
+        }
+        raw_direct
+      } else {
+        match studio.render_rgba(empty, cam) {
+          Ok(b) => b
+          Err(e) => { dispose_scene(empty); dispose_scene(tscene); dispose_scene(scene); studio.dispose(); assert(false, e); return }
+        }
+      }
+      for corner in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+        let (kr, kg, kb, ka) = px_at(eframe, w, corner.0, corner.1)
+        assert(kr == 0 && kg == 0 && kb == 0 && ka == 0, "empty transparent corner mismatch bloom=" + on.to_string() + " direct=" + use_direct.to_string() + " got=(" + kr.to_string() + "," + kg.to_string() + "," + kb.to_string() + "," + ka.to_string() + ")")
+      }
+      // 50% translucent red box over transparent clear.
+      let (pm_frame, st_frame) = if use_direct {
+        studio.renderer.set_clear_color(0x000000, alpha=0.0)
+        match post.render(tscene, cam) {
+          Ok(()) => ()
+          Err(e) => { dispose_scene(empty); dispose_scene(tscene); dispose_scene(scene); studio.dispose(); assert(false, e); return }
+        }
+        match studio.renderer.read_pixels_rgba_into(raw_direct) {
+          Ok(()) => ()
+          Err(e) => { dispose_scene(empty); dispose_scene(tscene); dispose_scene(scene); studio.dispose(); assert(false, e); return }
+        }
+        let unpre = if unpremultiply_rgba_into(raw_direct, straight_buf, w * h * 4) { straight_buf } else { raw_direct }
+        (raw_direct, unpre)
+      } else {
+        let pm = match studio.render_rgba(tscene, cam) {
+          Ok(b) => b
+          Err(e) => { dispose_scene(empty); dispose_scene(tscene); dispose_scene(scene); studio.dispose(); assert(false, e); return }
+        }
+        let st = match studio.render_straight_rgba(tscene, cam) {
+          Ok(b) => b
+          Err(e) => { dispose_scene(empty); dispose_scene(tscene); dispose_scene(scene); studio.dispose(); assert(false, e); return }
+        }
+        (pm, st)
+      }
+      for corner in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+        let (kr, kg, kb, ka) = px_at(pm_frame, w, corner.0, corner.1)
+        assert(kr == 0 && kg == 0 && kb == 0 && ka == 0, "red half corner mismatch bloom=" + on.to_string() + " direct=" + use_direct.to_string() + " got=(" + kr.to_string() + "," + kg.to_string() + "," + kb.to_string() + "," + ka.to_string() + ")")
+      }
+      let (pr, pg, pb, pa) = px_at(pm_frame, w, w / 2, h / 2)
+      let (sr, sg, sb, sa) = px_at(st_frame, w, w / 2, h / 2)
+      assert(near_i(pr, 128, 2) && near_i(pg, 0, 2) && near_i(pb, 0, 2) && near_i(pa, 128, 2), "red half premul mismatch bloom=" + on.to_string() + " direct=" + use_direct.to_string() + " got=(" + pr.to_string() + "," + pg.to_string() + "," + pb.to_string() + "," + pa.to_string() + ")")
+      assert(near_i(sr, 255, 2) && near_i(sg, 0, 2) && near_i(sb, 0, 2) && near_i(sa, 128, 2), "red half straight mismatch bloom=" + on.to_string() + " direct=" + use_direct.to_string() + " got=(" + sr.to_string() + "," + sg.to_string() + "," + sb.to_string() + "," + sa.to_string() + ")")
+    }
+  }
+
+  studio.set_post(None)
+  assert(post.is_disposed(), "replaced StudioPost must report disposed")
+  assert(!post.bloom_enabled(), "disposed StudioPost bloom_enabled must return false")
+  dispose_scene(empty)
+  dispose_scene(tscene)
+  dispose_scene(scene)
+  studio.dispose()
+}
+
+test "project_to_2d near/far clip tolerance scales across frustum magnitudes" {
+  for k in [1.0, 0.01, 0.0001, 0.00001, 0.000001] {
+    let cam = threep::PerspectiveCamera::new(fov=90.0, aspect=2.0, near=k, far=k * 10000.0)
+    for dz in [-2.0, -1.1, -1.0] {
+      match project_to_2d(cam, threep::Vector3::new(0.0, 0.0, dz * k), 128.0, 64.0) {
+        Some(p) => assert(p.visible, "scale=" + k.to_string() + " dz=" + dz.to_string() + " must be visible")
+        None => assert(false, "scale=" + k.to_string() + " dz=" + dz.to_string() + " must project")
+      }
+    }
+    for dz in [-0.9, -0.5, -0.1] {
+      match project_to_2d(cam, threep::Vector3::new(0.0, 0.0, dz * k), 128.0, 64.0) {
+        Some(p) => assert(!p.visible, "scale=" + k.to_string() + " dz=" + dz.to_string() + " must be visible=false")
+        None => assert(false, "scale=" + k.to_string() + " dz=" + dz.to_string() + " must project to Some(visible=false)")
+      }
+    }
+  }
+}
+
+test "project_to_2d caps narrow orthographic slice tolerances to frustum span" {
+  let span = 0.0009765625
+  for k in [0.0, 1.0, 1024.0, -1024.0] {
+    let cam = threep::OrthographicCamera::new(left=-2.0, right=2.0, top=1.0, bottom=-1.0, near=k, far=k + span)
+    for ratio in [0.0, 0.5, 1.0] {
+      let z = -(k + ratio * span)
+      match project_to_2d(cam, threep::Vector3::new(0.0, 0.0, z), 128.0, 64.0) {
+        Some(p) => assert(p.visible, "ortho near=" + k.to_string() + " ratio=" + ratio.to_string() + " must be visible")
+        None => assert(false, "ortho near=" + k.to_string() + " ratio=" + ratio.to_string() + " must project")
+      }
+    }
+    for ratio in [-1.5, -0.5, 1.5] {
+      let z = -(k + ratio * span)
+      match project_to_2d(cam, threep::Vector3::new(0.0, 0.0, z), 128.0, 64.0) {
+        Some(p) => assert(!p.visible, "ortho near=" + k.to_string() + " ratio=" + ratio.to_string() + " must be visible=false")
+        None => assert(false, "ortho near=" + k.to_string() + " ratio=" + ratio.to_string() + " must project to Some(visible=false)")
+      }
+    }
+  }
+}

@@ -349,6 +349,7 @@ fn patch_native_host_for_offscreen(cur : hostapi::Host) -> Unit {
         host::pump_main_loop(10.0)
         tries.v = tries.v + 1
       }
+      let _ = poll_done()
     }
   }))
 }
@@ -356,6 +357,12 @@ fn patch_native_host_for_offscreen(cur : hostapi::Host) -> Unit {
 fn dispose_offscreen_tester(t : ui::Tester) -> Unit {
   ui::set_image_wait_hook(None)
   t.dispose(keep_glyph_atlas=true)
+  // Flush ride-groups queued for drop during dispose against the native host immediately
+  // so native mb_groups does not leak if the next Tester runs under a fake host.
+  let prev = hostapi::host()
+  hostapi::set_host(host::native_host())
+  ui::flush_ride_groups_gone()
+  hostapi::set_host(prev)
 }
 
 fn clear_rgb_from_theme(dark : Bool, p3 : Bool) -> (Double, Double, Double) {
@@ -741,7 +748,7 @@ pub fn render_still_rgba(
     transparent=transparent,
   )
   let time_sig = signals::signal(t_ns)
-  let t = open_film_tester(spec, params, time_sig)?
+  let t = open_film_tester(spec, params.with_transparent(cfg.transparent), time_sig)?
   let res = render_at_with_tester(
     t,
     spec,
@@ -915,9 +922,10 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
   }
   film_encode::check_no_path_collisions(w, opts.protected_inputs, final_outputs)?
 
+  let effective_params = opts.params.with_transparent(cfg.transparent)
   let time_sig = signals::signal(0L)
   let scratch = FixedArray::make(buf_len, (0).to_byte())
-  let t = open_film_tester(spec, opts.params, time_sig)?
+  let t = open_film_tester(spec, effective_params, time_sig)?
 
   if target_frames.length() > 0 {
     let img_profile = if opts.profile.is_image() { opts.profile } else { film_encode::EncodeProfile::Png }
@@ -1035,7 +1043,7 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
   if need_mux_audio || need_wav_export {
     match spec.audio {
       Some(gen) => {
-        let raw_buf = gen(opts.params)
+        let raw_buf = gen(effective_params)
         let mr = match film_audio::try_master_loudness(raw_buf, target_lufs=-16.0, ceiling_dbtp=-1.5) {
           Ok(r) => r
           Err(e) => { dispose_offscreen_tester(t); return Err("audio mastering failed: " + e) }

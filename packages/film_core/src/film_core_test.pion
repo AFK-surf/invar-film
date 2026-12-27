@@ -188,3 +188,17 @@ test "params schema, relative time offsets, JSON, and strict errors" {
   let (xr, xg, xb, xa) = unpack_rgba8(mixed)
   assert(xr >= 253 && xg >= 253 && xb >= 253 && xa >= 126 && xa <= 130)
 }
+
+test "ParamValues literal compatibility and transparent flag helpers" {
+  let empty = ParamValues::{ entries: [] }
+  assert(empty.get_int("missing", 7) == 7)
+  assert(!empty.is_transparent())
+  let tr = empty.with_transparent(true)
+  assert(tr.is_transparent())
+  assert(!empty.is_transparent())
+  assert(!tr.is_overridden("__invar_film_transparent"))
+  let back = tr.with_transparent(false)
+  assert(!back.is_transparent())
+  assert(back.entries.length() == 0)
+  assert(resolve_params([string_param("__invar_film_transparent", "Reserved", "")], []).is_err())
+}

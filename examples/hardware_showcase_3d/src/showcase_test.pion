@@ -1,0 +1,82 @@
+// Standalone regression tests for `hardware_showcase_3d`:
+// CPU `verify_film`, cross-`Tester` consecutive `render_still_rgba`, and `--transparent` pixel check.
+
+import "film_core"
+import "film_host"
+import "film_verify"
+
+fn sc_px_at(buf : Bytes, w : Int, x : Int, y : Int) -> (Int, Int, Int, Int) {
+  let i = (y * w + x) * 4
+  (
+    buf[i].to_int() & 0xFF,
+    buf[i + 1].to_int() & 0xFF,
+    buf[i + 2].to_int() & 0xFF,
+    buf[i + 3].to_int() & 0xFF,
+  )
+}
+
+test "hardware_showcase_3d passes verify_film cleanly across key frames" {
+  let spec = film_spec()
+  let params = match film_core::resolve_params(spec.param_specs, [], "") {
+    Ok(p) => p
+    Err(e) => { assert(false, e); return }
+  }
+  let rep = film_verify::verify_film(spec, params, sample_frames=[0, 45, 90, 120, 149])
+  assert(rep.ok && rep.issues.length() == 0, "hardware_showcase_3d verify_film failed: " + rep.format_text())
+}
+
+test "hardware_showcase_3d survives consecutive independent render_still_rgba captures and transparent mode" {
+  let base_spec = film_spec()
+  // Render at 0.5x scale (640x360) for fast unit-test execution while exercising the full 3D pipeline.
+  let spec = film_host::FilmSpec::{
+    id: base_spec.id,
+    title: base_spec.title,
+    width: base_spec.width,
+    height: base_spec.height,
+    scale: 0.5,
+    fps_num: base_spec.fps_num,
+    fps_den: base_spec.fps_den,
+    duration_ns: base_spec.duration_ns,
+    dark: base_spec.dark,
+    clear_r: base_spec.clear_r,
+    clear_g: base_spec.clear_g,
+    clear_b: base_spec.clear_b,
+    grid: base_spec.grid,
+    cuts: base_spec.cuts,
+    holds: base_spec.holds,
+    param_specs: base_spec.param_specs,
+    build: base_spec.build,
+    install_fonts: base_spec.install_fonts,
+    required_glyphs: base_spec.required_glyphs,
+    audio: base_spec.audio,
+  }
+  let params = match film_core::resolve_params(spec.param_specs, [], "") {
+    Ok(p) => p
+    Err(e) => { assert(false, e); return }
+  }
+  let f0 = match film_host::render_still_rgba(spec, 0L, params) {
+    Ok(b) => b
+    Err(e) => { release_runtime(); assert(false, "first render_still_rgba failed: " + e); return }
+  }
+  // Second independent Tester lifecycle must recover ShaderTarget cleanly without aborting.
+  let f0_second = match film_host::render_still_rgba(spec, 0L, params) {
+    Ok(b) => b
+    Err(e) => { release_runtime(); assert(false, "second render_still_rgba failed: " + e); return }
+  }
+  assert(f0.length() == f0_second.length() && f0.length() > 0)
+
+  // Transparent mode must produce alpha=0 corners and opaque hardware center.
+  let tr = match film_host::render_still_rgba(spec, 0L, params, transparent=true) {
+    Ok(b) => b
+    Err(e) => { release_runtime(); assert(false, "transparent render_still_rgba failed: " + e); return }
+  }
+  let pw = spec.pixel_width()
+  let ph = spec.pixel_height()
+  let (cr, cg, cb, ca) = sc_px_at(tr, pw, 0, ph - 1)
+  assert(cr == 0 && cg == 0 && cb == 0 && ca == 0, "transparent corner must be (0,0,0,0), got (" + cr.to_string() + "," + cg.to_string() + "," + cb.to_string() + "," + ca.to_string() + ")")
+  let (tlr, tlg, tlb, tla) = sc_px_at(tr, pw, 0, 0)
+  assert(tlr == 0 && tlg == 0 && tlb == 0 && tla == 0, "transparent top-left corner must be (0,0,0,0), got (" + tlr.to_string() + "," + tlg.to_string() + "," + tlb.to_string() + "," + tla.to_string() + ")")
+  let (_, _, _, ma) = sc_px_at(tr, pw, pw / 2, ph / 2)
+  assert(ma == 255, "hardware center alpha must be 255, got " + ma.to_string())
+  release_runtime()
+}

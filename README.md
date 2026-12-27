@@ -21,7 +21,18 @@ film_core  →  film_audio  →  film_encode  →  film_host  →  film_verify  
 | `packages/film_encode` | LGPL FFmpeg encoder probing & fallback chains, H.264/ProRes 4444/VP9 alpha/GIF profiles, pure-Pion PNG/WebP stills, lossless `Remuxer` join. |
 | `packages/film_host` | Offscreen GPU backend (`FilmSpec` stateless + `AppSpec` interactive), 180° shutter blur, frame dedup, slow-mo sampling, contact strips. |
 | `packages/film_verify` | Zero-GPU CPU layout verifier, `inspect`/`state-diff`, 0.5× `scout`, `frames`/`sheet` contact sheets, pixel/video `diff`, A/B `lab`, WCAG 2.3.1 & audio `qa`, `proof`, `catalog`, multi-clip JSON `project` NLE. |
-| `packages/invar_film_cli` | `invar-film` binary: `doctor`, `calib`, `init`, `params`, `render`, `join`, `verify`, `inspect`, `state-diff`, `scout`, `frames`, `sheet`, `diff`, `lab`, `qa`, `proof`, `catalog`, `project`. |
+| `packages/invar_film_cli` | `invar-film` binary (zero 3D dependencies): `doctor`, `calib`, `init`, `params`, `render`, `join`, `verify`, `inspect`, `state-diff`, `scout`, `frames`, `sheet`, `diff`, `lab`, `qa`, `proof`, `catalog`, `project`. |
+| `packages/film_3d` *(optional)* | Pure-Pion 3D studio layer over `AFK-surf/pion-packages` (`threep-v0.1.0`, `chisel-v0.1.0`) and `AFK-surf/pion-native` (`threep_gpu-v0.1.0`): `Studio3D`, `mount_3d_viewport`, `Studio3D::as_slot`, `StudioPost`, `CameraPose3D`/`CameraRig3D`, `seek_clip_at`, `project_to_2d`, `StudioLights`/`add_studio_lights`/`add_shadow_floor`, `studio_ibl_texture`/`install_studio_ibl`, `load_glb_bytes`/`load_obj_bytes`/`load_stl_bytes`, `chisel_to_glb`/`chisel_to_scene`, `dispose_object3d`/`dispose_scene`. |
+
+The 7 core/2D packages (`film_core`, `film_audio`, `film_encode`, `film_host`, `film_stage`, `film_verify`, `invar_film_cli`) have zero `threep`, `chisel`, or `film_3d` dependencies or linked symbols; `invar-film init --template product_3d` emits a pure-text scaffold only.
+
+## 3D Studio Semantics (`packages/film_3d`)
+
+- **Ownership**: `Studio3D` owns its `WebGLRenderer`, `ShaderTarget`, optional `StudioPost`, and PMREM IBL target. Callers own any `threep::Object3D` scene/camera graphs and must call `film_3d::dispose_scene(scene)` (or `dispose_object3d`) to recursively break `Object3D` parent/child strong-reference cycles. `Studio3D::dispose()` never disposes caller-owned scenes.
+- **Cross-`Tester` recovery**: `Studio3D` detects retired Invar `ShaderTarget` instances via `is_alive()` and rebinds a fresh target automatically across sequential `proof` / `scout` / `render_still_rgba` captures.
+- **Alpha & color**: `threep::WebGLRenderer::read_pixels_rgba_into` returns premultiplied RGBA8. `Studio3D::render_rgba` and `render_to_target` pass premultiplied RGBA8 directly (no double-premultiply); `render_straight_rgba` unpremultiplies. `StudioPost` encapsulates `EffectComposer` behind a narrow API (`set_bloom_enabled`, `bloom_enabled`, `set_bloom`, `set_size`, `render`, `dispose`, `is_disposed`) using an internal `StudioRenderPass` that binds the frame's active target before computing the clear color, and keeps its premultiplied-alpha-safe `OutputPass` always enabled (running tone mapping and `sRGBTransferOETF` on straight linear RGB clamped to `[0, 1]` before re-multiplying by `a`, keeping semi-transparent pixels and low-threshold bloom strictly premultiplied `RGB <= A`). To bypass post-processing entirely, call `studio.set_post(None)`. `StudioPost` requests `samples = 4` on `HalfFloatType` targets (requires backend `float_msaa`).
+- **Transparency flag**: `--transparent` propagates via `params.is_transparent()` (stored as a reserved hidden entry on `ParamValues` so `ParamValues::{ entries: [] }` remains source-compatible, and shared identically by both `build` and `audio` callbacks), so 3D scenes hide opaque floors/backdrops/fog and clear to `(0, 0, 0, 0)`.
+- **ThreeP types**: Public `film_3d` signatures expose `threep` types directly (`Object3D`, `Vector3`, `RenderTarget`), so consumer packages declare `threep = { workspace = true }`. There are no `Stage3D`/`ExplodeRig`/`PbrPreset` aliases.
 
 ## Quick Start
 
@@ -69,6 +80,19 @@ pionc build --release -o out/invar-film packages/invar_film_cli
 ./out/invar-film render architecture_blueprint --profile png --out out/architecture_blueprint.png
 ./out/invar-film render architecture_blueprint --profile webp --out out/architecture_blueprint.webp
 ./out/invar-film render architecture_blueprint --set theme=dark --profile png --out out/architecture_blueprint_dark.png
+```
+
+### `hardware_showcase_3d` (standalone 3D runner · 2× native · 2560×1440)
+
+```sh
+pionc build --release -o out/hardware_showcase_3d examples/hardware_showcase_3d
+./out/hardware_showcase_3d verify --json
+./out/hardware_showcase_3d proof --out out/hw_proof.json --json
+./out/hardware_showcase_3d scout --out-dir out/hw_scout --json
+./out/hardware_showcase_3d render --at f0,f90 --profile png --out out/hero.png
+./out/hardware_showcase_3d render --at f0 --transparent --profile png --out out/hero_alpha.png
+./out/hardware_showcase_3d render --profile high --out out/hardware_showcase_3d.mp4
+./out/hardware_showcase_3d qa out/hardware_showcase_3d.mp4 --json
 ```
 
 ### Studio Verification, Diff, Lab, QA, Proof, Catalog & Project CLI

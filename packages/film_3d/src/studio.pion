@@ -1,0 +1,531 @@
+// Reusable offscreen 3D studio container (`Studio3D`) over `threep::WebGLRenderer`
+// with AgX tone mapping, 4x MSAA, PCF soft shadows, zero-allocation premultiplied readback,
+// straight-RGBA unpremultiplication, automatic cross-`Tester` `ShaderTarget` recovery,
+// recursive scene cycle disposal helpers, and stateless `film_stage::Scene3DSlot` mounting.
+
+import "film_core"
+import "film_stage"
+import "threep"
+import "threep_gpu"
+import "ui"
+import "view"
+
+/// Convert straight RGBA8 pixels to premultiplied RGBA8 into `dst` (same length as `src`).
+/// Returns `true` when any pixel had `alpha < 255` (meaning `dst` was written), or
+/// `false` when the buffer is fully opaque so callers can reuse `src` directly with zero copy.
+pub fn premultiply_rgba_into(src : Bytes, dst : Bytes, pixel_bytes : Int) -> Bool {
+  let n = if pixel_bytes <= src.length() { pixel_bytes } else { src.length() }
+  let mut opaque = true
+  let mut i = 3
+  while i < n {
+    if (src[i].to_int() & 0xFF) != 255 {
+      opaque = false
+      break
+    }
+    i = i + 4
+  }
+  if opaque {
+    return false
+  }
+  let mut p = 0
+  while p + 3 < n {
+    let a = src[p + 3].to_int() & 0xFF
+    if a == 255 {
+      dst[p] = src[p]
+      dst[p + 1] = src[p + 1]
+      dst[p + 2] = src[p + 2]
+      dst[p + 3] = b'\xff'
+    } else if a == 0 {
+      dst[p] = b'\x00'
+      dst[p + 1] = b'\x00'
+      dst[p + 2] = b'\x00'
+      dst[p + 3] = b'\x00'
+    } else {
+      let r = src[p].to_int() & 0xFF
+      let g = src[p + 1].to_int() & 0xFF
+      let b = src[p + 2].to_int() & 0xFF
+      dst[p] = ((r * a + 127) / 255).to_byte()
+      dst[p + 1] = ((g * a + 127) / 255).to_byte()
+      dst[p + 2] = ((b * a + 127) / 255).to_byte()
+      dst[p + 3] = a.to_byte()
+    }
+    p = p + 4
+  }
+  true
+}
+
+/// Allocating convenience wrapper returning premultiplied RGBA8 (or `src` unchanged if opaque).
+pub fn premultiply_rgba(rgba : Bytes) -> Bytes {
+  let n = rgba.length()
+  let mut opaque = true
+  let mut i = 3
+  while i < n {
+    if (rgba[i].to_int() & 0xFF) != 255 {
+      opaque = false
+      break
+    }
+    i = i + 4
+  }
+  if opaque {
+    return rgba
+  }
+  let out = Bytes::new(n)
+  let _ = premultiply_rgba_into(rgba, out, n)
+  out
+}
+
+/// Convert premultiplied RGBA8 pixels (as returned by `threep::WebGLRenderer::read_pixels_rgba_into`)
+/// to straight RGBA8 into `dst` (same length as `src`).
+/// Returns `true` when any pixel had `alpha < 255` (meaning `dst` was written), or
+/// `false` when the buffer is fully opaque so callers can reuse `src` directly with zero copy.
+pub fn unpremultiply_rgba_into(src : Bytes, dst : Bytes, pixel_bytes : Int) -> Bool {
+  let n = if pixel_bytes <= src.length() { pixel_bytes } else { src.length() }
+  let mut opaque = true
+  let mut i = 3
+  while i < n {
+    if (src[i].to_int() & 0xFF) != 255 {
+      opaque = false
+      break
+    }
+    i = i + 4
+  }
+  if opaque {
+    return false
+  }
+  let mut p = 0
+  while p + 3 < n {
+    let a = src[p + 3].to_int() & 0xFF
+    if a == 255 {
+      dst[p] = src[p]
+      dst[p + 1] = src[p + 1]
+      dst[p + 2] = src[p + 2]
+      dst[p + 3] = b'\xff'
+    } else if a == 0 {
+      dst[p] = b'\x00'
+      dst[p + 1] = b'\x00'
+      dst[p + 2] = b'\x00'
+      dst[p + 3] = b'\x00'
+    } else {
+      let r = src[p].to_int() & 0xFF
+      let g = src[p + 1].to_int() & 0xFF
+      let b = src[p + 2].to_int() & 0xFF
+      let half = a / 2
+      let sr = (r * 255 + half) / a
+      let sg = (g * 255 + half) / a
+      let sb = (b * 255 + half) / a
+      dst[p] = (if sr > 255 { 255 } else { sr }).to_byte()
+      dst[p + 1] = (if sg > 255 { 255 } else { sg }).to_byte()
+      dst[p + 2] = (if sb > 255 { 255 } else { sb }).to_byte()
+      dst[p + 3] = a.to_byte()
+    }
+    p = p + 4
+  }
+  true
+}
+
+/// Allocating convenience wrapper returning straight RGBA8 from premultiplied input
+/// (or `rgba` unchanged if every pixel is opaque).
+pub fn unpremultiply_rgba(rgba : Bytes) -> Bytes {
+  let n = rgba.length()
+  let mut opaque = true
+  let mut i = 3
+  while i < n {
+    if (rgba[i].to_int() & 0xFF) != 255 {
+      opaque = false
+      break
+    }
+    i = i + 4
+  }
+  if opaque {
+    return rgba
+  }
+  let out = Bytes::new(n)
+  let _ = unpremultiply_rgba_into(rgba, out, n)
+  out
+}
+
+/// Recursively detach every parent/child edge bottom-up to break `threep_core::Object3D`
+/// strong-reference cycles. Call only on object trees owned by the caller — never on
+/// a shared graph still held elsewhere.
+pub fn dispose_object3d(obj : threep::Object3D) -> Unit {
+  while obj.children.length() > 0 {
+    let prev_len = obj.children.length()
+    let last = obj.children[prev_len - 1]
+    dispose_object3d(last)
+    if obj.children.length() >= prev_len {
+      break
+    }
+  }
+  obj.clear()
+  obj.remove_from_parent()
+}
+
+/// Clear `scene.environment` and recursively detach every parent/child strong-reference
+/// cycle under `scene`. Does NOT dispose `Studio3D` or GPU textures managed by `Studio3D::ibl_target`.
+pub fn dispose_scene(scene : threep::Object3D) -> Unit {
+  if scene.scene_props() is Some(sp) {
+    sp.environment = None
+  }
+  dispose_object3d(scene)
+}
+
+fn checked_studio_buf_len(w : Int, h : Int) -> Result[Int, String] {
+  if w <= 0 || h <= 0 {
+    return Err("Studio3D dimensions must be positive")
+  }
+  let px = film_core::checked_mul_i64(w.to_int64(), h.to_int64())?
+  let bytes = film_core::checked_mul_i64(px, 4L)?
+  if bytes > 2147483647L {
+    return Err("Studio3D framebuffer size overflows Int32")
+  }
+  Ok(bytes.to_int())
+}
+
+/// Persistent 3D rendering stage reused across frames without reconstructing `WebGLRenderer`
+/// or reallocating readback buffers.
+/// Ownership: `Studio3D` owns its `renderer`, `target`, `post` pipeline, and `ibl_target`.
+/// Callers own any `threep::Object3D` scene/camera graphs passed in and should call
+/// `dispose_scene(scene)` when tearing down owned scenes to break `Object3D` reference cycles.
+pub struct Studio3D {
+  pub renderer : threep::WebGLRenderer
+  pub mut target : ui::ShaderTarget
+  pub mut width : Int
+  pub mut height : Int
+  mut raw_buf : Bytes
+  mut straight_buf : Bytes
+  mut post : Option[StudioPost]
+  mut ibl_target : Option[threep::RenderTarget]
+  pub mut clear_alpha : Double
+  pub mut clear_hex : Int
+  pub mut render_count : Int
+  mut disposed : Bool
+}
+
+/// Create a `Studio3D` stage with studio-grade defaults:
+/// 4x MSAA (`antialias=true`), `AgXToneMapping`, exposure `1.00`, `PCFShadowMap`.
+pub fn Studio3D::new(
+  width : Int,
+  height : Int,
+  antialias : Bool = true,
+  tone_mapping : threep::ToneMapping = threep::ToneMapping::AgXToneMapping,
+  exposure : Double = 1.00,
+  shadow_map_enabled : Bool = true,
+  shadow_map_type : threep::ShadowMapType = threep::ShadowMapType::PCFShadowMap,
+  clear_color : Int = 0x06090F,
+  clear_alpha : Double = 1.0,
+) -> Result[Studio3D, String] {
+  let buf_len = checked_studio_buf_len(width, height)?
+  if !film_core::is_finite(exposure) || exposure <= 0.0 {
+    return Err("Studio3D exposure must be finite and positive")
+  }
+  if !film_core::is_finite(clear_alpha) || clear_alpha < 0.0 || clear_alpha > 1.0 {
+    return Err("Studio3D clear_alpha must be in [0.0, 1.0]")
+  }
+  let renderer = threep_gpu::new_renderer(width, height, antialias=antialias)?
+  renderer.tone_mapping = tone_mapping
+  renderer.tone_mapping_exposure = exposure
+  renderer.output_color_space = threep::ColorSpace::SRGB
+  renderer.shadow_map_enabled = shadow_map_enabled
+  renderer.shadow_map_type = shadow_map_type
+  renderer.set_clear_color(clear_color, alpha=clear_alpha)
+  let target = ui::ShaderTarget::new(width, height)
+  Ok(Studio3D::{
+    renderer,
+    target,
+    width,
+    height,
+    raw_buf: Bytes::new(buf_len),
+    straight_buf: Bytes::new(buf_len),
+    post: None,
+    ibl_target: None,
+    clear_alpha,
+    clear_hex: clear_color,
+    render_count: 0,
+    disposed: false,
+  })
+}
+
+/// True once `dispose()` has been called.
+pub fn Studio3D::is_disposed(self : Studio3D) -> Bool {
+  self.disposed
+}
+
+/// Ensure `self.target` is alive in the currently attached `ui::Tester` / host layer table.
+/// Reallocates `ShaderTarget` seamlessly when an earlier `Tester::dispose` cleared targets.
+fn Studio3D::ensure_live_target(self : Studio3D) -> Unit {
+  if !self.target.is_alive() {
+    self.target = ui::ShaderTarget::new(self.width, self.height)
+  }
+}
+
+/// Update background clear color and alpha (`0.0` enables clean premultiplied transparency).
+pub fn Studio3D::set_clear_color(self : Studio3D, color_hex : Int, alpha : Double = 1.0) -> Unit {
+  let a = if !film_core::is_finite(alpha) {
+    1.0
+  } else if alpha < 0.0 {
+    0.0
+  } else if alpha > 1.0 {
+    1.0
+  } else {
+    alpha
+  }
+  self.clear_hex = color_hex
+  self.clear_alpha = a
+  self.renderer.set_clear_color(color_hex, alpha=a)
+}
+
+/// Attach or replace a `StudioPost` EffectComposer chain (Bloom + OutputPass).
+/// Passing the exact same `StudioPost` instance is an idempotent no-op.
+pub fn Studio3D::set_post(self : Studio3D, post : Option[StudioPost]) -> Unit {
+  match (self.post, post) {
+    (Some(old), Some(new_p)) => {
+      if physical_equal(old, new_p) {
+        return
+      }
+      old.dispose()
+    }
+    (Some(old), None) => old.dispose()
+    _ => ()
+  }
+  self.post = post
+}
+
+/// Install the built-in procedural studio softbox IBL onto `scene` and track its
+/// PMREM render target for cleanup on `dispose`.
+pub fn Studio3D::install_ibl(
+  self : Studio3D,
+  scene : threep::Object3D,
+  preset : StudioIblPreset = StudioIblPreset::DarkKeynote,
+  intensity : Double = 1.0,
+  width : Int = 256,
+  height : Int = 128,
+) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("Studio3D is disposed")
+  }
+  let rt = install_studio_ibl(self.renderer, scene, preset=preset, intensity=intensity, width=width, height=height)?
+  match self.ibl_target {
+    Some(old) => self.renderer.dispose_render_target(old)
+    None => ()
+  }
+  self.ibl_target = Some(rt)
+  Ok(())
+}
+
+/// Install an external Radiance `.hdr` environment file onto `scene`.
+pub fn Studio3D::install_hdr_env(
+  self : Studio3D,
+  w : World,
+  scene : threep::Object3D,
+  path : String,
+  intensity : Double = 1.0,
+) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("Studio3D is disposed")
+  }
+  let rt = install_hdr_env_file(w, self.renderer, scene, path, intensity=intensity)?
+  match self.ibl_target {
+    Some(old) => self.renderer.dispose_render_target(old)
+    None => ()
+  }
+  self.ibl_target = Some(rt)
+  Ok(())
+}
+
+/// Resize the persistent renderer, readback buffers, post-processing chain, and upload target.
+pub fn Studio3D::resize(self : Studio3D, width : Int, height : Int) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("Studio3D is disposed")
+  }
+  if width == self.width && height == self.height {
+    return Ok(())
+  }
+  let buf_len = checked_studio_buf_len(width, height)?
+  self.renderer.set_size(width, height)?
+  self.width = width
+  self.height = height
+  self.raw_buf = Bytes::new(buf_len)
+  self.straight_buf = Bytes::new(buf_len)
+  match self.post {
+    Some(p) => p.set_size(width, height)
+    None => ()
+  }
+  if self.target.is_alive() {
+    self.target.resize(width, height)
+  } else {
+    self.target = ui::ShaderTarget::new(width, height)
+  }
+  Ok(())
+}
+
+/// Render `scene` through `camera` into the reusable premultiplied-RGBA8 buffer without allocating.
+/// When a `StudioPost` pipeline is attached, renders through the EffectComposer chain.
+/// `threep::WebGLRenderer::read_pixels_rgba_into` returns premultiplied RGBA8 directly.
+pub fn Studio3D::render_premul_into_buffer(
+  self : Studio3D,
+  scene : threep::Object3D,
+  camera : threep::Object3D,
+) -> Result[Bytes, String] {
+  if self.disposed {
+    return Err("Studio3D is disposed")
+  }
+  if camera.camera() is Some(cam) {
+    match cam.kind {
+      Perspective => {
+        cam.aspect = self.width.to_double() / self.height.to_double()
+        cam.update_projection_matrix()
+      }
+      Orthographic => ()
+    }
+  }
+  self.renderer.set_clear_color(self.clear_hex, alpha=self.clear_alpha)
+  match self.post {
+    Some(p) => p.render(scene, camera)?
+    None => self.renderer.render(scene, camera)?
+  }
+  self.renderer.read_pixels_rgba_into(self.raw_buf)?
+  self.render_count = self.render_count + 1
+  Ok(self.raw_buf)
+}
+
+/// Render one frame and return straight (unpremultiplied) RGBA8 bytes.
+/// Uses the reusable internal buffer (zero per-frame large allocation; overwritten next call).
+pub fn Studio3D::render_straight_rgba_ref(
+  self : Studio3D,
+  scene : threep::Object3D,
+  camera : threep::Object3D,
+) -> Result[Bytes, String] {
+  let raw = self.render_premul_into_buffer(scene, camera)?
+  let n = self.width * self.height * 4
+  if unpremultiply_rgba_into(raw, self.straight_buf, n) {
+    Ok(self.straight_buf)
+  } else {
+    Ok(raw)
+  }
+}
+
+/// Render one frame and return an owned copy of straight (unpremultiplied) RGBA8 bytes.
+pub fn Studio3D::render_straight_rgba(
+  self : Studio3D,
+  scene : threep::Object3D,
+  camera : threep::Object3D,
+) -> Result[Bytes, String] {
+  let raw = self.render_premul_into_buffer(scene, camera)?
+  let n = self.width * self.height * 4
+  let copy = Bytes::new(n)
+  if !unpremultiply_rgba_into(raw, copy, n) {
+    raw.blit_to(copy, 0, 0, n)
+  }
+  Ok(copy)
+}
+
+/// Render one frame and return an owned copy of premultiplied RGBA8 bytes (safe to compare across frames).
+pub fn Studio3D::render_rgba(
+  self : Studio3D,
+  scene : threep::Object3D,
+  camera : threep::Object3D,
+) -> Result[Bytes, String] {
+  let raw = self.render_premul_into_buffer(scene, camera)?
+  let n = self.width * self.height * 4
+  let out = Bytes::new(n)
+  raw.blit_to(out, 0, 0, n)
+  Ok(out)
+}
+
+/// Render one frame and upload top-down premultiplied RGBA8 pixels directly to `self.target`
+/// with zero per-frame large buffer allocation. Automatically rebinds a fresh `ShaderTarget`
+/// if a prior `ui::Tester::dispose` retired the old target.
+pub fn Studio3D::render_to_target(
+  self : Studio3D,
+  scene : threep::Object3D,
+  camera : threep::Object3D,
+) -> Result[Unit, String] {
+  let raw = self.render_premul_into_buffer(scene, camera)?
+  self.ensure_live_target()
+  if !self.target.upload_rgba(raw, self.width, self.height) {
+    if !self.target.is_alive() {
+      self.target = ui::ShaderTarget::new(self.width, self.height)
+      if self.target.upload_rgba(raw, self.width, self.height) {
+        return Ok(())
+      }
+    }
+    return Err("Studio3D: ShaderTarget::upload_rgba failed (no layer upload hook installed or invalid target)")
+  }
+  Ok(())
+}
+
+/// Evaluate a pure stateless `on_frame(scene, camera, t_ns)` callback, render into `self.target`,
+/// and mount the live `ShaderTarget` into `parent` at logical `(logical_w, logical_h)`.
+/// Does NOT bind `target.destroy()` to `parent` so `Studio3D` can be safely reused across
+/// stateless `FilmSpec` frame rebuilds (`root.pick(..., at_once=true)`).
+pub fn mount_3d_viewport(
+  parent : view::View,
+  studio : Studio3D,
+  scene : threep::Object3D,
+  camera : threep::Object3D,
+  logical_w : Double,
+  logical_h : Double,
+  t_ns : Int64,
+  on_frame : (threep::Object3D, threep::Object3D, Int64) -> Unit,
+) -> Result[view::View, String] {
+  if !film_core::is_finite(logical_w) || !film_core::is_finite(logical_h) || logical_w <= 0.0 || logical_h <= 0.0 {
+    return Err("mount_3d_viewport: logical dimensions must be positive and finite")
+  }
+  on_frame(scene, camera, t_ns)
+  studio.render_to_target(scene, camera)?
+  let v = parent.box(fn(box) {
+    let _ = box.size(logical_w, logical_h).clip()
+    let _ = ui::shader_view(box, studio.target)
+  })
+  Ok(v)
+}
+
+/// Adapt this persistent `Studio3D` stage into a `film_stage::Scene3DSlot`.
+pub fn Studio3D::as_slot(
+  self : Studio3D,
+  id : String,
+  logical_w : Double,
+  logical_h : Double,
+  scene : threep::Object3D,
+  camera : threep::Object3D,
+  on_frame : (threep::Object3D, threep::Object3D, Int64) -> Unit,
+) -> film_stage::Scene3DSlot {
+  film_stage::Scene3DSlot::{
+    id,
+    width: logical_w,
+    height: logical_h,
+    mount: fn(box : view::View, t_ns : Int64) -> Result[Unit, String] {
+      let _ = mount_3d_viewport(box, self, scene, camera, logical_w, logical_h, t_ns, on_frame)?
+      Ok(())
+    },
+  }
+}
+
+/// Release `Studio3D`-owned GPU resources (post-processing targets, PMREM environment,
+/// Invar `ShaderTarget`, and `WebGLRenderer`). Does NOT mutate or dispose caller-owned scenes;
+/// call `dispose_scene(scene)` separately when releasing an owned scene tree.
+/// Safe to call more than once.
+pub fn Studio3D::dispose(self : Studio3D) -> Unit {
+  if self.disposed {
+    return
+  }
+  self.disposed = true
+  match self.post {
+    Some(p) => {
+      p.dispose()
+      self.post = None
+    }
+    None => ()
+  }
+  match self.ibl_target {
+    Some(rt) => {
+      self.renderer.dispose_render_target(rt)
+      self.ibl_target = None
+    }
+    None => ()
+  }
+  if self.target.is_alive() {
+    self.target.destroy()
+  }
+  self.renderer.dispose()
+}

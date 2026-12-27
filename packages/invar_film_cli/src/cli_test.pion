@@ -34,7 +34,7 @@ test "init generates compilable templates with film_host allow_deps and view imp
     Ok(d) => d
     Err(e) => { assert(false, e); return }
   }
-  for tpl in ["motion", "concept", "diagram", "promo", "ui-demo"] {
+  for tpl in ["motion", "concept", "diagram", "promo", "ui-demo", "product_3d"] {
     let dir = root + "/" + tpl
     match init_project(w, dir, tpl) {
       Ok(()) => ()
@@ -45,6 +45,11 @@ test "init generates compilable templates with film_host allow_deps and view imp
         assert(t.contains("\"film_host\""), "allow_deps must include film_host")
         assert(t.contains("subdir = \"packages/view\""))
         assert(t.contains("branch = \"main\""))
+        if tpl == "product_3d" {
+          assert(t.contains("\"gpu\""), "product_3d allow_deps must include gpu")
+          assert(t.contains("subdir = \"packages/film_3d\""))
+          assert(t.contains("[workspace.dependencies]"))
+        }
       }
       Err(_) => assert(false, "missing generated pion.toml for " + tpl)
     }

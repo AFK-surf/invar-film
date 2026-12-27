@@ -101,6 +101,9 @@ pub fn LinearAccum::new(nbytes : Int) -> LinearAccum {
 
 pub fn LinearAccum::add_fixed(self : LinearAccum, frame : FixedArray[Byte], weight : Double) -> Unit {
   let n = self.nbytes
+  if frame.length() != n {
+    panic("LinearAccum::add_fixed: frame buffer length must match accumulator")
+  }
   let mut p = 0
   while p + 3 < n {
     let a = (frame[p + 3].to_int() & 0xFF).to_double() / 255.0

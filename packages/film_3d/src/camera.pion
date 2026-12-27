@@ -1,0 +1,213 @@
+// Stateless absolute-clock 3D camera rig, deterministic animation seeking,
+// and world-to-2D logical-pixel projection for crisp 3D->2D overlay callouts.
+
+import "film_core"
+import "threep"
+
+/// Pure immutable snapshot of a perspective camera pose.
+pub struct CameraPose3D {
+  pub position : threep::Vector3
+  pub target : threep::Vector3
+  pub fov : Double
+  pub aspect : Double
+  pub near : Double
+  pub far : Double
+}
+
+/// Screen-space projection result in top-left logical pixels.
+pub struct Projected2D {
+  pub x : Double
+  pub y : Double
+  pub ndc_z : Double
+  pub visible : Bool
+}
+
+/// Namespace for stateless absolute-clock camera choreography helpers.
+pub struct CameraRig3D {}
+
+/// Build a camera pose orbiting `target` at spherical `(radius, azimuth_rad, elevation_rad)`.
+/// `azimuth_rad = 0` looks from `+Z` toward `target`; positive azimuth swings toward `+X`.
+pub fn CameraRig3D::orbit_at(
+  target : threep::Vector3,
+  radius : Double,
+  azimuth_rad : Double,
+  elevation_rad : Double,
+  fov : Double = 36.0,
+  aspect : Double = 16.0 / 9.0,
+  near : Double = 0.1,
+  far : Double = 100.0,
+) -> CameraPose3D {
+  let r = if radius < 0.05 { 0.05 } else { radius }
+  let max_el = threep::PI * 0.49
+  let el = threep::clamp(elevation_rad, -max_el, max_el)
+  let cos_el = el.cos()
+  let pos = threep::Vector3::new(
+    target.x + r * cos_el * azimuth_rad.sin(),
+    target.y + r * el.sin(),
+    target.z + r * cos_el * azimuth_rad.cos(),
+  )
+  CameraPose3D::{ position: pos, target, fov, aspect, near, far }
+}
+
+/// Interpolate a camera position linearly along `(from -> to)` using eased progress `eased_p`.
+pub fn CameraRig3D::dolly_between(
+  from : threep::Vector3,
+  to : threep::Vector3,
+  target : threep::Vector3,
+  eased_p : Double,
+  fov : Double = 36.0,
+  aspect : Double = 16.0 / 9.0,
+  near : Double = 0.1,
+  far : Double = 100.0,
+) -> CameraPose3D {
+  let p = film_core::clamp01(eased_p)
+  let pos = from.lerp(to, p)
+  CameraPose3D::{ position: pos, target, fov, aspect, near, far }
+}
+
+/// Stateless continuous turntable pose derived purely from absolute timestamp `t_ns`.
+pub fn CameraRig3D::turntable(
+  target : threep::Vector3,
+  radius : Double,
+  elevation_rad : Double,
+  start_azimuth_rad : Double,
+  speed_rad_per_sec : Double,
+  t_ns : Int64,
+  fov : Double = 36.0,
+  aspect : Double = 16.0 / 9.0,
+  near : Double = 0.1,
+  far : Double = 100.0,
+) -> CameraPose3D {
+  let t_sec = film_core::sec_of_ns(t_ns)
+  let az = start_azimuth_rad + speed_rad_per_sec * t_sec
+  CameraRig3D::orbit_at(target, radius, az, elevation_rad, fov=fov, aspect=aspect, near=near, far=far)
+}
+
+/// Smoothly blend two camera poses (position, look target, and FOV).
+pub fn CameraRig3D::focus_lerp(
+  a : CameraPose3D,
+  b : CameraPose3D,
+  eased_p : Double,
+) -> CameraPose3D {
+  let p = film_core::clamp01(eased_p)
+  CameraPose3D::{
+    position: a.position.lerp(b.position, p),
+    target: a.target.lerp(b.target, p),
+    fov: film_core::lerp(a.fov, b.fov, p),
+    aspect: film_core::lerp(a.aspect, b.aspect, p),
+    near: film_core::lerp(a.near, b.near, p),
+    far: film_core::lerp(a.far, b.far, p),
+  }
+}
+
+/// Apply a `CameraPose3D` to a `threep::Object3D` perspective camera and refresh matrices.
+pub fn apply_camera_pose(camera : threep::Object3D, pose : CameraPose3D) -> Unit {
+  camera.position = pose.position
+  camera.look_at(pose.target)
+  camera.update_matrix_world()
+  if camera.camera() is Some(cam) {
+    match cam.kind {
+      Perspective => {
+        cam.fov = pose.fov
+        cam.aspect = pose.aspect
+        cam.near = pose.near
+        cam.far = pose.far
+        cam.update_projection_matrix()
+      }
+      Orthographic => ()
+    }
+  }
+}
+
+/// Construct a new `threep::PerspectiveCamera` initialized to `pose`.
+pub fn CameraPose3D::to_camera(self : CameraPose3D) -> threep::Object3D {
+  let cam = threep::PerspectiveCamera::new(fov=self.fov, aspect=self.aspect, near=self.near, far=self.far)
+  apply_camera_pose(cam, self)
+  cam
+}
+
+/// Deterministically seek a `threep::AnimationAction` on `mixer` to absolute timestamp `t_ns`.
+/// Always resets action loop/enabled/paused state before calling `mixer.set_time`, preventing
+/// any accumulated `dt` drift across out-of-order chunk or random-access frame renders.
+pub fn seek_clip_at(
+  mixer : threep::AnimationMixer,
+  action : threep::AnimationAction,
+  t_ns : Int64,
+) -> Unit {
+  let t_sec = film_core::sec_of_ns(if t_ns < 0L { 0L } else { t_ns })
+  let saved_loop = action.loop
+  let saved_reps = action.repetitions
+  let saved_clamp = action.clamp_when_finished
+  let _ = action.reset()
+  action.loop = saved_loop
+  action.repetitions = saved_reps
+  action.clamp_when_finished = saved_clamp
+  let _ = action.play()
+  mixer.set_time(t_sec)
+}
+
+/// Project a 3D world-space coordinate onto 2D top-left logical viewport pixels `(x, y)`.
+/// Updates ancestor world matrices before projecting.
+/// - For `Perspective` cameras: returns `None` when the point lies on or behind the eye plane
+///   (`view_pos.z >= 0.0`). Points between the eye plane and the near clip plane
+///   (`-near < view_pos.z < 0.0`) still project and return `Some(..., visible: false)`.
+/// - For `Orthographic` cameras: projects all finite points (including negative `near` planes)
+///   and reports `visible` according to the `[near, far]` depth clip and viewport bounds.
+/// Returns `None` when the camera node is invalid, inputs are non-finite, or the projected
+/// pixel coordinates overflow to non-finite values.
+pub fn project_to_2d(
+  camera : threep::Object3D,
+  world_pos : threep::Vector3,
+  viewport_w : Double,
+  viewport_h : Double,
+) -> Option[Projected2D] {
+  if !film_core::is_finite(viewport_w) || !film_core::is_finite(viewport_h) || viewport_w <= 0.0 || viewport_h <= 0.0 {
+    return None
+  }
+  if !world_pos.is_finite() {
+    return None
+  }
+  camera.update_world_matrix(true, false)
+  let cam = match camera.camera() {
+    Some(c) => c
+    None => return None
+  }
+  let view_pos = world_pos.apply_matrix4(cam.matrix_world_inverse)
+  if !view_pos.is_finite() {
+    return None
+  }
+  match cam.kind {
+    Perspective => {
+      // Camera looks along -Z in right-handed view space; reject eye plane and behind.
+      if view_pos.z >= 0.0 {
+        return None
+      }
+    }
+    Orthographic => ()
+  }
+  let ndc = view_pos.apply_matrix4(cam.projection_matrix)
+  if !ndc.is_finite() {
+    return None
+  }
+  let x = (ndc.x * 0.5 + 0.5) * viewport_w
+  let y = (0.5 - ndc.y * 0.5) * viewport_h
+  if !film_core::is_finite(x) || !film_core::is_finite(y) {
+    return None
+  }
+  let depth = -view_pos.z
+  let span = (cam.far - cam.near).abs()
+  let near_abs = cam.near.abs()
+  let far_abs = cam.far.abs()
+  let span_tol = 1.0e-6 * span
+  let near_scaled = 1.0e-6 * (if near_abs > span { near_abs } else { span })
+  let near_rel = if near_abs > 0.0 { near_abs * 1.0e-3 } else { span_tol }
+  let near_cap = if span > 0.0 && span_tol < near_rel { span_tol } else { near_rel }
+  let near_tol = if near_scaled < near_cap { near_scaled } else { near_cap }
+  let far_scaled = 1.0e-6 * (if far_abs > span { far_abs } else { span })
+  let far_tol = if far_scaled < span_tol || span <= 0.0 { far_scaled } else { span_tol }
+  let z_ok = depth >= cam.near - near_tol && depth <= cam.far + far_tol
+  let x_tol = 1.0e-9 * (1.0 + viewport_w)
+  let y_tol = 1.0e-9 * (1.0 + viewport_h)
+  let visible = z_ok && x >= -x_tol && x <= viewport_w + x_tol && y >= -y_tol && y <= viewport_h + y_tol
+  Some(Projected2D::{ x, y, ndc_z: ndc.z, visible })
+}
