@@ -1,0 +1,295 @@
+// Post-processing preset (`StudioPost`) wrapping `EffectComposer` + internal
+// `StudioRenderPass` + optional `UnrealBloomPass` + premultiplied-alpha-aware
+// `OutputPass` (preserving AgX tone mapping, sRGB transfer, and optional 4x MSAA
+// on `HalfFloatType` targets).
+
+import "threep"
+
+// Premultiplied-alpha-safe replacement for `OutputPass` fragment shader:
+// `tDiffuse` holds premultiplied linear RGBA. Tone mapping and `sRGBTransferOETF`
+// must run on straight linear RGB (clamped to `[0, 1]`) before multiplying back by `a`,
+// so semi-transparent pixels and low-threshold bloom preserve exact alpha semantics.
+let premul_output_fragment_shader : String =
+  "precision highp float;\n" +
+  "uniform sampler2D tDiffuse;\n" +
+  "#include <tonemapping_pars_fragment>\n" +
+  "#include <colorspace_pars_fragment>\n" +
+  "varying vec2 vUv;\n" +
+  "void main() {\n" +
+  "  vec4 texel = texture2D( tDiffuse, vUv );\n" +
+  "  if ( texel.a <= 1.0e-6 ) {\n" +
+  "    gl_FragColor = vec4( 0.0 );\n" +
+  "  } else {\n" +
+  "    float a = clamp( texel.a, 0.0, 1.0 );\n" +
+  "    vec3 rgb = max( texel.rgb / a, vec3( 0.0 ) );\n" +
+  "    #ifdef LINEAR_TONE_MAPPING\n" +
+  "      rgb = LinearToneMapping( rgb );\n" +
+  "    #elif defined( REINHARD_TONE_MAPPING )\n" +
+  "      rgb = ReinhardToneMapping( rgb );\n" +
+  "    #elif defined( CINEON_TONE_MAPPING )\n" +
+  "      rgb = CineonToneMapping( rgb );\n" +
+  "    #elif defined( ACES_FILMIC_TONE_MAPPING )\n" +
+  "      rgb = ACESFilmicToneMapping( rgb );\n" +
+  "    #elif defined( AGX_TONE_MAPPING )\n" +
+  "      rgb = AgXToneMapping( rgb );\n" +
+  "    #elif defined( NEUTRAL_TONE_MAPPING )\n" +
+  "      rgb = NeutralToneMapping( rgb );\n" +
+  "    #elif defined( CUSTOM_TONE_MAPPING )\n" +
+  "      rgb = CustomToneMapping( rgb );\n" +
+  "    #endif\n" +
+  "    rgb = clamp( rgb, vec3( 0.0 ), vec3( 1.0 ) );\n" +
+  "    #ifdef SRGB_TRANSFER\n" +
+  "      rgb = sRGBTransferOETF( vec4( rgb, 1.0 ) ).rgb;\n" +
+  "    #endif\n" +
+  "    gl_FragColor = vec4( rgb * a, a );\n" +
+  "  }\n" +
+  "}\n"
+
+// Internal `Pass` that binds the frame's exact render target (set by `EffectComposer`
+// via `set_render_to_screen`) *before* calling `renderer.set_clear_color`, ensuring
+// clear-color conversion always matches the actual target color space (linear RT vs
+// output sRGB drawing buffer), and restores all renderer state on every exit path.
+struct StudioRenderPass {
+  mut scene : threep::Object3D
+  mut camera : threep::Object3D
+  mut enabled : Bool
+  mut render_to_screen : Bool
+}
+
+impl threep::Pass for StudioRenderPass {
+  fn render(
+    self : StudioRenderPass,
+    renderer : threep::WebGLRenderer,
+    write_buffer : threep::RenderTarget,
+    read_buffer : threep::RenderTarget,
+    delta_time : Double,
+    mask_active : Bool,
+  ) -> Result[Unit, String] {
+    let _ = (write_buffer, delta_time, mask_active)
+    let r = renderer
+    let old_auto_clear = r.auto_clear
+    let old_target = r.get_render_target()
+    let old_clear_color = r.clear_color
+    let old_clear_alpha = r.clear_alpha
+    r.auto_clear = false
+    if self.render_to_screen {
+      r.set_render_target()
+    } else {
+      r.set_render_target(target=read_buffer)
+    }
+    r.set_clear_color(old_clear_color, alpha=old_clear_alpha)
+    let mut result = r.clear(color=r.auto_clear_color, depth=r.auto_clear_depth)
+    if result is Ok(_) {
+      result = r.render(self.scene, self.camera)
+    }
+    match old_target {
+      Some(rt) => r.set_render_target(target=rt)
+      None => r.set_render_target()
+    }
+    r.set_clear_color(old_clear_color, alpha=old_clear_alpha)
+    r.auto_clear = old_auto_clear
+    result
+  }
+
+  fn compile(
+    self : StudioRenderPass,
+    renderer : threep::WebGLRenderer,
+    write_buffer : threep::RenderTarget,
+    read_buffer : threep::RenderTarget,
+  ) -> Result[Unit, String] {
+    let _ = write_buffer
+    let old_target = renderer.get_render_target()
+    if self.render_to_screen {
+      renderer.set_render_target()
+    } else {
+      renderer.set_render_target(target=read_buffer)
+    }
+    let result = renderer.compile(self.scene, self.camera)
+    match old_target {
+      Some(rt) => renderer.set_render_target(target=rt)
+      None => renderer.set_render_target()
+    }
+    result
+  }
+
+  fn set_size(self : StudioRenderPass, width : Int, height : Int) -> Unit {
+    let _ = (self, width, height)
+  }
+
+  fn is_enabled(self : StudioRenderPass) -> Bool {
+    self.enabled
+  }
+
+  fn swaps_buffers(self : StudioRenderPass) -> Bool {
+    false
+  }
+
+  fn set_render_to_screen(self : StudioRenderPass, on : Bool) -> Unit {
+    self.render_to_screen = on
+  }
+
+  fn dispose(self : StudioRenderPass, renderer : threep::WebGLRenderer) -> Unit {
+    let _ = (self, renderer)
+  }
+}
+
+/// Managed `EffectComposer` chain for keynote-grade bloom and AgX output transfer.
+/// All mutable pass fields remain private so the pipeline order and clear-color
+/// invariants cannot be broken by external mutations. `OutputPass` is always enabled
+/// to preserve premultiplied alpha and linear-to-sRGB / tone-mapping transfer;
+/// disable tone mapping with `NoToneMapping`, toggle bloom with `set_bloom_enabled`,
+/// or bypass post-processing entirely with `studio.set_post(None)`.
+pub struct StudioPost {
+  priv composer : threep::EffectComposer
+  priv render_pass : StudioRenderPass
+  priv bloom_pass : Option[threep::UnrealBloomPass]
+  pub samples : Int
+  priv mut disposed : Bool
+}
+
+/// Build a `StudioPost` pipeline over `renderer`.
+/// Defaults keep bloom restrained (`strength = 0.14`, `radius = 0.30`, `threshold = 1.30`)
+/// so only HDR emissive silicon/LED accents glow without softening metallic chamfers,
+/// and request `samples = 4` MSAA on the composer's `HalfFloatType` render targets.
+pub fn StudioPost::new(
+  renderer : threep::WebGLRenderer,
+  scene : threep::Object3D,
+  camera : threep::Object3D,
+  enable_bloom : Bool = true,
+  bloom_strength : Double = 0.14,
+  bloom_radius : Double = 0.30,
+  bloom_threshold : Double = 1.30,
+  samples : Int = 4,
+) -> Result[StudioPost, String] {
+  let (w, h) = renderer.get_size()
+  let ratio = renderer.get_pixel_ratio()
+  let rw = (w.to_double() * ratio).floor().to_int().max(1)
+  let rh = (h.to_double() * ratio).floor().to_int().max(1)
+  let eff_samples = if samples > 0 { 4 } else { 0 }
+  let rt = threep::RenderTarget::new(
+    rw,
+    rh,
+    data_type=threep::DataType::HalfFloatType,
+    samples=eff_samples,
+  )
+  rt.texture.name = "EffectComposer.rt1"
+  let composer = threep::EffectComposer::new(renderer, render_target=rt)
+  let render_pass = StudioRenderPass::{
+    scene,
+    camera,
+    enabled: true,
+    render_to_screen: false,
+  }
+  composer.add_pass(render_pass)
+  let bloom_pass = if enable_bloom {
+    let bp = threep::UnrealBloomPass::new(
+      threep::Vector2::new(w.to_double(), h.to_double()),
+      strength=bloom_strength,
+      radius=bloom_radius,
+      threshold=bloom_threshold,
+    )
+    composer.add_pass(bp)
+    Some(bp)
+  } else {
+    None
+  }
+  let output_pass = threep::OutputPass::new()
+  if output_pass.material.shader is Some(src) {
+    src.fragment_shader = premul_output_fragment_shader
+    output_pass.material.needs_update()
+  }
+  composer.add_pass(output_pass)
+  Ok(StudioPost::{
+    composer,
+    render_pass,
+    bloom_pass,
+    samples: eff_samples,
+    disposed: false,
+  })
+}
+
+/// Return whether this `StudioPost` pipeline has been disposed.
+pub fn StudioPost::is_disposed(self : StudioPost) -> Bool {
+  self.disposed
+}
+
+/// Enable or disable the bloom pass (no-op if constructed with `enable_bloom = false`).
+pub fn StudioPost::set_bloom_enabled(self : StudioPost, enabled : Bool) -> Unit {
+  if self.disposed {
+    return
+  }
+  if self.bloom_pass is Some(bp) {
+    bp.enabled = enabled
+  }
+}
+
+/// Return whether the bloom pass is present and enabled.
+pub fn StudioPost::bloom_enabled(self : StudioPost) -> Bool {
+  if self.disposed {
+    return false
+  }
+  match self.bloom_pass {
+    Some(bp) => bp.enabled
+    None => false
+  }
+}
+
+/// Update bloom parameters (no-op for omitted fields or when constructed without bloom).
+pub fn StudioPost::set_bloom(
+  self : StudioPost,
+  strength? : Double,
+  radius? : Double,
+  threshold? : Double,
+) -> Unit {
+  if self.disposed {
+    return
+  }
+  if self.bloom_pass is Some(bp) {
+    if strength is Some(s) {
+      bp.strength = s
+    }
+    if radius is Some(r) {
+      bp.radius = r
+    }
+    if threshold is Some(t) {
+      bp.threshold = t
+    }
+  }
+}
+
+/// Resize internal composer render targets and bloom mip pyramid.
+pub fn StudioPost::set_size(self : StudioPost, width : Int, height : Int) -> Unit {
+  if self.disposed || width <= 0 || height <= 0 {
+    return
+  }
+  self.composer.set_size(width, height)
+}
+
+/// Run the full post-processing stack deterministically (zero delta accumulation).
+/// `StudioRenderPass` binds the frame's real render target before computing the clear
+/// color, and renderer clear state is restored after `EffectComposer::render`.
+pub fn StudioPost::render(
+  self : StudioPost,
+  scene : threep::Object3D,
+  camera : threep::Object3D,
+) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("StudioPost is disposed")
+  }
+  self.render_pass.scene = scene
+  self.render_pass.camera = camera
+  let old_cc = self.composer.renderer.clear_color
+  let old_ca = self.composer.renderer.clear_alpha
+  let res = self.composer.render(delta_time=0.0)
+  self.composer.renderer.set_clear_color(old_cc, alpha=old_ca)
+  res
+}
+
+/// Dispose all composer and pass render targets. Safe to call more than once.
+pub fn StudioPost::dispose(self : StudioPost) -> Unit {
+  if self.disposed {
+    return
+  }
+  self.disposed = true
+  self.composer.dispose()
+}

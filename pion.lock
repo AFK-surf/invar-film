@@ -16,6 +16,13 @@ rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
 subdir = "packages/base64"
 
 [[package]]
+name = "chisel"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:chisel-v0.1.0"
+rev = "0e97af31ab4455e403ef7cb67103a0262e0f0b60"
+subdir = "packages/chisel"
+
+[[package]]
 name = "color"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:015cbdd5c5e7c3c855aabad417d4b09cebcdb53f"
@@ -140,6 +147,20 @@ git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:015cbdd5c5e7c3c855aabad417d4b09cebcdb53f"
 rev = "015cbdd5c5e7c3c855aabad417d4b09cebcdb53f"
 subdir = "packages/text"
+
+[[package]]
+name = "threep"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:threep-v0.1.0"
+rev = "77d021cfeea5cdf7efb2c6ba95d4a9e6526e08cb"
+subdir = "packages/threep"
+
+[[package]]
+name = "threep_gpu"
+git = "https://github.com/AFK-surf/pion-native.git"
+ref = "tag:threep_gpu-v0.1.0"
+rev = "cc96c1b17751fe1f5dc495b4e82063be434e8815"
+subdir = "packages/threep_gpu"
 
 [[package]]
 name = "thumbhash"

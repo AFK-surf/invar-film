@@ -32,6 +32,8 @@ pub struct ParamEntry {
   pub overridden : Bool
 }
 
+let transparent_param_key : String = "__invar_film_transparent"
+
 pub struct ParamValues {
   pub entries : Array[ParamEntry]
 }
@@ -359,6 +361,9 @@ pub fn resolve_params(
 ) -> Result[ParamValues, String] {
   let entries : Array[ParamEntry] = []
   for sp in specs {
+    if sp.key == transparent_param_key {
+      return Err("param key '" + sp.key + "' is reserved")
+    }
     entries.push(ParamEntry::{ key: sp.key, value: default_value_for(sp)?, overridden: false })
   }
   let trimmed = json_text.trim()
@@ -395,6 +400,39 @@ pub fn resolve_params(
     entries[idx] = ParamEntry::{ key: k, value: validate_spec_value(specs[idx], raw)?, overridden: true }
   }
   Ok(ParamValues::{ entries })
+}
+
+/// Return a copy of `ParamValues` carrying the host's `--transparent` render flag
+/// under a reserved hidden entry so `ParamValues::{ entries: [] }` stays compatible.
+pub fn ParamValues::with_transparent(self : ParamValues, transparent : Bool) -> ParamValues {
+  let next : Array[ParamEntry] = []
+  for e in self.entries {
+    if e.key != transparent_param_key {
+      next.push(e)
+    }
+  }
+  if transparent {
+    next.push(ParamEntry::{
+      key: transparent_param_key,
+      value: ParamValue::ChoiceVal("true"),
+      overridden: false,
+    })
+  }
+  ParamValues::{ entries: next }
+}
+
+/// True when the host enabled `--transparent` for this render invocation.
+pub fn ParamValues::is_transparent(self : ParamValues) -> Bool {
+  for e in self.entries {
+    if e.key == transparent_param_key {
+      return match e.value {
+        ChoiceVal(s) => s == "true"
+        StringVal(s) => s == "true"
+        _ => false
+      }
+    }
+  }
+  false
 }
 
 /// Parse a `k=v` CLI override string.

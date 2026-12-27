@@ -1441,3 +1441,87 @@ test "appspec parity: resize, view fault, corner fault, frame bounds, odd dims, 
   }
   let _ = fs::remove_dir(w, dir)
 }
+
+test "render_film passes identical effective_params (with transparent) to build and audio" (w : World) {
+  if !gpu_backend_available() {
+    return
+  }
+  let dir = match film_encode::make_temp_dir(w, "film-host-params-parity") {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
+  let seen_build : Array[Bool] = []
+  let seen_audio : Array[Bool] = []
+  let seen_flags : Array[Int] = []
+  let p_specs = [film_core::int_param("flag", "Flag", 1, 0, 100)]
+  let base_params = match film_core::resolve_params(p_specs, [("flag", "7")]) {
+    Ok(p) => p
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  let spec = FilmSpec::{
+    id: "params_parity",
+    title: "Params Parity",
+    width: 64.0,
+    height: 64.0,
+    scale: 1.0,
+    fps_num: 30,
+    fps_den: 1,
+    duration_ns: film_core::frame_time_ns(2, 30, 1),
+    dark: true,
+    clear_r: 0.0,
+    clear_g: 0.0,
+    clear_b: 0.0,
+    grid: film_core::BeatGrid::new(120.0),
+    cuts: [],
+    holds: [],
+    param_specs: p_specs,
+    build: fn(root : view::View, _t : Int64, p : film_core::ParamValues) {
+      seen_build.push(p.is_transparent())
+      seen_flags.push(p.get_int("flag", 0))
+      let _ = root.w(64.0).h(64.0)
+    },
+    install_fonts: None,
+    required_glyphs: "",
+    audio: Some(fn(p : film_core::ParamValues) {
+      seen_audio.push(p.is_transparent())
+      seen_flags.push(p.get_int("flag", 0))
+      film_audio::AudioBuffer::silence(film_core::frame_time_ns(2, 30, 1))
+    }),
+  }
+  let tr_mov = dir + "/tr.mov"
+  let tr_wav = dir + "/tr.wav"
+  match render_film(w, spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::Prores4444, tr_mov, base_params),
+    transparent: true,
+    include_audio: true,
+    audio_out_wav: tr_wav,
+  }) {
+    Ok(_) => ()
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "transparent parity render failed: " + e); return }
+  }
+  assert(seen_build.length() >= 1 && seen_audio.length() == 1)
+  assert(!base_params.is_transparent(), "caller params must remain unmodified")
+  for v in seen_build { assert(v, "build must see is_transparent() == true") }
+  assert(seen_audio[0], "audio must see is_transparent() == true")
+  for f in seen_flags { assert(f == 7, "regular override flag=7 must be preserved") }
+  let _ = fs::remove_file(w, tr_mov)
+  let _ = fs::remove_file(w, tr_wav)
+
+  seen_build.clear()
+  seen_audio.clear()
+  seen_flags.clear()
+  let opq_mov = dir + "/opq.mov"
+  match render_film(w, spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::Prores4444, opq_mov, base_params),
+    transparent: false,
+    include_audio: true,
+  }) {
+    Ok(_) => ()
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "opaque parity render failed: " + e); return }
+  }
+  assert(seen_build.length() >= 1 && seen_audio.length() == 1)
+  for v in seen_build { assert(!v, "opaque build must see is_transparent() == false") }
+  assert(!seen_audio[0], "opaque audio must see is_transparent() == false")
+  let _ = fs::remove_file(w, opq_mov)
+  let _ = fs::remove_dir(w, dir)
+}

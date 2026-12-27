@@ -1,0 +1,50 @@
+// External 3D asset loaders (glTF 2.0 / GLB, Wavefront OBJ, Binary/ASCII STL)
+// backed purely by `threep` and `pion-packages`.
+
+import "fs"
+import "threep"
+
+/// Parse an in-memory `.glb` or self-contained `.gltf` buffer into a `threep::GltfResult`.
+pub fn load_glb_bytes(bytes : Bytes) -> Result[threep::GltfResult, String] {
+  let loader = threep::GLTFLoader::new()
+  loader.parse(bytes)
+}
+
+/// Read a `.glb` or self-contained `.gltf` file from disk and parse it with `GLTFLoader`.
+pub fn load_glb_file(w : World, path : String) -> Result[threep::GltfResult, String] {
+  let bytes = match fs::read_file(w, path) {
+    Ok(b) => b
+    Err(_) => return Err("load_glb_file: failed to read '" + path + "'")
+  }
+  load_glb_bytes(bytes)
+}
+
+/// Parse Wavefront `.obj` bytes into a `threep::Object3D` group.
+pub fn load_obj_bytes(bytes : Bytes) -> Result[threep::Object3D, String] {
+  let loader = threep::OBJLoader::new()
+  loader.parse_bytes(bytes)
+}
+
+/// Read a Wavefront `.obj` file from disk and parse it into a `threep::Object3D` group.
+pub fn load_obj_file(w : World, path : String) -> Result[threep::Object3D, String] {
+  let bytes = match fs::read_file(w, path) {
+    Ok(b) => b
+    Err(_) => return Err("load_obj_file: failed to read '" + path + "'")
+  }
+  load_obj_bytes(bytes)
+}
+
+/// Parse binary or ASCII `.stl` bytes into a `threep::BufferGeometry`.
+pub fn load_stl_bytes(bytes : Bytes) -> Result[threep::BufferGeometry, String] {
+  let loader = threep::STLLoader::new()
+  loader.parse(bytes)
+}
+
+/// Read a binary or ASCII `.stl` file from disk and parse it into a `threep::BufferGeometry`.
+pub fn load_stl_file(w : World, path : String) -> Result[threep::BufferGeometry, String] {
+  let bytes = match fs::read_file(w, path) {
+    Ok(b) => b
+    Err(_) => return Err("load_stl_file: failed to read '" + path + "'")
+  }
+  load_stl_bytes(bytes)
+}

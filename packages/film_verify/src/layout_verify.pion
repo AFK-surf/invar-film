@@ -384,6 +384,7 @@ fn build_cpu_drawn(
   // mount multiple full-canvas high-DPI `ui_svg::Svg` layers (e.g. 2400x1350 RGBA = ~12.4 MiB each)
   // that exceed `Tester`'s default 4 MiB unit-test leak guard.
   ui::host_image_bytes_known([("invar_film_verify", 256 * 1024 * 1024)])
+  let saved_layer_supported = hostapi::host_ext().layer_supported
   let t = ui::Tester::tree(
     builder,
     w=spec.width,
@@ -408,6 +409,7 @@ fn build_cpu_drawn(
       ui_svg::enable()
       let ext = hostapi::host_ext()
       let prev_bbox = ext.glyph_ink_bbox
+      ext.layer_supported = fn() -> Bool { false }
       let has_native_glyphs = film_host::try_attach_native_glyph_bbox()
       match spec.install_fonts {
         Some(f) => match f() {
@@ -434,6 +436,7 @@ fn build_cpu_drawn(
     None => []
   }
   t.dispose(keep_glyph_atlas=false)
+  hostapi::host_ext().layer_supported = saved_layer_supported
   match font_err.v {
     Some(e) => return Err("font setup failed: " + e)
     None => ()

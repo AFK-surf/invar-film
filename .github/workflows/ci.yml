@@ -54,22 +54,73 @@ jobs:
 
       - name: Repository hygiene checks
         run: |
-          if git ls-files | grep -E '\.py$'; then
+          check_absent() {
+            desc="$1"
+            shift
+            set +e
+            git grep -nE "$@"
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              echo "error: $desc"
+              exit 1
+            elif [ "$rc" -gt 1 ]; then
+              echo "error: git grep failed ($rc) while checking: $desc"
+              exit 1
+            fi
+          }
+          set +e
+          py_hits=$(git ls-files -z | tr '\0' '\n' | grep -E '\.py$')
+          py_rc=$?
+          set -e
+          if [ "$py_rc" -eq 0 ]; then
+            echo "$py_hits"
             echo "error: Python files are forbidden in invar-film"
             exit 1
-          fi
-          if git ls-files '*.toml' | xargs grep -nE 'prebuilt *= *"gpl"'; then
-            echo "error: GPL FFmpeg prebuilt is forbidden"
+          elif [ "$py_rc" -gt 1 ]; then
+            echo "error: failed checking for Python files ($py_rc)"
             exit 1
           fi
-          if git ls-files '*.pion' '*.toml' '*.md' | xargs grep -nE '/Users/|/home/[a-zA-Z0-9_-]+'; then
-            echo "error: local absolute paths are forbidden"
+          check_absent "GPL FFmpeg prebuilt is forbidden" "prebuilt[[:space:]]*=[[:space:]]*['\"]gpl['\"]" -- '*.toml'
+          check_absent "local absolute paths are forbidden" '/Users/|/home/[a-zA-Z0-9_-]+' -- '*.pion' '*.toml' '*.md'
+          set +e
+          pion_gpl_hits=$(git grep -nE 'libx264|libx265|allow_sw' -- '*.pion')
+          pg_rc=$?
+          set -e
+          if [ "$pg_rc" -gt 1 ]; then
+            echo "error: git grep failed ($pg_rc) while checking forbidden GPL encoders in *.pion"
             exit 1
+          elif [ "$pg_rc" -eq 0 ]; then
+            filtered=$(printf '%s\n' "$pion_gpl_hits" \
+              | grep -Ev '^[^:]+:[0-9]+:[[:space:]]*//' \
+              | grep -Ev '^packages/film_encode/src/film_encode_test\.pion:[0-9]+:(test "probe reports LGPL FFmpeg, strict profiles, and no allow_sw" \{|[[:space:]]*assert\(k != "allow_sw", "allow_sw must never be passed to VideoToolbox"\))$' \
+              || true)
+            if [ -n "$filtered" ]; then
+              printf '%s\n' "$filtered"
+              echo "error: forbidden GPL encoder or allow_sw option detected in *.pion"
+              exit 1
+            fi
           fi
-          if git ls-files 'packages/**/*.pion' 'examples/**/*.pion' | grep -v '_test\.pion$' | xargs grep -nE '"libx264"|"libx265"|"allow_sw"'; then
-            echo "error: forbidden GPL encoder or allow_sw option detected"
+          set +e
+          wf_gpl_hits=$(git grep -nE 'libx264|libx265|allow_sw' -- '.github/workflows/*.yml' '.github/workflows/*.yaml')
+          wg_rc=$?
+          set -e
+          if [ "$wg_rc" -gt 1 ]; then
+            echo "error: git grep failed ($wg_rc) while checking forbidden GPL encoders in workflows"
             exit 1
+          elif [ "$wg_rc" -eq 0 ]; then
+            wf_filtered=$(printf '%s\n' "$wf_gpl_hits" \
+              | grep -Ev '^\.github/workflows/ci\.yml:[0-9]+:[[:space:]]*(pion_gpl_hits|wf_gpl_hits)=\$\(git grep ' \
+              | grep -Ev '^\.github/workflows/ci\.yml:[0-9]+:[[:space:]]*echo "error: .*forbidden GPL encoder' \
+              | grep -Ev "^\.github/workflows/ci\.yml:[0-9]+:[[:space:]]*\| grep -Ev '\^packages/film_encode/src/film_encode_test\\\\\.pion:" \
+              || true)
+            if [ -n "$wf_filtered" ]; then
+              printf '%s\n' "$wf_filtered"
+              echo "error: forbidden GPL encoder or allow_sw option detected in workflow"
+              exit 1
+            fi
           fi
+          check_absent "deprecated chisel/threep repository reference detected" 'zzj3720[/]chisel|AFK-surf[/]threep' -- .
 
       - name: Test film_core
         run: |
@@ -98,8 +149,9 @@ jobs:
       - name: Install Linux native link deps for CLI build
         run: |
           t0=$(date +%s)
+          deps="libgtk-4-dev libepoxy-dev libegl1 libgles2 libegl-mesa0 libgl1-mesa-dri"
           deps_ok=1
-          for pkg in libgtk-4-dev libepoxy-dev; do
+          for pkg in $deps; do
             if ! dpkg-query -W -f='${db:Status-Status}\n' "$pkg" 2>/dev/null | grep -qx installed; then
               deps_ok=0
               break
@@ -107,10 +159,16 @@ jobs:
           done
           if [ "$deps_ok" -eq 0 ]; then
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update -qq
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends libgtk-4-dev libepoxy-dev
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends $deps
           else
-            echo "libgtk-4-dev and libepoxy-dev already installed"
+            echo "Linux native link and Mesa EGL/GLES deps already installed"
           fi
+          for pkg in $deps; do
+            if ! dpkg-query -W -f='${db:Status-Status}\n' "$pkg" 2>/dev/null | grep -qx installed; then
+              echo "error: required Linux package not installed: $pkg"
+              exit 1
+            fi
+          done
           dt=$(( $(date +%s) - t0 ))
           echo "Linux apt install took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::Linux apt install took ${dt}s (>60s)"; fi
@@ -131,14 +189,50 @@ jobs:
           echo "film_verify tests took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::film_verify tests took ${dt}s (>60s)"; fi
 
-      - name: Build invar-film CLI on Linux
+      - name: Test film_3d (ThreeP GLES3/Mesa + Chisel-Pipe + AgX + IBL + Bloom)
+        run: |
+          t0=$(date +%s)
+          pionc test --json packages/film_3d
+          dt=$(( $(date +%s) - t0 ))
+          echo "film_3d tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::film_3d tests took ${dt}s (>60s)"; fi
+
+      - name: Build invar-film CLI (zero 3D symbols), run 3D showcase multi-capture smoke, and check product_3d init
         run: |
           t0=$(date +%s)
           mkdir -p out
           pionc build -o out/invar-film packages/invar_film_cli
+          nm out/invar-film > out/invar-film.nm
+          set +e
+          grep -iE 'threep|chisel|film_3d|film_u3d' out/invar-film.nm
+          grc=$?
+          set -e
+          rm -f out/invar-film.nm
+          if [ "$grc" -eq 0 ]; then
+            echo "error: 2D CLI binary must not link threep/chisel/film_3d/film_u3d symbols"
+            exit 1
+          elif [ "$grc" -gt 1 ]; then
+            echo "error: symbol check failed ($grc)"
+            exit 1
+          fi
+          pionc build -o out/hardware_showcase_3d examples/hardware_showcase_3d
+          ./out/hardware_showcase_3d verify --json
+          ./out/hardware_showcase_3d scout --out-dir out/hw_scout --json
+          test -s out/hw_scout/scout.json
+          ./out/hardware_showcase_3d render --at f0 --transparent --profile png --out out/hw_alpha.png
+          test -s out/hw_alpha.png
+          TMPDIR_EXT=$(mktemp -d)
+          trap 'rm -rf "$TMPDIR_EXT"' EXIT
+          REPO_ROOT="$PWD"
+          HEAD_SHA=$(git rev-parse HEAD)
+          ./out/invar-film init "$TMPDIR_EXT/product_3d" --template product_3d
+          for pkg in film_core film_audio film_encode film_host film_stage film_3d; do
+            sed -i "s|{ git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/${pkg}\" }|{ git = \"file://${REPO_ROOT}\", rev = \"${HEAD_SHA}\", subdir = \"packages/${pkg}\" }|g" "$TMPDIR_EXT/product_3d/pion.toml"
+          done
+          pionc check "$TMPDIR_EXT/product_3d"
           dt=$(( $(date +%s) - t0 ))
-          echo "Linux CLI build took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::Linux CLI build took ${dt}s (>60s)"; fi
+          echo "Linux CLI build and 3D smoke took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::Linux CLI build and 3D smoke took ${dt}s (>60s)"; fi
 
       - name: Save cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -215,6 +309,14 @@ jobs:
           echo "film_verify tests took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::film_verify tests took ${dt}s (>60s)"; fi
 
+      - name: Test film_3d (ThreeP Metal + Chisel-Pipe + AgX + IBL + Bloom)
+        run: |
+          t0=$(date +%s)
+          pionc test --json packages/film_3d
+          dt=$(( $(date +%s) - t0 ))
+          echo "film_3d tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::film_3d tests took ${dt}s (>60s)"; fi
+
       - name: Test invar_film_cli (init sentinel & templates)
         run: |
           t0=$(date +%s)
@@ -223,13 +325,38 @@ jobs:
           echo "invar_film_cli tests took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::invar_film_cli tests took ${dt}s (>60s)"; fi
 
-      - name: Build invar-film CLI
+      - name: Test hardware_showcase_3d (verify, cross-Tester stills, transparent alpha)
+        run: |
+          t0=$(date +%s)
+          pionc test --json examples/hardware_showcase_3d
+          dt=$(( $(date +%s) - t0 ))
+          echo "hardware_showcase_3d tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::hardware_showcase_3d tests took ${dt}s (>60s)"; fi
+
+      - name: Build invar-film CLI (zero 3D symbols) and standalone 3D runner
         run: |
           t0=$(date +%s)
           mkdir -p out
           pionc build --release -o out/invar-film packages/invar_film_cli
           if [ -x out/invar-film-arm64_apple ] && [ ! -e out/invar-film ]; then
             ln -s invar-film-arm64_apple out/invar-film
+          fi
+          nm out/invar-film > out/invar-film.nm
+          set +e
+          grep -iE 'threep|chisel|film_3d|film_u3d' out/invar-film.nm
+          grc=$?
+          set -e
+          rm -f out/invar-film.nm
+          if [ "$grc" -eq 0 ]; then
+            echo "error: 2D CLI binary must not link threep/chisel/film_3d/film_u3d symbols"
+            exit 1
+          elif [ "$grc" -gt 1 ]; then
+            echo "error: symbol check failed ($grc)"
+            exit 1
+          fi
+          pionc build --release -o out/hardware_showcase_3d examples/hardware_showcase_3d
+          if [ -x out/hardware_showcase_3d-arm64_apple ] && [ ! -e out/hardware_showcase_3d ]; then
+            ln -s hardware_showcase_3d-arm64_apple out/hardware_showcase_3d
           fi
           dt=$(( $(date +%s) - t0 ))
           echo "CLI build took ${dt}s"
@@ -251,6 +378,11 @@ jobs:
           ./out/invar-film verify architecture_blueprint --json
           ./out/invar-film verify relay_pulse --json
           ./out/invar-film verify stage_showcase --json
+          ./out/hardware_showcase_3d verify --json
+          ./out/hardware_showcase_3d scout --out-dir out/hw_scout --json
+          test -s out/hw_scout/scout.json
+          ./out/hardware_showcase_3d render --at f0 --transparent --profile png --out out/hw_alpha.png
+          test -s out/hw_alpha.png
           ./out/invar-film qa out/joined.mp4 --audio-wav out/mix.wav --json
           ./out/invar-film sheet out/joined.mp4 --cols 3 --audio-wav out/mix.wav --out out/sheet.png --json
           test -s out/sheet.png
@@ -266,9 +398,9 @@ jobs:
           trap 'rm -rf "$TMPDIR_EXT"' EXIT
           REPO_ROOT="$PWD"
           HEAD_SHA=$(git rev-parse HEAD)
-          for tpl in motion concept diagram promo ui-demo; do
+          for tpl in motion concept diagram promo ui-demo product_3d; do
             ./out/invar-film init "$TMPDIR_EXT/$tpl" --template "$tpl"
-            for pkg in film_core film_audio film_encode film_host; do
+            for pkg in film_core film_audio film_encode film_host film_stage film_3d; do
               sed -i '' "s|{ git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/${pkg}\" }|{ git = \"file://${REPO_ROOT}\", rev = \"${HEAD_SHA}\", subdir = \"packages/${pkg}\" }|g" "$TMPDIR_EXT/$tpl/pion.toml"
             done
             pionc check "$TMPDIR_EXT/$tpl"

@@ -1,0 +1,686 @@
+// Flagship 2x (2560x1440) pure-Pion 3D+2D fused hardware cutaway showcase.
+// - Sculpted in memory with Chisel-Pipe DSL -> glTF 2.0 `.glb` -> `threep`
+// - Studio softbox IBL + AgX tone mapping + 4x MSAA + PCF soft shadows + Bloom
+// - Stateless absolute-clock `t_ns` orbit + staggered exploded-view choreography
+// - Sub-pixel `project_to_2d` anchors driving Liquid Glass callout cards & leader lines
+// - Beat-synchronized `film_audio` soundtrack mastered to -16 LUFS / -1.5 dBTP
+
+import "film_3d"
+import "film_audio"
+import "film_core"
+import "film_host"
+import "film_stage"
+import "hostapi"
+import "paint"
+import "threep"
+import "ui_svg"
+import "view"
+
+let logical_w : Double = 1280.0
+let logical_h : Double = 720.0
+let stage_scale : Double = 2.0
+let duration_sec : Double = 5.0
+let bpm : Double = 120.0
+
+// Parametric Chisel-Pipe CNC compute module (Z-up modeling coords -> Y-up glTF).
+let module_dsl : String =
+  "# M-Core Compute Module — watertight CNC multi-part assembly\n" +
+  "_cavity = box(1.98, 1.32, 0.40) | move(0.0, 0.0, 0.10)\n" +
+  "chassis_base = box(2.40, 1.72, 0.50)\n" +
+  "  | bevel(vertical, 0.16, segs=3)\n" +
+  "  | cut(_cavity)\n" +
+  "  | cut(cyl(0.065, 0.80, segs=16), at=[(-0.98, -0.64, 0.12), (-0.98, 0.64, 0.12), (0.98, -0.64, 0.12), (0.98, 0.64, 0.12)])\n" +
+  "  | mat(\"anodized_slate\", color=(0.10, 0.12, 0.16), metallic=0.88, roughness=0.28)\n" +
+  "pcb_carrier = box(1.90, 1.24, 0.07)\n" +
+  "  | bevel(vertical, 0.05, segs=2)\n" +
+  "  | move(0.0, 0.0, -0.06)\n" +
+  "  | mat(\"obsidian_pcb\", color=(0.04, 0.11, 0.10), metallic=0.14, roughness=0.52)\n" +
+  "_pad_f = box(1.42, 0.10, 0.032) | move(0.0, -0.50, -0.01)\n" +
+  "_pad_b = box(1.42, 0.10, 0.032) | move(0.0, 0.50, -0.01)\n" +
+  "gold_bus = _pad_f | union(_pad_b)\n" +
+  "  | mat(\"machined_gold\", color=(0.95, 0.73, 0.24), metallic=0.96, roughness=0.20)\n" +
+  "compute_die = box(0.74, 0.74, 0.08)\n" +
+  "  | bevel(all, 0.02)\n" +
+  "  | move(0.0, 0.0, 0.015)\n" +
+  "  | mat(\"silicon_core\", color=(0.10, 0.72, 1.00), metallic=0.22, roughness=0.14, emissive=(0.14, 0.84, 1.00))\n" +
+  "_hs_base = box(1.86, 1.18, 0.045) | move(0.0, 0.0, 0.085)\n" +
+  "_f0 = box(0.10, 1.10, 0.13) | move(-0.66, 0.0, 0.165)\n" +
+  "_f1 = box(0.10, 1.10, 0.13) | move(-0.44, 0.0, 0.165)\n" +
+  "_f2 = box(0.10, 1.10, 0.13) | move(-0.22, 0.0, 0.165)\n" +
+  "_f3 = box(0.10, 1.10, 0.13) | move(0.00, 0.0, 0.165)\n" +
+  "_f4 = box(0.10, 1.10, 0.13) | move(0.22, 0.0, 0.165)\n" +
+  "_f5 = box(0.10, 1.10, 0.13) | move(0.44, 0.0, 0.165)\n" +
+  "_f6 = box(0.10, 1.10, 0.13) | move(0.66, 0.0, 0.165)\n" +
+  "heatsink = _hs_base | union(_f0) | union(_f1) | union(_f2) | union(_f3) | union(_f4) | union(_f5) | union(_f6)\n" +
+  "  | mat(\"satin_aluminum\", color=(0.74, 0.78, 0.85), metallic=0.94, roughness=0.22)\n" +
+  "_win = box(1.36, 0.74, 0.30) | bevel(vertical, 0.08, segs=2)\n" +
+  "top_shell = box(2.40, 1.72, 0.12)\n" +
+  "  | bevel(vertical, 0.16, segs=3)\n" +
+  "  | cut(_win)\n" +
+  "  | cut(cyl(0.065, 0.30, segs=16), at=[(-0.98, -0.64, 0.0), (-0.98, 0.64, 0.0), (0.98, -0.64, 0.0), (0.98, 0.64, 0.0)])\n" +
+  "  | move(0.0, 0.0, 0.31)\n" +
+  "  | mat(\"titanium_shroud\", color=(0.24, 0.28, 0.34), metallic=0.90, roughness=0.23)\n"
+
+struct PartRef {
+  node : threep::Object3D
+  base_x : Double
+  base_y : Double
+  base_z : Double
+}
+
+fn capture_part_ref(root : threep::Object3D, name : String) -> Option[PartRef] {
+  match root.get_object_by_name(name) {
+    Some(n) => Some(PartRef::{ node: n, base_x: n.position.x, base_y: n.position.y, base_z: n.position.z })
+    None => None
+  }
+}
+
+fn offset_part_y(r : Option[PartRef], dy : Double) -> Unit {
+  match r {
+    Some(p) => p.node.set_position(p.base_x, p.base_y + dy, p.base_z)
+    None => ()
+  }
+}
+
+struct ShowcaseRuntime {
+  studio : film_3d::Studio3D
+  scene : threep::Object3D
+  camera : threep::Object3D
+  floor : threep::Object3D
+  assembly : threep::Object3D
+  part_pcb : Option[PartRef]
+  part_bus : Option[PartRef]
+  part_die : Option[PartRef]
+  part_heatsink : Option[PartRef]
+  part_top : Option[PartRef]
+}
+
+let runtime_cache : Array[Option[ShowcaseRuntime]] = [None]
+
+/// Release the cached `ShowcaseRuntime`, breaking `Object3D` reference cycles in `scene`
+/// and disposing GPU resources held by `Studio3D`. Safe to call multiple times.
+pub fn release_runtime() -> Unit {
+  match runtime_cache[0] {
+    Some(rt) => {
+      runtime_cache[0] = None
+      film_3d::dispose_scene(rt.scene)
+      rt.studio.dispose()
+    }
+    None => ()
+  }
+}
+
+pub fn param_specs() -> Array[film_core::ParamSpec] {
+  [
+    film_core::color_param("accent", "HUD accent color", "#38BDF8"),
+    film_core::float_param("explode_scale", "Exploded view separation scale", 1.0, 0.5, 1.35),
+  ]
+}
+
+struct RigSnapshot {
+  explode : Double
+  callout_alpha : Double
+  dy_pcb : Double
+  dy_die : Double
+  dy_hs : Double
+  dy_top : Double
+  rot_y : Double
+  pose : film_3d::CameraPose3D
+}
+
+fn eval_rig(t_ns : Int64, explode_scale : Double) -> RigSnapshot {
+  let t = film_core::sec_of_ns(t_ns)
+  // Smooth exploded choreography: hero hold -> stagger expand -> hold -> re-assemble
+  let open_p = if t < 0.85 {
+    0.0
+  } else if t < 2.15 {
+    film_core::ease_in_out_cubic((t - 0.85) / 1.30)
+  } else if t < 4.05 {
+    1.0
+  } else if t < 4.85 {
+    1.0 - film_core::ease_in_out_cubic((t - 4.05) / 0.80)
+  } else {
+    0.0
+  }
+  let explode = open_p * explode_scale
+
+  // Staggered vertical offsets (glTF Y-up) with calm weighted cubic easing (zero harsh strobe/pop).
+  let stage_factor = fn(start_t : Double, dur_t : Double) -> Double {
+    if t < 3.95 {
+      if t < start_t { 0.0 } else { film_core::ease_in_out_cubic(film_core::clamp01((t - start_t) / dur_t)) }
+    } else {
+      1.0 - film_core::ease_in_out_cubic(film_core::clamp01((t - 3.95) / 0.88))
+    }
+  }
+  let s_pcb = stage_factor(0.85, 1.15) * explode_scale
+  let s_die = stage_factor(0.95, 1.18) * explode_scale
+  let s_hs = stage_factor(1.05, 1.20) * explode_scale
+  let s_top = stage_factor(1.15, 1.22) * explode_scale
+
+  // Callout cards appear crisply once layers separate cleanly, fade out before re-assembly
+  let callout_alpha = if t < 1.55 {
+    0.0
+  } else if t < 2.10 {
+    film_core::ease_in_out_cubic((t - 1.55) / 0.55)
+  } else if t < 3.92 {
+    1.0
+  } else if t < 4.25 {
+    1.0 - film_core::ease_in_out_cubic((t - 3.92) / 0.33)
+  } else {
+    0.0
+  }
+
+  // Smooth continuous orbit revealing chamfered specular sweeps and 3D parallax
+  let az = 0.58 - 0.14 * film_core::ease_in_out_cubic(film_core::clamp01(t / 1.4)) +
+    0.26 * film_core::ease_in_out_cubic(film_core::clamp01((t - 1.4) / 2.8)) -
+    0.10 * film_core::ease_in_out_cubic(film_core::clamp01((t - 4.0) / 1.0))
+  let elev = film_core::lerp(0.44, 0.30, open_p)
+  let radius = film_core::lerp(5.05, 6.65, open_p)
+  let target_y = film_core::lerp(0.06, 0.68 * explode_scale, open_p)
+  let pose = film_3d::CameraRig3D::orbit_at(
+    threep::Vector3::new(0.0, target_y, 0.0),
+    radius,
+    az,
+    elev,
+    fov=34.0,
+    aspect=logical_w / logical_h,
+    near=0.1,
+    far=60.0,
+  )
+  // Tiny subtle yaw drift on assembly gives machined fins extra studio glint
+  let rot_y = 0.04 * (t * 0.65).sin()
+  RigSnapshot::{
+    explode,
+    callout_alpha,
+    dy_pcb: 0.36 * s_pcb,
+    dy_die: 0.66 * s_die,
+    dy_hs: 0.98 * s_hs,
+    dy_top: 1.34 * s_top,
+    rot_y,
+    pose,
+  }
+}
+
+fn rotate_y_point(x : Double, y : Double, z : Double, yaw : Double) -> threep::Vector3 {
+  let c = yaw.cos()
+  let s = yaw.sin()
+  threep::Vector3::new(x * c + z * s, y, -x * s + z * c)
+}
+
+fn get_or_init_runtime() -> Result[ShowcaseRuntime, String] {
+  match runtime_cache[0] {
+    Some(rt) => {
+      if !rt.studio.is_disposed() {
+        return Ok(rt)
+      }
+      runtime_cache[0] = None
+    }
+    None => ()
+  }
+  let pw = (logical_w * stage_scale + 0.5).to_int()
+  let ph = (logical_h * stage_scale + 0.5).to_int()
+  let studio = film_3d::Studio3D::new(
+    pw,
+    ph,
+    antialias=true,
+    tone_mapping=threep::ToneMapping::AgXToneMapping,
+    exposure=1.00,
+    shadow_map_enabled=true,
+    shadow_map_type=threep::ShadowMapType::PCFShadowMap,
+    clear_color=0x06090F,
+    clear_alpha=1.0,
+  )?
+  let scene = threep::Scene::new()
+  scene.set_fog(fog=threep::Fog::linear(0x06090F, 5.2, 13.0))
+  let _ = film_3d::add_studio_lights(
+    scene,
+    preset=film_3d::StudioIblPreset::DarkKeynote,
+    shadow_map_size=2048,
+    shadow_extent=4.8,
+    key_intensity_scale=0.92,
+  )
+  let floor = film_3d::add_shadow_floor(
+    scene,
+    radius=48.0,
+    y=-0.252,
+    color=0x05070C,
+    roughness=0.95,
+    metalness=0.0,
+    segments=64,
+  )
+  if floor.drawable() is Some(fd) {
+    fd.material.env_map_intensity = 0.08
+  }
+  studio.install_ibl(scene, preset=film_3d::StudioIblPreset::DarkKeynote, intensity=0.95, width=256, height=128)?
+
+  let assembly = film_3d::chisel_to_scene(module_dsl, strict=true, crease_deg=35.0)?
+  assembly.traverse(fn(node) {
+    if node.drawable().is_some() {
+      node.cast_shadow = true
+      node.receive_shadow = true
+    }
+  })
+  scene.add(assembly)
+
+  let part_pcb = capture_part_ref(assembly, "pcb_carrier")
+  let part_bus = capture_part_ref(assembly, "gold_bus")
+  let part_die = capture_part_ref(assembly, "compute_die")
+  let part_heatsink = capture_part_ref(assembly, "heatsink")
+  let part_top = capture_part_ref(assembly, "top_shell")
+
+  // Boost HDR emissive radiance on the silicon core so only the die catches Bloom above threshold 1.65
+  // while preserving rich cyan bevel shading under AgX.
+  match part_die {
+    Some(pr) => pr.node.traverse(fn(n) {
+      if n.drawable() is Some(d) {
+        d.material.emissive_intensity = 2.05
+      }
+    })
+    None => ()
+  }
+
+  let camera = threep::PerspectiveCamera::new(fov=34.0, aspect=logical_w / logical_h, near=0.1, far=60.0)
+  let post = film_3d::StudioPost::new(
+    studio.renderer,
+    scene,
+    camera,
+    enable_bloom=true,
+    bloom_strength=0.16,
+    bloom_radius=0.34,
+    bloom_threshold=1.65,
+  )?
+  studio.set_post(Some(post))
+
+  let rt = ShowcaseRuntime::{
+    studio,
+    scene,
+    camera,
+    floor,
+    assembly,
+    part_pcb,
+    part_bus,
+    part_die,
+    part_heatsink,
+    part_top,
+  }
+  runtime_cache[0] = Some(rt)
+  Ok(rt)
+}
+
+fn fmt_1dp(v : Double) -> String {
+  let tenths = (v * 10.0 + 0.5).to_int()
+  (tenths / 10).to_string() + "." + (tenths % 10).to_string()
+}
+
+fn fmt_2dp(v : Double) -> String {
+  let s = if v >= 0.0 { (v * 100.0 + 0.5).to_int() } else { (v * 100.0 - 0.5).to_int() }
+  let neg = s < 0
+  let a = if neg { -s } else { s }
+  let frac = a % 100
+  (if neg { "-" } else { "" }) + (a / 100).to_string() + "." + (if frac < 10 { "0" + frac.to_string() } else { frac.to_string() })
+}
+
+fn fmt_timecode(t_ns : Int64) -> String {
+  let total_ms = if t_ns < 0L { 0 } else { (t_ns / 1000000L).to_int() }
+  let secs = total_ms / 1000
+  let cs = (total_ms % 1000) / 10
+  let ss = if secs < 10 { "0" + secs.to_string() } else { secs.to_string() }
+  let css = if cs < 10 { "0" + cs.to_string() } else { cs.to_string() }
+  "00:" + ss + "." + css
+}
+
+fn with_alpha(rgba : Int64, alpha : Int) -> Int64 {
+  let a = if alpha < 0 { 0 } else if alpha > 255 { 255 } else { alpha }
+  (rgba & 0xFFFFFF00L) | a.to_int64()
+}
+
+fn clamp_d(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn leader_svg(
+  x1 : Double,
+  y1 : Double,
+  elbow_x : Double,
+  x2 : Double,
+  y2 : Double,
+  accent_hex : String,
+  alpha : Double,
+) -> String {
+  let op = fmt_2dp(clamp_d(alpha, 0.0, 1.0))
+  let glow_op = fmt_2dp(clamp_d(alpha * 0.28, 0.0, 1.0))
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1280 720\" width=\"1280\" height=\"720\">" +
+  "<polyline points=\"" + fmt_1dp(x1) + "," + fmt_1dp(y1) + " " +
+    fmt_1dp(elbow_x) + "," + fmt_1dp(y1) + " " +
+    fmt_1dp(x2) + "," + fmt_1dp(y2) + "\" " +
+  "fill=\"none\" stroke=\"" + accent_hex + "\" stroke-width=\"1.4\" stroke-opacity=\"" + op + "\" stroke-linejoin=\"round\"/>" +
+  "<circle cx=\"" + fmt_1dp(x2) + "\" cy=\"" + fmt_1dp(y2) + "\" r=\"7.0\" fill=\"" + accent_hex + "\" fill-opacity=\"" + glow_op + "\"/>" +
+  "<circle cx=\"" + fmt_1dp(x2) + "\" cy=\"" + fmt_1dp(y2) + "\" r=\"3.2\" fill=\"#F8FAFC\" fill-opacity=\"" + op + "\" stroke=\"" + accent_hex + "\" stroke-width=\"1.6\" stroke-opacity=\"" + op + "\"/>" +
+  "</svg>"
+}
+
+fn callout_card(
+  parent : view::View,
+  card_x : Double,
+  card_y : Double,
+  card_w : Double,
+  card_h : Double,
+  index_lbl : String,
+  title : String,
+  detail : String,
+  metric : String,
+  accent : Int64,
+  alpha : Double,
+) -> Unit {
+  if alpha <= 0.01 {
+    return
+  }
+  let _ = parent.box(fn(card) {
+    let _ = card.over_xy(card_x, card_y)
+      .size(card_w, card_h)
+      .r(14.0)
+      .alpha(view::live(alpha))
+      .glass(view::live(Some(paint::Glass::frosted(
+        blur=22.0,
+        tint=0x0E1624B0L,
+        solid=0x101827E8L,
+        saturation=1.22,
+        rim_edge=0.22,
+        rim_lit=0.34,
+        rim_back=0.14,
+      ))))
+      .border(0xFFFFFF2AL, 1.0)
+      .shadows(view::live([
+        paint::drop_shadow(color=0x00000068L, dy=12.0, blur=28.0),
+      ]))
+      .pad_xy(16.0, 12.0)
+      .as_col()
+      .justify(view::Lies::Between)
+    let _ = card.box(fn(top) {
+      let _ = top.as_row().align_items(view::Along::Middle).justify(view::Lies::Between)
+      let _ = top.box(fn(lbl_grp) {
+        let _ = lbl_grp.as_row().align_items(view::Along::Middle).gap_px(8.0)
+        let _ = lbl_grp.box(fn(idx) {
+          let _ = idx.size(20.0, 20.0).r(6.0).bg(with_alpha(accent, 42)).border(with_alpha(accent, 130), 1.0)
+            .as_row().align_items(view::Along::Middle).justify(view::Lies::Middle)
+          let _ = idx.box(fn(tx) {
+            let _ = tx.label(index_lbl, size=9.5, color=0xF8FAFCFFL, weight=700)
+          })
+        })
+        let _ = lbl_grp.box(fn(ttl) {
+          let _ = ttl.label(title, size=14.0, color=0xF8FAFCFFL, weight=700)
+        })
+      })
+    })
+    let _ = card.box(fn(sub) {
+      let _ = sub.label(detail, size=10.5, color=0xCBD5E1FFL, weight=500)
+    })
+    let _ = card.box(fn(bot) {
+      let _ = bot.as_row().align_items(view::Along::Middle).justify(view::Lies::Between)
+      let _ = bot.box(fn(rule) { let _ = rule.size(28.0, 2.0).r(1.0).bg(accent) })
+      let _ = bot.box(fn(mt) { let _ = mt.label(metric, size=10.0, color=0xE2E8F0FFL, weight=600) })
+    })
+  })
+}
+
+pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamValues) -> Unit {
+  let accent = params.get_color("accent", 0x38BDF8FFL)
+  let accent_hex = params.get_color_hex("accent", "#38BDF8")
+  let explode_scale = params.get_float("explode_scale", 1.0)
+  let rig = eval_rig(t_ns, explode_scale)
+
+  // Always size the canvas; omit opaque studio backdrop when `--transparent` is active
+  // so corners stay `(0, 0, 0, 0)` while keeping an opaque dark backdrop in normal mode.
+  let _ = root.w(logical_w).h(logical_h).clip()
+  if !params.is_transparent() {
+    let _ = root.bg(0x070B12FFL)
+  }
+
+  // Live GPU 3D viewport when native layer-upload host is attached (`film_host`);
+  // skipped cleanly under CPU-only `verify_film` FakeHost while keeping exact 2D projections.
+  if hostapi::layer_supported() {
+    let rt = match get_or_init_runtime() {
+      Ok(r) => r
+      Err(e) => panic("hardware_showcase_3d GPU init failed: " + e)
+    }
+    match film_3d::mount_3d_viewport(
+      root,
+      rt.studio,
+      rt.scene,
+      rt.camera,
+      logical_w,
+      logical_h,
+      t_ns,
+      fn(_scene, cam, _ts) {
+        if params.is_transparent() {
+          rt.studio.set_clear_color(0x000000, alpha=0.0)
+          rt.floor.visible = false
+          rt.scene.set_fog()
+        } else {
+          rt.studio.set_clear_color(0x06090F, alpha=1.0)
+          rt.floor.visible = true
+          rt.scene.set_fog(fog=threep::Fog::linear(0x06090F, 5.2, 13.0))
+        }
+        rt.assembly.set_rotation_xyz(0.0, rig.rot_y, 0.0)
+        offset_part_y(rt.part_pcb, rig.dy_pcb)
+        offset_part_y(rt.part_bus, rig.dy_pcb)
+        offset_part_y(rt.part_die, rig.dy_die)
+        offset_part_y(rt.part_heatsink, rig.dy_hs)
+        offset_part_y(rt.part_top, rig.dy_top)
+        film_3d::apply_camera_pose(cam, rig.pose)
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => panic("hardware_showcase_3d render failed: " + e)
+    }
+  }
+
+  // Soft studio vignette bands keep top header and bottom metadata effortlessly legible over reflections.
+  if !params.is_transparent() {
+    let _ = root.box(fn(top_fade) {
+      let _ = top_fade.over_xy(0.0, 0.0).size(logical_w, 108.0)
+        .gradient(view::live(Some(paint::linear_gradient(from=0x070B12D0L, to=0x070B1200L, angle=180.0))))
+    })
+    let _ = root.box(fn(bot_fade) {
+      let _ = bot_fade.over_xy(0.0, logical_h - 86.0).size(logical_w, 86.0)
+        .gradient(view::live(Some(paint::linear_gradient(from=0x070B1200L, to=0x070B12D8L, angle=180.0))))
+    })
+  }
+
+  // Compute exact 3D -> 2D anchor projections purely mathematically (works identically on GPU & CPU).
+  let proj_cam = rig.pose.to_camera()
+  let a_top = film_3d::project_to_2d(proj_cam, rotate_y_point(-1.14, 0.31 + rig.dy_top, 0.42, rig.rot_y), logical_w, logical_h)
+  let a_pcb = film_3d::project_to_2d(proj_cam, rotate_y_point(-0.92, -0.06 + rig.dy_pcb, 0.38, rig.rot_y), logical_w, logical_h)
+  let a_hs = film_3d::project_to_2d(proj_cam, rotate_y_point(0.71, 0.16 + rig.dy_hs, 0.22, rig.rot_y), logical_w, logical_h)
+  let a_die = film_3d::project_to_2d(proj_cam, rotate_y_point(0.36, 0.015 + rig.dy_die, 0.20, rig.rot_y), logical_w, logical_h)
+
+  // Editorial top chrome bar (separate spaced chips, zero middot clutter).
+  let _ = root.box(fn(hdr) {
+    let _ = hdr.over_xy(40.0, 26.0).size(logical_w - 80.0, 56.0)
+      .as_row().justify(view::Lies::Between).align_items(view::Along::End)
+    let _ = hdr.box(fn(left) {
+      let _ = left.as_col().gap_px(4.0)
+      let _ = left.box(fn(ey) {
+        let _ = ey.label("CHISEL-PIPE CAD  |  THREEP AGX STUDIO", size=10.0, color=accent, weight=700)
+      })
+      let _ = left.box(fn(ttl) {
+        let _ = ttl.label("M-Core Compute Module", size=30.0, color=0xF8FAFCFFL, weight=700)
+      })
+    })
+    let _ = hdr.box(fn(chips) {
+      let _ = chips.as_row().gap_px(8.0).align_items(view::Along::Middle)
+      for txt in ["2560x1440", "4x MSAA", "AGX IBL"] {
+        let _ = chips.box(fn(chip) {
+          let _ = chip.pad_xy(10.0, 5.0).r(8.0).bg(0x111827D8L).border(0xFFFFFF22L, 1.0)
+          let _ = chip.box(fn(tx) {
+            let _ = tx.label(txt, size=10.0, color=0xE2E8F0FFL, weight=700)
+          })
+        })
+      }
+    })
+  })
+  let _ = root.box(fn(rule) {
+    let _ = rule.over_xy(40.0, 92.0).size(logical_w - 80.0, 1.0).bg(0xFFFFFF18L)
+  })
+  let _ = root.box(fn(tick) {
+    let _ = tick.over_xy(40.0, 91.5).size(72.0, 2.0).bg(accent)
+  })
+
+  // Dynamic 3D -> 2D Liquid Glass callout cards & leader lines during exploded view.
+  if rig.callout_alpha > 0.01 {
+    let card_w = 248.0
+    let card_h = 84.0
+    let left_x = 40.0
+    let right_x = logical_w - 40.0 - card_w
+
+    // 1. Top Shell (left-top fixed Swiss-grid lane; leader line tracks exact 3D anchor)
+    match a_top {
+      Some(p) if p.visible => {
+        let cy = 148.0
+        let attach_x = left_x + card_w
+        let attach_y = cy + card_h * 0.5
+        let elbow_x = attach_x + 42.0
+        let _ = ui_svg::Svg(root, xml=view::live(leader_svg(attach_x, attach_y, elbow_x, p.x, p.y, accent_hex, rig.callout_alpha)), width=logical_w, height=logical_h, max_px=2560).over_xy(0.0, 0.0)
+        callout_card(root, left_x, cy, card_w, card_h, "01", "Titanium Top Shroud", "CNC chamfered aperture lid", "240 x 172 mm", accent, rig.callout_alpha)
+      }
+      _ => ()
+    }
+    // 2. PCB Carrier (left-bottom fixed lane; generous 184px vertical gap from card 01)
+    match a_pcb {
+      Some(p) if p.visible => {
+        let cy = 416.0
+        let attach_x = left_x + card_w
+        let attach_y = cy + card_h * 0.5
+        let elbow_x = attach_x + 42.0
+        let _ = ui_svg::Svg(root, xml=view::live(leader_svg(attach_x, attach_y, elbow_x, p.x, p.y, accent_hex, rig.callout_alpha)), width=logical_w, height=logical_h, max_px=2560).over_xy(0.0, 0.0)
+        callout_card(root, left_x, cy, card_w, card_h, "02", "PCB & Gold I/O Bus", "Dual machined edge rails", "190 x 124 mm", accent, rig.callout_alpha)
+      }
+      _ => ()
+    }
+    // 3. Heatsink Array (right-top fixed lane)
+    match a_hs {
+      Some(p) if p.visible => {
+        let cy = 212.0
+        let attach_x = right_x
+        let attach_y = cy + card_h * 0.5
+        let elbow_x = attach_x - 42.0
+        let _ = ui_svg::Svg(root, xml=view::live(leader_svg(attach_x, attach_y, elbow_x, p.x, p.y, accent_hex, rig.callout_alpha)), width=logical_w, height=logical_h, max_px=2560).over_xy(0.0, 0.0)
+        callout_card(root, right_x, cy, card_w, card_h, "03", "Heatsink Fin Array", "Seven satin aluminum fins", "Al 6061-T6", accent, rig.callout_alpha)
+      }
+      _ => ()
+    }
+    // 4. Silicon Die (right-bottom fixed lane; generous 120px vertical gap from card 03)
+    match a_die {
+      Some(p) if p.visible => {
+        let cy = 416.0
+        let attach_x = right_x
+        let attach_y = cy + card_h * 0.5
+        let elbow_x = attach_x - 42.0
+        let _ = ui_svg::Svg(root, xml=view::live(leader_svg(attach_x, attach_y, elbow_x, p.x, p.y, accent_hex, rig.callout_alpha)), width=logical_w, height=logical_h, max_px=2560).over_xy(0.0, 0.0)
+        callout_card(root, right_x, cy, card_w, card_h, "04", "Luminous Compute Die", "Emissive core with AgX bloom", "74 x 74 mm", accent, rig.callout_alpha)
+      }
+      _ => ()
+    }
+  }
+
+  // Footer timeline & telemetry bar
+  let _ = root.box(fn(frule) {
+    let _ = frule.over_xy(40.0, logical_h - 62.0).size(logical_w - 80.0, 1.0).bg(0xFFFFFF18L)
+  })
+  let progress = film_core::clamp01(film_core::sec_of_ns(t_ns) / duration_sec)
+  let prog_w = (logical_w - 80.0) * progress
+  if prog_w >= 1.0 {
+    let _ = root.box(fn(prog) {
+      let _ = prog.over_xy(40.0, logical_h - 62.5).size(prog_w, 2.0).bg(accent)
+    })
+  }
+  let phase_label = if film_core::sec_of_ns(t_ns) < 0.85 {
+    "ASSEMBLED HERO"
+  } else if film_core::sec_of_ns(t_ns) < 2.15 {
+    "EXPLODED TRANSITION"
+  } else if film_core::sec_of_ns(t_ns) < 4.05 {
+    "CUTAWAY INSPECTION"
+  } else {
+    "RE-ASSEMBLY"
+  }
+  let _ = root.box(fn(ftr) {
+    let _ = ftr.over_xy(40.0, logical_h - 50.0).size(logical_w - 80.0, 28.0)
+      .as_row().align_items(view::Along::Middle).justify(view::Lies::Between)
+    let _ = ftr.box(fn(fl) {
+      let _ = fl.as_row().align_items(view::Along::Middle).gap_px(12.0)
+      let _ = fl.box(fn(dot) { let _ = dot.size(6.0, 6.0).r(3.0).bg(accent) })
+      let _ = fl.box(fn(ph) { let _ = ph.label(phase_label, size=10.5, color=0xF1F5F9FFL, weight=700) })
+      let _ = fl.box(fn(ds) { let _ = ds.label("Pure-Pion offscreen GPU pipeline", size=10.5, color=0x94A3B8FFL, weight=500) })
+    })
+    let _ = ftr.box(fn(fr) {
+      let _ = fr.as_row().align_items(view::Along::Middle).gap_px(16.0)
+      let _ = fr.box(fn(tc) { let _ = tc.label(fmt_timecode(t_ns) + " / 00:05.00", size=10.5, color=0xE2E8F0FFL, weight=600) })
+      let _ = fr.box(fn(fps) { let _ = fps.label("30 FPS", size=10.5, color=0x94A3B8FFL, weight=600) })
+    })
+  })
+}
+
+pub fn build_audio(_params : film_core::ParamValues) -> film_audio::AudioBuffer {
+  let dur_ns = film_core::ns_of_sec(duration_sec)
+  let mix = film_audio::AudioBuffer::silence(dur_ns)
+  // Opening sub-thud & crystalline confirm chime on hero shot
+  mix.mix_at(0L, film_audio::soft_thud(gain=0.52, base_hz=54.0))
+  mix.mix_at(film_core::ns_of_ms_i64(40L), film_audio::chime_confirm(gain=0.20, root_hz=440.0))
+  // Rising whoosh sweeping into exploded view
+  mix.mix_at(film_core::ns_of_ms_i64(820L), film_audio::whoosh_riser(duration_ms=700.0, gain=0.28, start_hz=190.0, end_hz=1950.0))
+  // Staggered tactile detents synced to layer separations & callout entrances
+  mix.mix_at(film_core::ns_of_ms_i64(1560L), film_audio::click_tactile(gain=0.34, freq_hz=1480.0), pan=-0.35)
+  mix.mix_at(film_core::ns_of_ms_i64(1720L), film_audio::click_tactile(gain=0.32, freq_hz=1640.0), pan=0.35)
+  mix.mix_at(film_core::ns_of_ms_i64(1880L), film_audio::click_tactile(gain=0.30, freq_hz=1820.0), pan=-0.25)
+  mix.mix_at(film_core::ns_of_ms_i64(2040L), film_audio::tick_harmonic(gain=0.26, freq_hz=1046.5), pan=0.25)
+  // Mid-hold beat marker
+  mix.mix_at(film_core::ns_of_ms_i64(3000L), film_audio::tick_harmonic(gain=0.24, freq_hz=880.0))
+  // Opening/landing audio synced to the weighted 3.95s..4.83s re-assembly
+  mix.mix_at(film_core::ns_of_ms_i64(3920L), film_audio::whoosh_riser(duration_ms=520.0, gain=0.24, start_hz=1400.0, end_hz=180.0))
+  mix.mix_at(film_core::ns_of_ms_i64(4320L), film_audio::soft_thud(gain=0.58, base_hz=56.0))
+  mix.mix_at(film_core::ns_of_ms_i64(4340L), film_audio::chime_confirm(gain=0.22, root_hz=523.25))
+
+  let mastered = film_audio::master_loudness(mix, target_lufs=-16.0, ceiling_dbtp=-1.5)
+  let out = mastered.buffer
+  // Smooth cosine tail fade over the last 180ms so audio ends click-free below -40 dBFS.
+  let fade_n = (out.sample_rate.to_double() * 0.180).to_int()
+  let total = out.frames()
+  let start = if total > fade_n { total - fade_n } else { 0 }
+  for i in start..<total {
+    let u = (total - 1 - i).to_double() / (if fade_n > 1 { (fade_n - 1).to_double() } else { 1.0 })
+    let w = 0.5 - 0.5 * (3.1415926535897932 * u).cos()
+    out.left[i] = out.left[i] * w
+    out.right[i] = out.right[i] * w
+  }
+  out
+}
+
+pub fn film_spec() -> film_host::FilmSpec {
+  let dur_ns = film_core::ns_of_sec(duration_sec)
+  let grid = film_core::BeatGrid::new(bpm)
+    .with_cue("explode", film_core::ns_of_ms_i64(850L))
+    .with_cue("hold", film_core::ns_of_ms_i64(2150L))
+    .with_cue("reassemble", film_core::ns_of_ms_i64(4050L))
+  film_host::FilmSpec::{
+    id: "hardware_showcase_3d",
+    title: "M-Core Compute Module",
+    width: logical_w,
+    height: logical_h,
+    scale: stage_scale,
+    fps_num: 30,
+    fps_den: 1,
+    duration_ns: dur_ns,
+    dark: true,
+    clear_r: 7.0 / 255.0,
+    clear_g: 11.0 / 255.0,
+    clear_b: 18.0 / 255.0,
+    grid,
+    cuts: [],
+    holds: [],
+    param_specs: param_specs(),
+    build: build_scene,
+    install_fonts: None,
+    required_glyphs: "",
+    audio: Some(build_audio),
+  }
+}

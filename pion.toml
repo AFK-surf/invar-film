@@ -6,11 +6,18 @@ members = [
   "packages/film_host",
   "packages/film_stage",
   "packages/film_verify",
+  "packages/film_3d",
   "examples/relay_pulse",
   "examples/architecture_blueprint",
   "examples/stage_showcase",
+  "examples/hardware_showcase_3d",
   "packages/invar_film_cli",
 ]
 
+[workspace.dependencies]
+chisel = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "chisel-v0.1.0", subdir = "packages/chisel" }
+threep = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "threep-v0.1.0", subdir = "packages/threep" }
+threep_gpu = { git = "https://github.com/AFK-surf/pion-native.git", tag = "threep_gpu-v0.1.0", subdir = "packages/threep_gpu" }
+
 [native]
-allow_deps = ["film", "halt", "host", "hostapi", "ffmpeg"]
+allow_deps = ["film", "halt", "host", "hostapi", "ffmpeg", "gpu"]

@@ -1,0 +1,89 @@
+// Zero-subprocess pure-Pion Chisel-Pipe DSL -> glTF 2.0 `.glb` -> `threep` bridge.
+// Evaluates watertight hard-surface CAD scripts in memory (~15ms, no external Blender),
+// converts Z-up modeling coordinates to right-handed glTF Y-up with named part nodes,
+// local pivots, PBR metallic-roughness + emissive factors, crease normals, and UVs.
+
+import "chisel"
+import "threep"
+
+/// Summary returned alongside generated GLB bytes when auditing a Chisel-Pipe assembly.
+pub struct ChiselBuildSummary {
+  pub part_count : Int
+  pub total_triangles : Int
+  pub all_watertight : Bool
+  pub approximate : Bool
+  pub glb_bytes : Bytes
+}
+
+/// Evaluate a Chisel-Pipe DSL program and export a right-handed Y-up glTF 2.0 `.glb` buffer.
+pub fn chisel_to_glb(
+  dsl_src : String,
+  strict : Bool = true,
+  crease_deg : Double = 35.0,
+) -> Result[Bytes, String] {
+  let session = chisel::session_new()
+  let _ = session.eval(dsl_src, strict)?
+  let sc = session.build_scene()
+  if sc.parts.length() == 0 {
+    return Err("chisel_to_glb: DSL produced zero visible parts")
+  }
+  let glb = chisel::export_scene_glb(sc, true, crease_deg, session.is_scene_approximate())
+  Ok(glb)
+}
+
+/// Evaluate a Chisel-Pipe DSL program, audit every visible part's manifold topology,
+/// and return the Y-up `.glb` bytes plus summary metrics.
+pub fn chisel_inspect_and_glb(
+  dsl_src : String,
+  strict : Bool = true,
+  crease_deg : Double = 35.0,
+) -> Result[ChiselBuildSummary, String] {
+  let session = chisel::session_new()
+  let _ = session.eval(dsl_src, strict)?
+  let sc = session.build_scene()
+  if sc.parts.length() == 0 {
+    return Err("chisel_inspect_and_glb: DSL produced zero visible parts")
+  }
+  let mut total_tris = 0
+  let mut all_wt = true
+  for i in 0..<sc.parts.length() {
+    let p = sc.parts[i]
+    if !p.visible {
+      continue
+    }
+    let stats = p.mesh.audit_topology()
+    total_tris = total_tris + p.mesh.tri_count()
+    if !stats.is_watertight {
+      all_wt = false
+    }
+  }
+  let approx = session.is_scene_approximate()
+  let glb = chisel::export_scene_glb(sc, true, crease_deg, approx)
+  Ok(ChiselBuildSummary::{
+    part_count: sc.parts.length(),
+    total_triangles: total_tris,
+    all_watertight: all_wt,
+    approximate: approx,
+    glb_bytes: glb,
+  })
+}
+
+/// Evaluate a Chisel-Pipe DSL program directly into a `threep::GltfResult` in memory.
+pub fn chisel_to_gltf(
+  dsl_src : String,
+  strict : Bool = true,
+  crease_deg : Double = 35.0,
+) -> Result[threep::GltfResult, String] {
+  let glb = chisel_to_glb(dsl_src, strict=strict, crease_deg=crease_deg)?
+  load_glb_bytes(glb)
+}
+
+/// Evaluate a Chisel-Pipe DSL program directly into a named multi-part `threep::Object3D` tree.
+pub fn chisel_to_scene(
+  dsl_src : String,
+  strict : Bool = true,
+  crease_deg : Double = 35.0,
+) -> Result[threep::Object3D, String] {
+  let res = chisel_to_gltf(dsl_src, strict=strict, crease_deg=crease_deg)?
+  Ok(res.scene)
+}
