@@ -9,6 +9,7 @@ import "film_encode"
 import "film_host"
 import "fs"
 import "signals"
+import "text"
 import "view"
 
 fn cleanup_dir(w : World, dir : String, files : Array[String]) -> Unit {
@@ -261,6 +262,67 @@ test "verify red/green catches OOB, zero-size, low contrast, overlap, and bad sp
     assert(rg_rep.ok && rg_rep.issues.length() == 0, "expected native glyph check pass for 'A0→': " + rg_rep.format_text())
     assert(!rb_rep.ok && has_issue_code(rb_rep, "font_setup"), "expected native glyph check failure for U+E000: " + rb_rep.format_text())
   }
+
+  // Round-3 P1: Rich-text `d.runs` contrast must respect `run.bg` and avoid duplicate `d.words` checks.
+  // 1) Dark bg + white ink on white run.bg -> MUST FAIL contrast_aa.
+  let run_ww = make_base_spec("run_ww", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0x0F172AFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC", color=0xFFFFFFFFL, bg=0xFFFFFFFFL)]),
+        ink=0xFFFFFFFFL,
+        look=view::WordsLook::of(14.0, weight=500, wrap=false),
+      )
+    })
+  })
+  let rww_rep = verify_film(run_ww, params, sample_frames=[0])
+  assert(!rww_rep.ok && has_issue_code(rww_rep, "contrast_aa"), "white run on white run.bg must fail contrast_aa")
+
+  // 2) Same as (1) but dark ink on white run.bg -> MUST PASS.
+  let run_dw = make_base_spec("run_dw", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0x0F172AFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC", color=0x0F172AFFL, bg=0xFFFFFFFFL)]),
+        ink=0xFFFFFFFFL,
+        look=view::WordsLook::of(14.0, weight=500, wrap=false),
+      )
+    })
+  })
+  let rdw_rep = verify_film(run_dw, params, sample_frames=[0])
+  assert(rdw_rep.ok, "dark run on white run.bg must pass: " + rdw_rep.format_text())
+
+  // 3) Dark bg + dark default ink + explicit white run -> MUST PASS (do not fail on concatenated d.words).
+  let run_override = make_base_spec("run_override", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0x0F172AFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC", color=0xFFFFFFFFL)]),
+        ink=0x0F172AFFL,
+        look=view::WordsLook::of(14.0, weight=500, wrap=false),
+      )
+    })
+  })
+  let rov_rep = verify_film(run_override, params, sample_frames=[0])
+  assert(rov_rep.ok, "explicit white run over dark default ink must pass: " + rov_rep.format_text())
+
+  // 4) Single run inheriting low-contrast default ink -> EXACTLY 1 contrast_aa issue (no duplicate).
+  let run_dup = make_base_spec("run_dup", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0x0F172AFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC")]),
+        ink=0x1E293BFFL,
+        look=view::WordsLook::of(14.0, weight=500, wrap=false),
+      )
+    })
+  })
+  let rdup_rep = verify_film(run_dup, params, sample_frames=[0])
+  let mut rdup_cnt = 0
+  for iss in rdup_rep.issues {
+    if iss.code == "contrast_aa" { rdup_cnt = rdup_cnt + 1 }
+  }
+  assert(!rdup_rep.ok && rdup_cnt == 1, "expected exactly 1 contrast_aa issue for inherited single run, got " + rdup_cnt.to_string() + ": " + rdup_rep.format_text())
 
   // Red 8: Two identical overlapping 80x40 sibling cards at same parent/depth MUST fail card_overlap.
   let twin_cards = make_base_spec("twin_cards", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {

@@ -14,6 +14,7 @@ png = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "png-v0.1.6
 webp = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "webp-v0.2.6", subdir = "packages/webp" }
 signals = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/signals" }
 hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/hostapi" }
+text = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/text" }
 ui = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/ui" }
 ui_svg = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/ui_svg" }
 view = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/view" }

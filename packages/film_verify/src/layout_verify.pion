@@ -656,21 +656,22 @@ pub fn verify_film(
         let wt = d.words_look.weight
         let is_large = sz >= 24.0 || (sz >= 18.66 && wt >= 700)
         let min_ratio = if is_large { 3.0 } else { 4.5 }
-        if !d.words.is_empty() && (d.ink & 0xFFL) > 0L {
-          let fg = blend_fg_over_bg(d.ink, bg, d.alpha)
-          let ratio = ui::contrast_ratio(fg, bg)
-          if ratio < min_ratio {
-            issues.push(VerifyIssue::{
-              code: "contrast_aa",
-              severity: "fail",
-              frame: f,
-              node_id: nid,
-              message: "text '" + d.words + "' contrast " + fmt_fixed(ratio, 2) +
-                ":1 below WCAG AA " + fmt_fixed(min_ratio, 1) + ":1",
-            })
+        if d.runs.length() == 0 {
+          if !d.words.is_empty() && (d.ink & 0xFFL) > 0L {
+            let fg = blend_fg_over_bg(d.ink, bg, d.alpha)
+            let ratio = ui::contrast_ratio(fg, bg)
+            if ratio < min_ratio {
+              issues.push(VerifyIssue::{
+                code: "contrast_aa",
+                severity: "fail",
+                frame: f,
+                node_id: nid,
+                message: "text '" + d.words + "' contrast " + fmt_fixed(ratio, 2) +
+                  ":1 below WCAG AA " + fmt_fixed(min_ratio, 1) + ":1",
+              })
+            }
           }
-        }
-        if d.runs.length() > 0 {
+        } else {
           for run in d.runs {
             if run.text.trim().is_empty() { continue }
             let run_ink = if run.color == 0L { d.ink } else { run.color }
@@ -679,8 +680,9 @@ pub fn verify_film(
               let r_wt = if run.weight > 0 { run.weight } else { wt }
               let r_large = r_sz >= 24.0 || (r_sz >= 18.66 && r_wt >= 700)
               let r_min = if r_large { 3.0 } else { 4.5 }
-              let fg = blend_fg_over_bg(run_ink, bg, d.alpha)
-              let ratio = ui::contrast_ratio(fg, bg)
+              let run_bg = if (run.bg & 0xFFL) > 0L { blend_fg_over_bg(run.bg, bg, d.alpha) } else { bg }
+              let fg = blend_fg_over_bg(run_ink, run_bg, d.alpha)
+              let ratio = ui::contrast_ratio(fg, run_bg)
               if ratio < r_min {
                 issues.push(VerifyIssue::{
                   code: "contrast_aa",

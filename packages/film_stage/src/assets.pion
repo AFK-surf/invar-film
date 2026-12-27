@@ -594,7 +594,7 @@ pub fn tex_svg(
 
 fn tex_flush_glyph_run(
   parent : view::View,
-  runs : Array[text::Run],
+  spans : Array[text::PlacedSpan],
   ox : Double,
   oy : Double,
   run_x : Double,
@@ -605,24 +605,24 @@ fn tex_flush_glyph_run(
   ink : Int64,
   weight : Int,
 ) -> Unit {
-  if runs.length() == 0 {
+  if spans.length() == 0 {
     return
   }
   let sz = font_px * run_scale
   let x = (ox + run_x) * font_px
   let y_top = (base_y - (oy + run_y)) * font_px - sz * 0.90
-  let snapshot : Array[text::Run] = []
-  for r in runs {
-    snapshot.push(r)
+  let snapshot : Array[text::PlacedSpan] = []
+  for s in spans {
+    snapshot.push(s)
   }
   let _ = parent.box(fn(gl) {
-    let _ = gl.over_xy(x, y_top).words_runs(
+    let _ = gl.over_xy(x, y_top).words_placed(
       view::live(snapshot),
       ink=ink,
       look=view::WordsLook::of(sz, weight=weight, wrap=false),
     )
   })
-  runs.clear()
+  spans.clear()
 }
 
 fn tex_walk_view(
@@ -647,18 +647,20 @@ fn tex_walk_view(
       let bold = g.font_style.contains("Bold")
       let italic = g.font_style == "Math-Italic" || g.font_style == "Math-BoldItalic"
       let serif = g.font_style != "Sans-Regular"
+      let wt = if bold { 700 } else { 500 }
       let _ = parent.box(fn(gl) {
-        let _ = gl.over_xy(x, y_top).words_runs(
-          view::live([text::span(ch, color=ink, italic=italic, serif=serif, weight=if bold { 700 } else { 500 })]),
+        let _ = gl.over_xy(x, y_top).words_placed(
+          view::live([text::placed_span(ch, 0.0, serif=serif, weight=wt, italic=italic, ink=ink)]),
           ink=ink,
-          look=view::WordsLook::of(sz, weight=if bold { 700 } else { 500 }, wrap=false),
+          look=view::WordsLook::of(sz, weight=wt, wrap=false),
         )
       })
     }
     texmath::LayoutBox::HBox(children, g) => {
-      // Coalesce contiguous same-baseline, same-scale glyphs into single `words_runs` nodes
-      // so runs like `x(t)` share native shaping/kerning instead of colliding per-glyph boxes.
-      let pending : Array[text::Run] = []
+      // Coalesce contiguous same-baseline, same-scale glyphs into `words_placed` nodes
+      // with exact TeX `x_pt` offsets so runs like `x(t)` preserve layout coordinates and
+      // avoid dummy-width overlap false positives on `FakeHost`.
+      let pending : Array[text::PlacedSpan] = []
       let mut run_x = 0.0
       let mut run_y = 0.0
       let mut run_scale = 1.0
@@ -693,7 +695,7 @@ fn tex_walk_view(
                 run_end_x = cand_end
               }
             }
-            pending.push(text::span(ch, color=ink, italic=italic, serif=serif, weight=wt))
+            pending.push(text::placed_span(ch, (cg.x - run_x) * font_px, serif=serif, weight=wt, italic=italic, ink=ink))
           }
           texmath::LayoutBox::Kern(kw, _) => {
             if kw.abs() > 0.04 {
