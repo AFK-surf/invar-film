@@ -1243,7 +1243,6 @@ pub fn run_app_film(
 
   let mut fail_detail = ""
   let ok = if script.is_empty() {
-    t.frame_at(0.0)
     draw_frame(t) && put_frame(0)
   } else {
     let run = t.film(script, fps=fps.to_double(), max=max_frames, draw=draw_frame, put=put_frame)
@@ -1413,7 +1412,6 @@ pub fn run_app_stills(
   }
 
   if script.is_empty() || max_req == 0 {
-    t.frame_at(0.0)
     if !(draw_frame(t) && put_frame(0)) {
       t.dispose(keep_glyph_atlas=true)
       return Err("app stills capture failed for " + app.id + ": " + cap_err.v)

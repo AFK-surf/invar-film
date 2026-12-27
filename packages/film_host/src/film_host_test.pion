@@ -220,6 +220,31 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
   let _ = fs::remove_file(w, p_beat_json)
   let _ = fs::remove_file(w, p_clamp_json)
 
+  // P1-03 hard-link inode collision: `params.json` and `card.png` share `(dev, ino)` -> must error!
+  let hl_params = dir + "/params.json"
+  let hl_card = dir + "/card.png"
+  let hl_body = "{\"ok\":true}"
+  match fs::write_file(w, hl_params, hl_body.to_bytes()) { Ok(()) => (), Err(_) => { assert(false, "write hl_params failed"); return } }
+  match fs::hard_link(w, hl_params, hl_card) {
+    Ok(()) => {
+      assert(
+        render_film(w, cue_spec, RenderOptions::{
+          ..default_render_options(film_encode::EncodeProfile::Png, hl_card, empty_params),
+          stills_frames: [0],
+          protected_inputs: [hl_params],
+        }).is_err(),
+        "expected hard-link collision between params.json and card.png to error",
+      )
+      match fs::read_to_string(w, hl_params) {
+        Ok(got) => assert(got == hl_body, "params.json hard-link sentinel was modified!")
+        Err(_) => assert(false, "params.json hard-link sentinel was deleted!")
+      }
+      let _ = fs::remove_file(w, hl_card)
+    }
+    Err(_) => ()
+  }
+  let _ = fs::remove_file(w, hl_params)
+
   // Still mode with `--audio-wav` must error before rendering even when spec has an audio track.
   let audio_spec = FilmSpec::{
     ..spec,
@@ -496,6 +521,84 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
   }
   let _ = fs::remove_file(w, dir + "/long_crop_f0.png")
   let _ = fs::remove_file(w, dir + "/long_crop_f6.png")
+
+  // P1-20: Frame 0 must never rewind clock via `t.frame_at(0.0)`; `[0]`, `[0, 6]`, `[6, 0]`,
+  // and `run_app_film` (FFV1 lossless) must decode byte-for-byte identical frame 0 RGBA (with & without `prepare`).
+  let make_clock_app = fn(hooks : Array[Int]) {
+    let early_sig = signals::signal(false)
+    let app = app_spec(
+      "clock_f0",
+      160.0,
+      90.0,
+      fn(root : view::View) {
+        let h = ui::on_before_frame(fn() {
+          early_sig.set(ui::frame_target_ms() < 500.0)
+        })
+        hooks.push(h)
+        let _ = root.w(160.0).h(90.0).bg(0x111827FFL)
+        root.switch_by(fn() { if early_sig.get() { 1 } else { 0 } }, fn(v : view::View, k : Int) {
+          let col = if k == 1 { 0xEF4444FFL } else { 0x2563EBFFL }
+          let _ = v.box(fn(bx : view::View) {
+            let _ = bx.over_xy(20.0, 15.0).size(120.0, 60.0).bg(col)
+          })
+        })
+      },
+      scale=1.0,
+      dark=true,
+    )
+    app
+  }
+  let cleanup_hooks = fn(hooks : Array[Int]) {
+    for h in hooks {
+      ui::remove_before_frame(h)
+    }
+    hooks.clear()
+  }
+  for prep_case in ["", "wait 100"] {
+    let tag = if prep_case.is_empty() { "noprep" } else { "prep" }
+    let p_one = dir + "/f0_one_" + tag + ".png"
+    let p_fwd = dir + "/f0_fwd_" + tag + ".png"
+    let p_rev = dir + "/f0_rev_" + tag + ".png"
+    let p_vid = dir + "/f0_vid_" + tag + ".mkv"
+    let hooks : Array[Int] = []
+    match run_app_stills(w, make_clock_app(hooks), "wait 220", [0], p_one, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Png, prepare=prep_case) {
+      Ok(_) => cleanup_hooks(hooks)
+      Err(e) => { cleanup_hooks(hooks); let _ = fs::remove_dir(w, dir); assert(false, "P1-20 [0] failed (" + tag + "): " + e); return }
+    }
+    match run_app_stills(w, make_clock_app(hooks), "wait 220", [0, 6], p_fwd, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Png, prepare=prep_case) {
+      Ok(_) => cleanup_hooks(hooks)
+      Err(e) => { cleanup_hooks(hooks); let _ = fs::remove_dir(w, dir); assert(false, "P1-20 [0,6] failed (" + tag + "): " + e); return }
+    }
+    match run_app_stills(w, make_clock_app(hooks), "wait 220", [6, 0], p_rev, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Png, prepare=prep_case) {
+      Ok(_) => cleanup_hooks(hooks)
+      Err(e) => { cleanup_hooks(hooks); let _ = fs::remove_dir(w, dir); assert(false, "P1-20 [6,0] failed (" + tag + "): " + e); return }
+    }
+    match run_app_film(w, make_clock_app(hooks), "wait 220", p_vid, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Lossless, prepare=prep_case) {
+      Ok(_) => cleanup_hooks(hooks)
+      Err(e) => { cleanup_hooks(hooks); let _ = fs::remove_dir(w, dir); assert(false, "P1-20 film failed (" + tag + "): " + e); return }
+    }
+    let (_, _, b_one) = match film_encode::decode_first_video_frame_rgba(p_one) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+    let (_, _, b_fwd) = match film_encode::decode_first_video_frame_rgba(dir + "/f0_fwd_" + tag + "_f0.png") { Ok(v) => v, Err(e) => { assert(false, e); return } }
+    let (_, _, b_rev) = match film_encode::decode_first_video_frame_rgba(dir + "/f0_rev_" + tag + "_f0.png") { Ok(v) => v, Err(e) => { assert(false, e); return } }
+    let (_, _, b_vid) = match film_encode::decode_first_video_frame_rgba(p_vid) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+    assert(b_one.length() == b_fwd.length() && b_one.length() == b_rev.length() && b_one.length() == b_vid.length())
+    let cpx = (45 * 160 + 80) * 4
+    // Must stay blue (Tester clock >= 1000ms, never rewound to 0.0ms red!).
+    assert((b_one[cpx + 2].to_int() & 0xFF) > 200 && (b_one[cpx].to_int() & 0xFF) < 60, "P1-20 (" + tag + ") frame 0 rewound to t<500ms!")
+    let mut bi = 0
+    while bi < b_one.length() {
+      assert(b_one[bi] == b_fwd[bi], "P1-20 [0] vs [0,6] mismatch (" + tag + ") at byte " + bi.to_string())
+      assert(b_one[bi] == b_rev[bi], "P1-20 [0] vs [6,0] mismatch (" + tag + ") at byte " + bi.to_string())
+      assert(b_one[bi] == b_vid[bi], "P1-20 [0] vs film f0 mismatch (" + tag + ") at byte " + bi.to_string())
+      bi = bi + 1
+    }
+    let _ = fs::remove_file(w, p_one)
+    let _ = fs::remove_file(w, dir + "/f0_fwd_" + tag + "_f0.png")
+    let _ = fs::remove_file(w, dir + "/f0_fwd_" + tag + "_f6.png")
+    let _ = fs::remove_file(w, dir + "/f0_rev_" + tag + "_f0.png")
+    let _ = fs::remove_file(w, dir + "/f0_rev_" + tag + "_f6.png")
+    let _ = fs::remove_file(w, p_vid)
+  }
 
   let _ = fs::remove_file(w, dir + "/stills_rev_f0.png")
   let _ = fs::remove_file(w, dir + "/stills_rev_f6.png")

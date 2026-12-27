@@ -662,35 +662,54 @@ pub fn resolve_canonical_path(w : World, raw : String) -> Result[String, String]
   }
 }
 
-/// Reject any canonical path collision between any real input path and any output path.
+fn try_file_id(w : World, p : String) -> Result[Option[(Int64, Int64)], String] {
+  match fs::try_stat(w, p) {
+    Ok(Some(m)) => if m.ino != 0L { Ok(Some((m.dev, m.ino))) } else { Ok(None) }
+    Ok(None) => Ok(None)
+    Err(_) => Err("failed to stat path '" + p + "'")
+  }
+}
+
+fn same_file_id(a : Option[(Int64, Int64)], b : Option[(Int64, Int64)]) -> Bool {
+  match (a, b) {
+    (Some(ia), Some(ib)) => ia == ib
+    _ => false
+  }
+}
+
+/// Reject any canonical path or inode `(dev, ino)` collision (including symlinks and hard links)
+/// between any real input path and any output path, or between two output paths.
 pub fn check_no_path_collisions(
   w : World,
   inputs : Array[String],
   outputs : Array[String],
 ) -> Result[Unit, String] {
-  let in_norms : Array[(String, String)] = []
+  let in_norms : Array[(String, String, Option[(Int64, Int64)])] = []
   for p in inputs {
     if !p.is_empty() {
-      in_norms.push((p, resolve_canonical_path(w, p)?))
+      let norm = resolve_canonical_path(w, p)?
+      let fid = try_file_id(w, p)?
+      in_norms.push((p, norm, fid))
     }
   }
-  let out_norms : Array[(String, String)] = []
+  let out_norms : Array[(String, String, Option[(Int64, Int64)])] = []
   for p in outputs {
     if !p.is_empty() {
       let norm = resolve_canonical_path(w, p)?
-      for pair in in_norms {
-        let (ip, inorm) = pair
-        if inorm == norm {
+      let fid = try_file_id(w, p)?
+      for triple in in_norms {
+        let (ip, inorm, ifid) = triple
+        if inorm == norm || same_file_id(ifid, fid) {
           return Err("refusing to overwrite input file '" + ip + "' with output '" + p + "'")
         }
       }
       for prev in out_norms {
-        let (op, onorm) = prev
-        if onorm == norm {
+        let (op, onorm, ofid) = prev
+        if onorm == norm || same_file_id(ofid, fid) {
           return Err("conflicting output paths: '" + op + "' and '" + p + "' resolve to the same file")
         }
       }
-      out_norms.push((p, norm))
+      out_norms.push((p, norm, fid))
     }
   }
   Ok(())
@@ -1229,6 +1248,34 @@ pub fn run_color_calibration(w : World) -> Result[CalibResult, String] {
       let ok = wr_r >= 253 && wr_g >= 253 && wr_b >= 253 && bk_r <= 2 && bk_g <= 2 && bk_b <= 2
       Ok(CalibResult::{ encoder: enc, width, height, white, black, gray, blue, ok })
     }
+  }
+}
+
+/// Decode the first video frame (or sole image frame for PNG/WebP stills) to RGBA8 bytes.
+pub fn decode_first_video_frame_rgba(path : String) -> Result[(Int, Int, Bytes), String] {
+  let reader = match ffmpeg::Reader::open(path, ffmpeg::read_options()) {
+    Ok(r) => r
+    Err(e) => return Err("decode open failed for '" + path + "': " + e.message())
+  }
+  let mut first : Option[(Int, Int, Bytes)] = None
+  while true {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => {
+        first = Some((vf.width, vf.height, vf.rgba))
+        break
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => {
+        let _ = reader.close()
+        return Err("decode read_frame failed for '" + path + "': " + e.message())
+      }
+    }
+  }
+  let _ = reader.close()
+  match first {
+    Some(v) => Ok(v)
+    None => Err("no video frame decoded from '" + path + "'")
   }
 }
 
