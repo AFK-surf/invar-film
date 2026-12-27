@@ -590,6 +590,9 @@ test "diagram contrast_ink_on_accent composites alpha and picks max WCAG ink" {
   // Solid dark-mode sky blue picks dark slate (7.02:1 vs 2.54:1); light royal blue picks white (6.70:1).
   assert(contrast_ink_on_accent(0x60A5FAFFL, 0x161E2CFFL) == 0x0F172AFFL)
   assert(contrast_ink_on_accent(0x1D4ED8FFL, 0xFFFFFFFFL) == 0xFFFFFFFFL)
+  // Pre-composited badge bg is strictly opaque (alpha == 0xFF) so white content cannot bleed through.
+  assert((opaque_badge_bg(0x60A5FA20L, 0x0F172AFFL) & 0xFFL) == 0xFFL)
+  assert((opaque_badge_bg(0xFFFFFF64L, 0x161E2CEEL) & 0xFFL) == 0xFFL)
   // Code card dark & light Comment tokens meet >= 4.8:1 WCAG contrast on card backgrounds.
   let cmt_dark = token_color(highlight::TokenKind::Comment, true)
   let cmt_light = token_color(highlight::TokenKind::Comment, false)

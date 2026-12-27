@@ -1,7 +1,9 @@
 // Unit tests for CLI safety guarantees (`init` never overwrites existing files, isolated temp dirs).
 
 import "film_encode"
+import "film_stage"
 import "fs"
+import "view"
 
 test "init refuses to overwrite existing sentinel file and preserves bytes" (w : World) {
   let base = match film_encode::make_temp_dir(w, "cli-init-sentinel") {
@@ -76,4 +78,72 @@ test "verify_cmd helpers parse single frame selectors and catalog matches qa" {
   assert(parse_single_frame("f0,f1").is_err())
   let cat = film_verify::catalog_json(query="qa")
   assert(cat.contains("\"qa\"") && !cat.contains("\"prores4444\""))
+}
+
+test "tex_view 20px equation and translucent dark badges over white pass verify_film" {
+  let params = match film_core::resolve_params([], [], "") {
+    Ok(p) => p
+    Err(e) => { assert(false, e); return }
+  }
+  let mk = fn(id : String, build : (view::View, Int64, film_core::ParamValues) -> Unit) -> film_host::FilmSpec {
+    film_host::FilmSpec::{
+      id,
+      title: "Stage Verify Regression",
+      width: 480.0,
+      height: 240.0,
+      scale: 1.0,
+      fps_num: 30,
+      fps_den: 1,
+      duration_ns: film_core::ns_of_sec(1.0),
+      dark: true,
+      clear_r: 0.06,
+      clear_g: 0.09,
+      clear_b: 0.16,
+      grid: film_core::BeatGrid::new(120.0),
+      cuts: [],
+      holds: [],
+      param_specs: [],
+      build,
+      install_fonts: None,
+      required_glyphs: "",
+      audio: None,
+    }
+  }
+
+  // Round-3 P2-1: 20px `x(t) + y(t) = z(t)` must pass strict verify_film (no FakeHost text_overlap).
+  let tex_spec = mk("tex_20px", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0x0F172AFFL)
+    let _ = root.box(fn(box : view::View) {
+      let _ = box.over_xy(40.0, 60.0)
+      let _ = film_stage::tex_view(box, "x(t) + y(t) = z(t)", color_hex="#F8FAFC", font_px=20.0)
+    })
+  })
+  let tex_rep = film_verify::verify_film(tex_spec, params, sample_frames=[0])
+  assert(tex_rep.ok && tex_rep.issues.length() == 0, "20px tex_view x(t)+y(t)=z(t) must pass verify_film: " + tex_rep.format_text())
+
+  // Round-3 P2-2a: dark loupe_lens_view with semi-transparent accent over white lens content passes AA.
+  let loupe_spec = mk("loupe_alpha", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0x0F172AFFL)
+    let _ = film_stage::loupe_lens_view(
+      root, 200.0, 120.0, 60.0, 80.0, 80.0, "2.5x",
+      true, 0x60A5FA20L, "#60A5FA", 480.0, 240.0,
+      fn(lens : view::View) {
+        let _ = lens.size(120.0, 120.0).bg(0xFFFFFFFFL)
+      },
+    )
+  })
+  let loupe_rep = film_verify::verify_film(loupe_spec, params, sample_frames=[0])
+  assert(loupe_rep.ok && loupe_rep.issues.length() == 0, "dark loupe #60A5FA20 over white content must pass AA: " + loupe_rep.format_text())
+
+  // Round-3 P2-2b: dark callout_badge_view with semi-transparent white accent over white canvas passes AA.
+  let badge_spec = mk("badge_alpha", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0xFFFFFFFFL)
+    let _ = film_stage::callout_badge_view(
+      root, 60.0, 60.0, "1", "Opaque badge",
+      true, 0xFFFFFF64L,
+      canvas_w=480.0, canvas_h=240.0,
+    )
+  })
+  let badge_rep = film_verify::verify_film(badge_spec, params, sample_frames=[0])
+  assert(badge_rep.ok && badge_rep.issues.length() == 0, "dark callout badge #FFFFFF64 over white canvas must pass AA: " + badge_rep.format_text())
 }

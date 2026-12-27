@@ -478,8 +478,12 @@ fn wcag_ratio_rgba(a : Int64, b : Int64) -> Double {
   (hi + 0.05) / (lo + 0.05)
 }
 
+fn opaque_badge_bg(accent : Int64, backdrop : Int64) -> Int64 {
+  src_over_rgba_opaque(accent, backdrop)
+}
+
 fn contrast_ink_on_accent(accent : Int64, backdrop : Int64) -> Int64 {
-  let eff_bg = src_over_rgba_opaque(accent, backdrop)
+  let eff_bg = opaque_badge_bg(accent, backdrop)
   let cr_slate = wcag_ratio_rgba(0x0F172AFFL, eff_bg)
   let cr_white = wcag_ratio_rgba(0xFFFFFFFFL, eff_bg)
   let cr_black = wcag_ratio_rgba(0x000000FFL, eff_bg)
@@ -539,11 +543,12 @@ pub fn callout_badge_view(
         .as_row()
         .gap_px(5.0)
         .align_items(view::Along::Middle)
+      let badge_bg = opaque_badge_bg(accent, pill_bg)
       let _ = pill.box(fn(num) {
-        let _ = num.size(15.0, 15.0).r(7.5).bg(accent)
+        let _ = num.size(15.0, 15.0).r(7.5).bg(badge_bg)
           .as_row().align_items(view::Along::Middle).justify(view::Lies::Middle)
         let _ = num.box(fn(nt) {
-          let _ = nt.label(number, size=7.2, color=contrast_ink_on_accent(accent, pill_bg), weight=700)
+          let _ = nt.label(number, size=7.2, color=contrast_ink_on_accent(badge_bg, pill_bg), weight=700)
         })
       })
       let _ = pill.box(fn(tx) {
@@ -675,18 +680,19 @@ pub fn try_loupe_lens_view(
       content(lens)
     })
     if !zoom_label.is_empty() {
+      let chip_bg = opaque_badge_bg(accent, lens_bg)
       let _ = layer.box(fn(chip) {
         let _ = chip.over_xy(cx - 18.0, cy + radius - 9.0)
           .min_w(36.0)
           .h(16.0)
           .pad_xy(6.0, 0.0)
           .r(8.0)
-          .bg(accent)
+          .bg(chip_bg)
           .as_row()
           .align_items(view::Along::Middle)
           .justify(view::Lies::Middle)
         let _ = chip.box(fn(t) {
-          let _ = t.label(zoom_label, size=7.2, color=contrast_ink_on_accent(accent, lens_bg), weight=700)
+          let _ = t.label(zoom_label, size=7.2, color=contrast_ink_on_accent(chip_bg, lens_bg), weight=700)
         })
       })
     }
