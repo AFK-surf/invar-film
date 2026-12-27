@@ -17,7 +17,7 @@ import "fs"
 import "relay_pulse"
 import "stage_showcase"
 
-let pinned_invar_rev : String = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14"
+let pinned_invar_rev : String = "015cbdd5c5e7c3c855aabad417d4b09cebcdb53f"
 let invar_film_repo : String = "https://github.com/AFK-surf/invar-film"
 let invar_repo : String = "https://github.com/AFK-surf/invar.git"
 
