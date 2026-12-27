@@ -7,7 +7,7 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   linux-x64:
@@ -18,7 +18,11 @@ jobs:
 
       - name: Read PION_SHA
         id: pion
-        run: echo "sha=$(tr -d '[:space:]' < PION_SHA)" >> "$GITHUB_OUTPUT"
+        run: |
+          sha=$(tr -d '[:space:]' < PION_SHA)
+          shard=$(printf '%s' "$sha" | cut -c1)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "shard=$shard" >> "$GITHUB_OUTPUT"
 
       - name: Restore Pion toolchain and git cache
         uses: actions/cache/restore@v4
@@ -38,7 +42,7 @@ jobs:
           BIN=$(find "$DIR" -maxdepth 3 -name pionc -type f 2>/dev/null | head -n 1 || true)
           if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
             rm -rf "$DIR" && mkdir -p "$DIR"
-            curl -fsSL "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-9/pion-${{ steps.pion.outputs.sha }}-linux-x86_64.tar.gz" \
+            curl -fsSL "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-${{ steps.pion.outputs.shard }}/pion-${{ steps.pion.outputs.sha }}-linux-x86_64.tar.gz" \
               | tar -xz -C "$DIR"
             BIN=$(find "$DIR" -maxdepth 3 -name pionc -type f | head -n 1)
           fi
@@ -50,16 +54,20 @@ jobs:
 
       - name: Repository hygiene checks
         run: |
-          if find . -maxdepth 4 -name '*.py' -not -path './.git/*' | grep -q .; then
+          if git ls-files | grep -E '\.py$'; then
             echo "error: Python files are forbidden in invar-film"
             exit 1
           fi
-          if grep -rn 'prebuilt *= *"gpl"' --include='pion.toml' .; then
+          if git ls-files '*.toml' | xargs grep -nE 'prebuilt *= *"gpl"'; then
             echo "error: GPL FFmpeg prebuilt is forbidden"
             exit 1
           fi
-          if grep -rnE '/Users/|/home/[a-zA-Z0-9_-]+' --include='*.pion' --include='*.toml' --include='*.md' .; then
+          if git ls-files '*.pion' '*.toml' '*.md' | xargs grep -nE '/Users/|/home/[a-zA-Z0-9_-]+'; then
             echo "error: local absolute paths are forbidden"
+            exit 1
+          fi
+          if git ls-files 'packages/**/*.pion' 'examples/**/*.pion' | grep -v '_test\.pion$' | xargs grep -nE '"libx264"|"libx265"|"allow_sw"'; then
+            echo "error: forbidden GPL encoder or allow_sw option detected"
             exit 1
           fi
 
@@ -104,7 +112,11 @@ jobs:
 
       - name: Read PION_SHA
         id: pion
-        run: echo "sha=$(tr -d '[:space:]' < PION_SHA)" >> "$GITHUB_OUTPUT"
+        run: |
+          sha=$(tr -d '[:space:]' < PION_SHA)
+          shard=$(printf '%s' "$sha" | cut -c1)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "shard=$shard" >> "$GITHUB_OUTPUT"
 
       - name: Restore Pion toolchain and git cache
         uses: actions/cache/restore@v4
@@ -124,7 +136,7 @@ jobs:
           BIN=$(find "$DIR" -maxdepth 3 -name pionc -type f 2>/dev/null | head -n 1 || true)
           if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
             rm -rf "$DIR" && mkdir -p "$DIR"
-            curl -fsSL "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-9/pion-${{ steps.pion.outputs.sha }}-darwin-arm64.tar.gz" \
+            curl -fsSL "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-${{ steps.pion.outputs.shard }}/pion-${{ steps.pion.outputs.sha }}-darwin-arm64.tar.gz" \
               | tar -xz -C "$DIR"
             BIN=$(find "$DIR" -maxdepth 3 -name pionc -type f | head -n 1)
           fi
@@ -134,13 +146,21 @@ jobs:
           echo "Install pionc took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::Install pionc took ${dt}s (>60s)"; fi
 
-      - name: Test film_host (Metal offscreen)
+      - name: Test film_host (Metal offscreen & AppSpec)
         run: |
           t0=$(date +%s)
           pionc test --json packages/film_host
           dt=$(( $(date +%s) - t0 ))
           echo "film_host tests took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::film_host tests took ${dt}s (>60s)"; fi
+
+      - name: Test invar_film_cli (init sentinel & templates)
+        run: |
+          t0=$(date +%s)
+          pionc test --json packages/invar_film_cli
+          dt=$(( $(date +%s) - t0 ))
+          echo "invar_film_cli tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::invar_film_cli tests took ${dt}s (>60s)"; fi
 
       - name: Build invar-film CLI
         run: |
@@ -160,8 +180,9 @@ jobs:
           ./out/invar-film doctor --json
           ./out/invar-film calib
           ./out/invar-film render architecture_blueprint --profile png --out out/blueprint.png
+          ./out/invar-film render architecture_blueprint --set theme=dark --profile png --out out/blueprint_dark.png
           ./out/invar-film render relay_pulse --at f0,f90 --out out/relay.png
-          ./out/invar-film render relay_pulse --strip --out out/strip.png
+          ./out/invar-film render relay_pulse --strip --profile png --out out/strip.png
           ./out/invar-film render relay_pulse --chunk 1/2 --out out/c1.mp4 --audio-wav out/mix.wav
           ./out/invar-film render relay_pulse --chunk 2/2 --out out/c2.mp4
           ./out/invar-film join --inputs out/c1.mp4,out/c2.mp4 --audio out/mix.wav --out out/joined.mp4

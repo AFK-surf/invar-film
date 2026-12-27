@@ -6,12 +6,10 @@ description = "Native pure-Pion CLI (`invar-film`) for doctor, init, params, ren
 
 [dependencies]
 film_core = { path = "../film_core" }
-film_audio = { path = "../film_audio" }
 film_encode = { path = "../film_encode" }
 film_host = { path = "../film_host" }
 relay_pulse = { path = "../../examples/relay_pulse" }
 architecture_blueprint = { path = "../../examples/architecture_blueprint" }
-ffmpeg = { git = "https://github.com/AFK-surf/pion-native.git", tag = "ffmpeg-v0.39.0", subdir = "packages/ffmpeg" }
 fs = { std = true }
 
 [link.macos]

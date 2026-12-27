@@ -101,3 +101,75 @@ test "BS.1770-4 loudness mastering hits target and respects true-peak ceiling" {
   assert(err < 0.8)
   assert(ms.true_peak_dbtp <= -1.49)
 }
+
+test "true peak catches 12kHz pi/4 inter-sample peak within 0.1dB and tail pulse is limited" {
+  // 12 kHz sine at 48 kHz with pi/4 phase: discrete samples are +/-0.7071 (-3.01 dBFS),
+  // true inter-sample peak is 1.0 (0.00 dBTP).
+  let s12 = AudioBuffer::silence(film_core::ns_of_ms_i64(20L))
+  for i in 0..<s12.frames() {
+    let phase = (2.0 * 3.14159265358979323846 * 12000.0 * i.to_double() / 48000.0) + 3.14159265358979323846 * 0.25
+    let v = phase.sin()
+    s12.left[i] = v
+    s12.right[i] = v
+  }
+  let raw_peak = s12.peak_abs()
+  assert(raw_peak > 0.70 && raw_peak < 0.72)
+  let tp = true_peak_dbtp(s12)
+  let tp_err = if tp < 0.0 { -tp } else { tp }
+  assert(tp_err < 0.1, "expected ~0.0 dBTP on 12kHz pi/4 sine, got " + tp.to_string())
+  let lim12 = master_loudness(s12, target_lufs=-16.0, ceiling_dbtp=-1.5)
+  assert(lim12.true_peak_dbtp <= -1.49, "expected limited <= -1.5 dBTP, got " + lim12.true_peak_dbtp.to_string())
+
+  // 450 ms buffer with loud pulse ONLY in the last 30 ms (420..450 ms):
+  // The first 400 ms gated block is silent (in_lufs == -120.0), yet limiting MUST run!
+  let tail = AudioBuffer::silence(film_core::ns_of_ms_i64(450L))
+  let start_tail = frame_of_ns(film_core::ns_of_ms_i64(420L), 48000)
+  for i in start_tail..<tail.frames() {
+    let t = (i - start_tail).to_double() / 48000.0
+    let v = 0.99 * (6.283185307179586 * 1000.0 * t).sin()
+    tail.left[i] = v
+    tail.right[i] = v
+  }
+  assert(measure_lufs(tail) <= -100.0)
+  let mt = master_loudness(tail, target_lufs=-16.0, ceiling_dbtp=-1.5)
+  assert(mt.true_peak_dbtp <= -1.49, "tail pulse bypassed limiter: tp=" + mt.true_peak_dbtp.to_string())
+}
+
+test "negative offsets, sample rate mismatches, bad whoosh, and truncated WAV are handled" {
+  // Negative offset clips leading head instead of clamping to 0
+  let dst = AudioBuffer::silence(film_core::ns_of_ms_i64(100L))
+  let clip = AudioBuffer::silence(film_core::ns_of_ms_i64(40L))
+  for i in 0..<clip.frames() {
+    let v = if i < 960 { 0.25 } else { 0.75 }
+    clip.left[i] = v
+    clip.right[i] = v
+  }
+  // Offset -20ms (960 samples): sample 0 of dst should receive clip[960] == 0.75
+  dst.mix_at(-film_core::ns_of_ms_i64(20L), clip)
+  assert(dst.left[0] > 0.74 && dst.left[0] < 0.76)
+
+  // Sample-rate mismatch errors loudly
+  let s44 = AudioBuffer::silence(film_core::ns_of_ms_i64(20L), sample_rate=44100)
+  assert(dst.try_mix_at(0L, s44).is_err())
+  assert(try_duck_under(dst, s44).is_err())
+
+  // Invalid whoosh_riser params error loudly
+  assert(try_whoosh_riser(start_hz=0.0).is_err())
+  assert(try_whoosh_riser(start_hz=-10.0).is_err())
+  assert(try_whoosh_riser(duration_ms=0.0).is_err())
+  assert(try_whoosh_riser(start_hz=1.0 / 0.0).is_err())
+
+  // Truncated 6-byte stereo WAV data chunk must be rejected
+  let good = dst.to_wav_bytes()
+  let bad = Bytes::new(44 + 6)
+  for i in 0..<44 { bad[i] = good[i] }
+  // RIFF size = 36 + 6 = 42, data size = 6 (unaligned to 4-byte stereo frame)
+  bad[4] = (42).to_byte(); bad[5] = (0).to_byte(); bad[6] = (0).to_byte(); bad[7] = (0).to_byte()
+  bad[40] = (6).to_byte(); bad[41] = (0).to_byte(); bad[42] = (0).to_byte(); bad[43] = (0).to_byte()
+  assert(AudioBuffer::from_wav_bytes(bad).is_err())
+  // Low sample rate (< 8000, here 4000 Hz with matching byte_rate=16000) must be rejected
+  let low_sr = dst.to_wav_bytes()
+  low_sr[24] = (0xA0).to_byte(); low_sr[25] = (0x0F).to_byte(); low_sr[26] = (0).to_byte(); low_sr[27] = (0).to_byte()
+  low_sr[28] = (0x80).to_byte(); low_sr[29] = (0x3E).to_byte(); low_sr[30] = (0).to_byte(); low_sr[31] = (0).to_byte()
+  assert(AudioBuffer::from_wav_bytes(low_sr).is_err())
+}

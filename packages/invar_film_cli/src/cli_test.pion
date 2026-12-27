@@ -1,0 +1,54 @@
+// Unit tests for CLI safety guarantees (`init` never overwrites existing files).
+
+import "fs"
+
+test "init refuses to overwrite existing sentinel file and preserves bytes" (w : World) {
+  let base = fs::temp_dir(w) + "/invar_film_cli_init_test"
+  let _ = fs::create_dir_all(w, base + "/src")
+  let sentinel_path = base + "/src/main.pion"
+  let sentinel = "// SENTINEL DO NOT OVERWRITE\n"
+  match fs::write_file(w, sentinel_path, sentinel.to_bytes()) {
+    Ok(()) => ()
+    Err(_) => { assert(false, "failed to write sentinel"); return }
+  }
+  // init_project MUST fail without touching the sentinel file.
+  let res = init_project(w, base, "motion")
+  assert(res.is_err(), "init_project must refuse existing files")
+  match fs::read_to_string(w, sentinel_path) {
+    Ok(got) => assert(got == sentinel, "sentinel file was modified")
+    Err(_) => assert(false, "sentinel file disappeared")
+  }
+  let _ = fs::remove_file(w, sentinel_path)
+  let _ = fs::remove_dir(w, base + "/src")
+  let _ = fs::remove_dir(w, base)
+}
+
+test "init generates compilable templates with allow_deps and view import" (w : World) {
+  let dir = fs::temp_dir(w) + "/invar_film_cli_tpl_test"
+  let _ = fs::remove_file(w, dir + "/pion.toml")
+  let _ = fs::remove_file(w, dir + "/src/main.pion")
+  let _ = fs::remove_file(w, dir + "/README.md")
+  match init_project(w, dir, "motion") {
+    Ok(()) => ()
+    Err(e) => { assert(false, e); return }
+  }
+  match fs::read_to_string(w, dir + "/pion.toml") {
+    Ok(t) => {
+      assert(t.contains("allow_deps"))
+      assert(t.contains("subdir = \"packages/view\""))
+    }
+    Err(_) => assert(false, "missing generated pion.toml")
+  }
+  match fs::read_to_string(w, dir + "/src/main.pion") {
+    Ok(s) => {
+      assert(s.contains("import \"view\""))
+      assert(s.contains("pub fn main(w : World) -> Int"))
+    }
+    Err(_) => assert(false, "missing generated src/main.pion")
+  }
+  let _ = fs::remove_file(w, dir + "/pion.toml")
+  let _ = fs::remove_file(w, dir + "/src/main.pion")
+  let _ = fs::remove_file(w, dir + "/README.md")
+  let _ = fs::remove_dir(w, dir + "/src")
+  let _ = fs::remove_dir(w, dir)
+}
