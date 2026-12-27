@@ -159,9 +159,13 @@ pub fn try_whoosh_riser(
     return Err("whoosh_riser: gain must be finite")
   }
   let dur = if duration_ms > 20.0 { duration_ms / 1000.0 } else { 0.02 }
-  let n = (sample_rate.to_double() * dur).to_int()
-  let left : Array[Double] = []
-  let right : Array[Double] = []
+  if dur > 600.0 {
+    return Err("whoosh_riser: duration exceeds 600s synth limit")
+  }
+  let buf = AudioBuffer::try_silence(film_core::ns_of_sec(dur), sample_rate=sample_rate)?
+  let n = buf.frames()
+  let left = buf.left
+  let right = buf.right
   let mut state = 0x13579BDFL
   let mut lp_l = 0.0
   let mut lp_r = 0.0
@@ -190,14 +194,14 @@ pub fn try_whoosh_riser(
     hp_r = hp_r + 0.02 * (lp_r - hp_r)
     tone_phase = tone_phase + TAU * (cutoff * 0.25) / sample_rate.to_double()
     let tone = tone_phase.sin() * 0.16
-    left.push(((lp_l - hp_l) * 0.85 + tone) * shape * gain)
-    right.push(((lp_r - hp_r) * 0.85 + tone) * shape * gain)
+    left[i] = ((lp_l - hp_l) * 0.85 + tone) * shape * gain
+    right[i] = ((lp_r - hp_r) * 0.85 + tone) * shape * gain
   }
   fade_edges(left, (sample_rate.to_double() * 0.004).to_int(), (sample_rate.to_double() * 0.01).to_int())
   fade_edges(right, (sample_rate.to_double() * 0.004).to_int(), (sample_rate.to_double() * 0.01).to_int())
   remove_dc(left)
   remove_dc(right)
-  Ok(AudioBuffer::{ sample_rate, left, right })
+  Ok(buf)
 }
 
 /// Filtered deterministic pseudo-noise + pitch sweep riser for transitions.

@@ -4,6 +4,7 @@ import "film_core"
 import "film_encode"
 import "fs"
 import "signals"
+import "ui"
 import "view"
 
 test "hann weights normalize to 1.0" {
@@ -106,6 +107,19 @@ test "hold-interval skip reuses only same hold without intervening cuts" {
   // Outside any hold -> do NOT skip.
   let (skip_out, idx_out) = can_skip_hold_render(-1, film_core::ns_of_ms(100.0), film_core::ns_of_ms(200.0), holds, cuts)
   assert(!skip_out && idx_out == -1)
+
+  // Canonical hold timestamp is chunk-independent and respects cuts inside holds.
+  assert(canonical_hold_time_ns(film_core::ns_of_ms(500.0), holds, cuts) == film_core::ns_of_ms(500.0))
+  assert(canonical_hold_time_ns(film_core::ns_of_ms(1200.0), holds, cuts) == film_core::ns_of_sec(1.0))
+  assert(canonical_hold_time_ns(film_core::ns_of_ms(1499.0), holds, cuts) == film_core::ns_of_sec(1.0))
+  assert(canonical_hold_time_ns(film_core::ns_of_ms(1500.0), holds, cuts) == film_core::ns_of_ms(1500.0))
+  assert(canonical_hold_time_ns(film_core::ns_of_ms(1900.0), holds, cuts) == film_core::ns_of_ms(1500.0))
+  assert(canonical_hold_time_ns(film_core::ns_of_ms(2500.0), holds, cuts) == film_core::ns_of_sec(2.0))
+  // Range cut inside hold stays live at `t_ns`, then freezes at `cut.end_ns`.
+  let range_cuts = [film_core::cut_window(film_core::ns_of_ms(1400.0), film_core::ns_of_ms(1600.0))]
+  assert(canonical_hold_time_ns(film_core::ns_of_ms(1300.0), holds, range_cuts) == film_core::ns_of_sec(1.0))
+  assert(canonical_hold_time_ns(film_core::ns_of_ms(1500.0), holds, range_cuts) == film_core::ns_of_ms(1500.0))
+  assert(canonical_hold_time_ns(film_core::ns_of_ms(1800.0), holds, range_cuts) == film_core::ns_of_ms(1600.0))
 }
 
 test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : World) {
@@ -172,13 +186,22 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
   let b = rgba[mid + 2].to_int() & 0xFF
   assert(r >= 30 && r <= 46 && g >= 92 && g <= 108 && b >= 225, "unexpected center RGB: " + r.to_string() + "," + g.to_string() + "," + b.to_string())
 
-  // Still mode with `--audio-wav` must error before rendering.
+  // Still mode with `--audio-wav` must error before rendering even when spec has an audio track.
+  let audio_spec = FilmSpec::{
+    ..spec,
+    audio: Some(fn(_p : film_core::ParamValues) {
+      film_audio::AudioBuffer::silence(film_core::ns_of_sec(1.0))
+    }),
+  }
   let bad_still_wav = RenderOptions::{
     ..default_render_options(film_encode::EncodeProfile::Png, dir + "/s.png", empty_params),
     stills_frames: [0],
     audio_out_wav: dir + "/s.wav",
   }
-  assert(render_film(w, spec, bad_still_wav).is_err())
+  match render_film(w, audio_spec, bad_still_wav) {
+    Ok(_) => assert(false, "expected still + --audio-wav to error")
+    Err(e) => assert(e.contains("still") || e.contains("strip") || e.contains("beats"), "expected still-mode error for --audio-wav, got: " + e)
+  }
 
   // Hold-interval skip skips GPU draws & scene rebuilds across consecutive frames in a static hold.
   let build_calls = signals::ref_new(0)
@@ -212,6 +235,65 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
       return
     }
   }
+
+  // Chunk-invariance proof: for a time-dependent scene with HoldWindow [100ms, 400ms),
+  // full video last frame, mid-hold chunk 2/2 last frame, and `--stills --at f11` must be
+  // 100% byte-for-byte identical (all anchored to 100ms), while still skipping GPU draws.
+  let moving_hold_spec = FilmSpec::{
+    ..spec,
+    duration_ns: film_core::ns_of_ms(400.0),
+    holds: [film_core::hold_window(film_core::ns_of_ms(100.0), film_core::ns_of_ms(400.0), label="tail")],
+    build: fn(root : view::View, t_ns : Int64, _p : film_core::ParamValues) {
+      let t_ms = (t_ns / 1000000L).to_int()
+      let x = 8.0 + (t_ms.to_double() * 0.25)
+      let col = if t_ms <= 105 { 0x10B981FFL } else { 0xEF4444FFL }
+      let _ = root.box(fn(bx : view::View) {
+        let _ = bx.over_xy(x, 20.0).size(40.0, 50.0).bg(col)
+      })
+    },
+  }
+  let mh_full = dir + "/mh_full.mkv"
+  let mh_chunk = dir + "/mh_chunk2.mkv"
+  let mh_still = dir + "/mh_still.png"
+  let rep_mh_full = match render_film(w, moving_hold_spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::Lossless, mh_full, empty_params),
+    include_audio: false,
+  }) {
+    Ok(r) => r
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  let rep_mh_chunk = match render_film(w, moving_hold_spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::Lossless, mh_chunk, empty_params),
+    chunk_spec: "2/2",
+    include_audio: false,
+  }) {
+    Ok(r) => r
+    Err(e) => { let _ = fs::remove_file(w, mh_full); let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  let _ = match render_film(w, moving_hold_spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::Png, mh_still, empty_params),
+    stills_frames: [11],
+    include_audio: false,
+  }) {
+    Ok(r) => r
+    Err(e) => { let _ = fs::remove_file(w, mh_full); let _ = fs::remove_file(w, mh_chunk); let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  assert(rep_mh_full.frames_deduped == 8, "expected 8 deduped in full moving-hold video, got " + rep_mh_full.frames_deduped.to_string())
+  assert(rep_mh_chunk.frames_deduped == 5, "expected 5 deduped in chunk 2/2 moving-hold video, got " + rep_mh_chunk.frames_deduped.to_string())
+  let (fw, fh, f_bytes) = match film_encode::decode_last_video_frame_rgba(mh_full) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let (cw, ch, c_bytes) = match film_encode::decode_last_video_frame_rgba(mh_chunk) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let (sw, sh, s_bytes) = match film_encode::decode_last_video_frame_rgba(mh_still) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert(fw == cw && fw == sw && fh == ch && fh == sh)
+  assert(f_bytes.length() == c_bytes.length() && f_bytes.length() == s_bytes.length())
+  let mut i_px = 0
+  while i_px < f_bytes.length() {
+    assert(f_bytes[i_px] == c_bytes[i_px], "full vs chunk2 mismatch at byte " + i_px.to_string())
+    assert(f_bytes[i_px] == s_bytes[i_px], "full vs still mismatch at byte " + i_px.to_string())
+    i_px = i_px + 1
+  }
+  let _ = fs::remove_file(w, mh_full)
+  let _ = fs::remove_file(w, mh_chunk)
+  let _ = fs::remove_file(w, mh_still)
 
   // AppSpec runs purely through Tester::tree + t.film + VideoWriter (no system ffmpeg).
   // Verify same `wait 200` script scales frames with `fps` (60fps ~2x 30fps) and captures frame 0.
@@ -291,5 +373,78 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
     Err(_) => assert(false, "failing run_app_film deleted existing output file!")
   }
   let _ = fs::remove_file(w, sentinel_mp4)
+
+  // P1-02: `run_app_stills` advances `t.film` in ONE pass (order-independent) and wires `app.pointing`.
+  let make_stateful_app = fn() {
+    let clicks = signals::signal(0)
+    app_spec(
+      "stateful_stills",
+      160.0,
+      90.0,
+      fn(root : view::View) {
+        let _ = root.w(160.0).h(90.0).bg(0x111827FFL)
+        let _ = root.box(fn(bx : view::View) {
+          let _ = bx.over_xy(0.0, 0.0).size(160.0, 90.0).words("Pad").on_press(fn() {
+            clicks.set(clicks.get() + 1)
+          })
+          bx.switch_by(fn() { clicks.get() }, fn(v : view::View, k : Int) {
+            let col = if k > 0 { 0xEF4444FFL } else { 0x10B981FFL }
+            let _ = v.box(fn(c : view::View) {
+              let _ = c.over_xy(40.0, 20.0).size(80.0, 50.0).bg(col)
+            })
+          })
+        })
+      },
+      scale=1.0,
+      dark=true,
+      pointing=Some(ui::Pointing::Mouse),
+    )
+  }
+  let s_script = "wait 80\ntap Pad\nwait 120"
+  let s_rev = dir + "/stills_rev.png"
+  let s_fwd = dir + "/stills_fwd.png"
+  let s_one = dir + "/stills_one.png"
+  let s_vid = dir + "/stills_ref.mkv"
+  match run_app_stills(w, make_stateful_app(), s_script, [6, 0], s_rev, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Png) {
+    Ok(rep) => assert(rep.written_files.length() == 2)
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "run_app_stills rev failed: " + e); return }
+  }
+  match run_app_stills(w, make_stateful_app(), s_script, [0, 6], s_fwd, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Png) {
+    Ok(rep) => assert(rep.written_files.length() == 2)
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "run_app_stills fwd failed: " + e); return }
+  }
+  match run_app_stills(w, make_stateful_app(), s_script, [6], s_one, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Png) {
+    Ok(rep) => assert(rep.written_files.length() == 1)
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "run_app_stills single failed: " + e); return }
+  }
+  match run_app_film(w, make_stateful_app(), s_script, s_vid, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Lossless) {
+    Ok(_) => ()
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "run_app_film ref failed: " + e); return }
+  }
+  let (_, _, rev_f0) = match film_encode::decode_last_video_frame_rgba(dir + "/stills_rev_f0.png") { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let (_, _, rev_f6) = match film_encode::decode_last_video_frame_rgba(dir + "/stills_rev_f6.png") { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let (_, _, fwd_f0) = match film_encode::decode_last_video_frame_rgba(dir + "/stills_fwd_f0.png") { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let (_, _, fwd_f6) = match film_encode::decode_last_video_frame_rgba(dir + "/stills_fwd_f6.png") { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let (_, _, one_f6) = match film_encode::decode_last_video_frame_rgba(s_one) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let (_, _, vid_last) = match film_encode::decode_last_video_frame_rgba(s_vid) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  // f0 must be green (pre-tap) and f6 must be red (post-tap); pointing=true + single-pass timeline.
+  let px0 = (45 * 160 + 80) * 4
+  assert((rev_f0[px0 + 1].to_int() & 0xFF) > 150 && (rev_f0[px0].to_int() & 0xFF) < 60, "expected f0 green pre-tap")
+  assert((rev_f6[px0].to_int() & 0xFF) > 200 && (rev_f6[px0 + 1].to_int() & 0xFF) < 100, "expected f6 red post-tap")
+  assert((vid_last[px0].to_int() & 0xFF) > 200, "expected video last frame red post-tap")
+  assert(rev_f0.length() == fwd_f0.length() && rev_f6.length() == fwd_f6.length() && rev_f6.length() == one_f6.length())
+  let mut k = 0
+  while k < rev_f0.length() {
+    assert(rev_f0[k] == fwd_f0[k], "f0 order mismatch at byte " + k.to_string())
+    assert(rev_f6[k] == fwd_f6[k], "f6 order mismatch at byte " + k.to_string())
+    assert(rev_f6[k] == one_f6[k], "f6 rev vs single mismatch at byte " + k.to_string())
+    k = k + 1
+  }
+  let _ = fs::remove_file(w, dir + "/stills_rev_f0.png")
+  let _ = fs::remove_file(w, dir + "/stills_rev_f6.png")
+  let _ = fs::remove_file(w, dir + "/stills_fwd_f0.png")
+  let _ = fs::remove_file(w, dir + "/stills_fwd_f6.png")
+  let _ = fs::remove_file(w, s_one)
+  let _ = fs::remove_file(w, s_vid)
   let _ = fs::remove_dir(w, dir)
 }

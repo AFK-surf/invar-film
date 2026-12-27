@@ -184,6 +184,25 @@ pub fn run_film_cli(w : World, spec : FilmSpec, args : Array[String]) -> Int {
     out_path = spec.id + "." + ext
   }
 
+  // Guard `--params-json` against colliding with any output path before rendering.
+  if params_json_set {
+    let out_targets : Array[String] = []
+    if !strip_mode && (beats_mode || stills_frames.length() > 1) {
+      let img_ext = if profile.is_image() { profile.default_ext() } else { "png" }
+      for f in stills_frames {
+        out_targets.push(strip_ext(out_path) + "_f" + f.to_string() + "." + img_ext)
+      }
+    } else {
+      out_targets.push(out_path)
+    }
+    if !audio_out_wav.is_empty() {
+      out_targets.push(audio_out_wav)
+    }
+    match film_encode::check_no_path_collisions(w, [params_json_path], out_targets) {
+      Ok(()) => ()
+      Err(e) => { io_println(w, "error: " + e); return 1 }
+    }
+  }
   let opts = RenderOptions::{
     ..default_render_options(profile, out_path, params),
     shutter_samples,
@@ -202,7 +221,7 @@ pub fn run_film_cli(w : World, spec : FilmSpec, args : Array[String]) -> Int {
       io_println(w, "size: " + rep.width.to_string() + "x" + rep.height.to_string() + " encoder=" + rep.encoder)
       io_println(w, "frames: encoded=" + rep.frames_encoded.to_string() + " deduped=" + rep.frames_deduped.to_string() + " shutter_skips=" + rep.shutter_skips.to_string() + " files=" + rep.written_files.length().to_string())
       if rep.audio_lufs > -100.0 {
-        io_println(w, "audio: integrated=" + cli_fmt_2dp(rep.audio_lufs) + " LUFS true_peak=" + cli_fmt_2dp(rep.audio_true_peak_dbtp) + " dBTP")
+        io_println(w, "audio: master_lufs=" + cli_fmt_2dp(rep.audio_lufs) + " LUFS master_true_peak_dbtp=" + cli_fmt_2dp(rep.audio_true_peak_dbtp) + " dBTP")
       }
       0
     }
@@ -331,6 +350,20 @@ pub fn run_app_cli(
     if out_path.is_empty() {
       out_path = app.id + "." + img_profile.default_ext()
     }
+    if !script_file.is_empty() {
+      let out_targets : Array[String] = []
+      if stills_frames.length() == 1 {
+        out_targets.push(out_path)
+      } else {
+        for f in stills_frames {
+          out_targets.push(strip_ext(out_path) + "_f" + f.to_string() + "." + img_profile.default_ext())
+        }
+      }
+      match film_encode::check_no_path_collisions(w, [script_file], out_targets) {
+        Ok(()) => ()
+        Err(e) => { io_println(w, "error: " + e); return 1 }
+      }
+    }
     match run_app_stills(w, app, script, stills_frames, out_path, fps=fps, max_frames=max_frames, profile=img_profile, prepare=prepare) {
       Ok(rep) => {
         io_println(w, "rendered: " + rep.out_path)
@@ -346,6 +379,12 @@ pub fn run_app_cli(
   }
   if out_path.is_empty() {
     out_path = app.id + "." + profile.default_ext()
+  }
+  if !script_file.is_empty() {
+    match film_encode::check_no_path_collisions(w, [script_file], [out_path]) {
+      Ok(()) => ()
+      Err(e) => { io_println(w, "error: " + e); return 1 }
+    }
   }
 
   match run_app_film(w, app, script, out_path, fps=fps, max_frames=max_frames, profile=profile, prepare=prepare) {

@@ -650,52 +650,139 @@ pub fn encode_still_bytes(
   }
 }
 
-// Canonicalize path (parent dir + basename when file does not yet exist) so aliases like
-// `a.mp4` and `./a.mp4` are detected reliably before overwriting or deleting.
-pub fn normalize_path_for_compare(w : World, raw : String) -> String {
-  match fs::canonicalize_existing(w, raw) {
-    Ok(p) => p
-    Err(_) => {
-      let mut last_slash = -1
-      for i in 0..<raw.length() {
-        if raw.code_unit_at(i) == 47 {
-          last_slash = i
-        }
-      }
-      if last_slash >= 0 {
-        let dir = if last_slash == 0 { "/" } else { raw.slice(0, last_slash) }
-        let base = raw.slice(last_slash + 1, raw.length())
-        match fs::canonicalize_existing(w, dir) {
-          Ok(cd) => if cd == "/" { "/" + base } else { cd + "/" + base }
-          Err(_) => raw
+fn split_path_segments(path : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let len = path.length()
+  while start <= len {
+    let mut slash = start
+    while slash < len && path.code_unit_at(slash) != 47 {
+      slash = slash + 1
+    }
+    if slash > start {
+      let seg = path.slice(start, slash)
+      if seg == "." {
+        ()
+      } else if seg == ".." {
+        if out.length() > 0 {
+          let _ = out.pop()
         }
       } else {
-        match fs::canonicalize_existing(w, ".") {
-          Ok(cwd) => if cwd == "/" { "/" + raw } else { cwd + "/" + raw }
-          Err(_) => raw
+        out.push(seg)
+      }
+    }
+    start = slash + 1
+  }
+  out
+}
+
+fn join_abs_segments(segs : Array[String], count : Int) -> String {
+  if count <= 0 {
+    return "/"
+  }
+  let mut out = ""
+  for i in 0..<count {
+    out = out + "/" + segs[i]
+  }
+  out
+}
+
+/// Strictly canonicalize `raw` by resolving the longest existing ancestor directory with
+/// `fs::canonicalize_existing` and lexically normalizing any non-existing tail segments.
+/// Never silently falls back to the raw input string on failure.
+pub fn resolve_canonical_path(w : World, raw : String) -> Result[String, String] {
+  if raw.is_empty() {
+    return Err("path must not be empty")
+  }
+  let abs_raw = if raw.starts_with("/") {
+    raw
+  } else {
+    match fs::canonicalize_existing(w, ".") {
+      Ok(cwd) => if cwd == "/" { "/" + raw } else { cwd + "/" + raw }
+      Err(_) => return Err("failed to resolve current working directory for path '" + raw + "'")
+    }
+  }
+  let segs = split_path_segments(abs_raw)
+  let mut k = segs.length()
+  while k >= 0 {
+    let prefix = join_abs_segments(segs, k)
+    match fs::canonicalize_existing(w, prefix) {
+      Ok(canon_prefix) => {
+        let mut out = canon_prefix
+        for i in k..<segs.length() {
+          out = if out == "/" { "/" + segs[i] } else { out + "/" + segs[i] }
         }
+        return Ok(out)
+      }
+      Err(_) => {
+        k = k - 1
       }
     }
   }
+  Err("unable to resolve canonical path for '" + raw + "'")
 }
 
-/// Allocate an exclusive temporary directory using atomic `create_dir` + PID + CSPRNG hex suffix.
-pub fn make_temp_dir(w : World, label : String) -> Result[String, String] {
-  let base = fs::temp_dir(w)
-  let pid = os::pid(w)
-  for attempt in 0..<16 {
-    let tok = match rand::random_hex(w, 8) {
-      Ok(h) => h
-      Err(_) => "a" + attempt.to_string()
+/// Reject any canonical path collision between any real input path and any output path.
+pub fn check_no_path_collisions(
+  w : World,
+  inputs : Array[String],
+  outputs : Array[String],
+) -> Result[Unit, String] {
+  let in_norms : Array[(String, String)] = []
+  for p in inputs {
+    if !p.is_empty() {
+      in_norms.push((p, resolve_canonical_path(w, p)?))
     }
-    let dir = base + "/invar-film-" + label + "-" + pid.to_string() + "-" + tok
+  }
+  let out_norms : Array[(String, String)] = []
+  for p in outputs {
+    if !p.is_empty() {
+      let norm = resolve_canonical_path(w, p)?
+      for pair in in_norms {
+        let (ip, inorm) = pair
+        if inorm == norm {
+          return Err("refusing to overwrite input file '" + ip + "' with output '" + p + "'")
+        }
+      }
+      for prev in out_norms {
+        let (op, onorm) = prev
+        if onorm == norm {
+          return Err("conflicting output paths: '" + op + "' and '" + p + "' resolve to the same file")
+        }
+      }
+      out_norms.push((p, norm))
+    }
+  }
+  Ok(())
+}
+
+// Allocate an exclusive temporary directory inside `parent_dir` using atomic `create_dir`.
+// Retries with CSPRNG hex tokens, falling back to monotonic counter suffix on RNG error.
+pub fn make_temp_dir_in(w : World, parent_dir : String, label : String) -> Result[String, String] {
+  let pid = os::pid(w)
+  let prefix = if parent_dir == "/" {
+    "/invar-film-" + label + "-" + pid.to_string()
+  } else {
+    parent_dir + "/invar-film-" + label + "-" + pid.to_string()
+  }
+  for attempt in 0..<64 {
+    let tok = match rand::random_hex(w, 8) {
+      Ok(h) => h + "-" + attempt.to_string()
+      Err(_) => "seq-" + attempt.to_string()
+    }
+    let dir = prefix + "-" + tok
     match fs::create_dir(w, dir) {
       Ok(true) => return Ok(dir)
       Ok(false) => ()
       Err(_) => ()
     }
   }
-  Err("failed to allocate unique temp directory")
+  Err("failed to allocate unique temp directory in '" + parent_dir + "'")
+}
+
+/// Allocate an exclusive temporary directory in the OS temp directory.
+pub fn make_temp_dir(w : World, label : String) -> Result[String, String] {
+  make_temp_dir_in(w, fs::temp_dir(w), label)
 }
 
 /// Transcode a WAV file (16-bit PCM) into a temporary encoded container (`aac` M4A for MP4/MOV,
@@ -752,85 +839,184 @@ fn encode_wav_for_mux(
   }
 }
 
-// Probe the selected video stream's duration and single-frame duration (us).
-// Note: `ffmpeg::probe` opens with `video: false, audio: false`, so `info.video` is `None`;
-// fall back to the first non-attached-picture video stream (preferring `is_default`).
-fn select_stream_info(
-  streams : Array[ffmpeg::StreamInfo],
-  preferred_idx : Option[Int],
-  kind : ffmpeg::StreamKind,
-  skip_attached_pic : Bool,
-) -> Option[ffmpeg::StreamInfo] {
-  match preferred_idx {
-    Some(idx) => {
-      for st in streams {
-        if st.index == idx {
-          return Some(st)
+// Compute exact duration of a single selected video stream by reading frames when metadata omits duration_us.
+fn measure_video_stream_duration_us(path : String, stream_index : Int, fallback_frame_us : Int64) -> Result[Int64, String] {
+  let ro = ffmpeg::ReadOptions::{
+    ..ffmpeg::read_options(),
+    video: true,
+    audio: false,
+    video_stream: Some(stream_index),
+  }
+  let r = match ffmpeg::Reader::open(path, ro) {
+    Ok(v) => v
+    Err(e) => return Err("failed to open video stream " + stream_index.to_string() + " of '" + path + "': " + e.message())
+  }
+  let mut first_pts = -1L
+  let mut last_end = 0L
+  let mut count = 0L
+  while true {
+    match r.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => {
+        if first_pts < 0L {
+          first_pts = vf.pts_us
         }
+        let fdur = if vf.duration_us > 0L { vf.duration_us } else { fallback_frame_us }
+        let end_p = vf.pts_us + fdur
+        if end_p > last_end {
+          last_end = end_p
+        }
+        count = count + 1L
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => {
+        let _ = r.close()
+        return Err("failed while measuring video stream duration of '" + path + "': " + e.message())
       }
     }
-    None => ()
   }
-  let mut first : Option[ffmpeg::StreamInfo] = None
-  for st in streams {
-    if st.kind == kind && (!skip_attached_pic || !st.attached_picture) {
-      if st.is_default {
-        return Some(st)
-      }
-      if first.is_none() {
-        first = Some(st)
-      }
-    }
+  let _ = r.close()
+  if count == 0L {
+    return Err("video stream " + stream_index.to_string() + " of '" + path + "' decoded 0 frames")
   }
-  first
+  if first_pts >= 0L && last_end > first_pts {
+    Ok(last_end - first_pts)
+  } else {
+    Ok(count * fallback_frame_us)
+  }
 }
 
-fn probe_selected_video_timing(path : String) -> Result[(Int64, Int64), String] {
+fn measure_audio_stream_duration_us(path : String, stream_index : Int) -> Result[Int64, String] {
+  let ro = ffmpeg::ReadOptions::{
+    ..ffmpeg::read_options(),
+    video: false,
+    audio: true,
+    audio_streams: [stream_index],
+  }
+  let r = match ffmpeg::Reader::open(path, ro) {
+    Ok(v) => v
+    Err(e) => return Err("failed to open audio stream " + stream_index.to_string() + " of '" + path + "': " + e.message())
+  }
+  let mut first_pts = -1L
+  let mut last_end = 0L
+  let mut total_samples = 0L
+  let mut sr = 0
+  while true {
+    match r.read_frame() {
+      Ok(Some(ffmpeg::Frame::Audio(af))) => {
+        if first_pts < 0L {
+          first_pts = af.pts_us
+        }
+        if af.sample_rate > 0 {
+          sr = af.sample_rate
+        }
+        let adur = if af.duration_us > 0L {
+          af.duration_us
+        } else if af.sample_rate > 0 {
+          (af.samples.to_int64() * 1000000L) / af.sample_rate.to_int64()
+        } else {
+          0L
+        }
+        let end_p = af.pts_us + adur
+        if end_p > last_end {
+          last_end = end_p
+        }
+        total_samples = total_samples + af.samples.to_int64()
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => {
+        let _ = r.close()
+        return Err("failed while measuring audio stream duration of '" + path + "': " + e.message())
+      }
+    }
+  }
+  let _ = r.close()
+  if total_samples == 0L {
+    return Err("audio stream " + stream_index.to_string() + " of '" + path + "' decoded 0 samples")
+  }
+  if first_pts >= 0L && last_end > first_pts {
+    Ok(last_end - first_pts)
+  } else if sr > 0 {
+    Ok((total_samples * 1000000L) / sr.to_int64())
+  } else {
+    Err("unable to determine audio stream duration for '" + path + "'")
+  }
+}
+
+// Require exactly ONE non-attached-picture video stream; return `(stream_index, duration_us, frame_us)`.
+// Never falls back to container `info.duration_us` (which can include discarded longer audio tracks).
+fn probe_unique_video_timing(path : String) -> Result[(Int, Int64, Int64), String] {
   let info = match ffmpeg::probe(path) {
     Ok(i) => i
     Err(e) => return Err("failed to probe clip '" + path + "': " + e.message())
   }
-  let st = match select_stream_info(info.streams, info.video, ffmpeg::StreamKind::Video, true) {
-    Some(s) => s
-    None => return Err("clip '" + path + "' has no selectable video stream")
-  }
-  let dur_us = match st.duration_us {
-    Some(d) if d > 0L => d
-    _ => match info.duration_us {
-      Some(d) if d > 0L => d
-      _ => return Err("unable to determine video stream duration for '" + path + "'")
+  let mut matched : Array[ffmpeg::StreamInfo] = []
+  for st in info.streams {
+    if st.kind == ffmpeg::StreamKind::Video && !st.attached_picture {
+      matched.push(st)
     }
   }
+  if matched.length() == 0 {
+    return Err("clip '" + path + "' has no selectable video stream")
+  }
+  if matched.length() > 1 {
+    return Err("clip '" + path + "' has " + matched.length().to_string() + " video streams (ambiguous; expected exactly 1)")
+  }
+  let st = matched[0]
   let frame_us = if st.fps_num > 0 && st.fps_den > 0 {
     (st.fps_den.to_int64() * 1000000L + st.fps_num.to_int64() / 2L) / st.fps_num.to_int64()
   } else {
     33333L
   }
-  Ok((dur_us, frame_us))
+  let dur_us = match st.duration_us {
+    Some(d) if d > 0L => d
+    _ => measure_video_stream_duration_us(path, st.index, frame_us)?
+  }
+  Ok((st.index, dur_us, frame_us))
 }
 
-fn probe_selected_audio_duration_us(path : String) -> Result[Int64, String] {
+// Require exactly ONE audio stream; return `(stream_index, duration_us)`.
+fn probe_unique_audio_timing(path : String) -> Result[(Int, Int64), String] {
   let info = match ffmpeg::probe(path) {
     Ok(i) => i
     Err(e) => return Err("failed to probe audio '" + path + "': " + e.message())
   }
-  let st = match select_stream_info(info.streams, info.audio, ffmpeg::StreamKind::Audio, false) {
-    Some(s) => s
-    None => return Err("audio input '" + path + "' has no selectable audio stream")
+  let mut matched : Array[ffmpeg::StreamInfo] = []
+  for st in info.streams {
+    if st.kind == ffmpeg::StreamKind::Audio {
+      matched.push(st)
+    }
   }
-  match st.duration_us {
-    Some(d) if d > 0L => return Ok(d)
-    _ => ()
+  if matched.length() == 0 {
+    return Err("audio input '" + path + "' has no selectable audio stream")
   }
-  match info.duration_us {
-    Some(d) if d > 0L => Ok(d)
-    _ => Err("unable to determine audio stream duration for '" + path + "'")
+  if matched.length() > 1 {
+    return Err("audio input '" + path + "' has " + matched.length().to_string() + " audio streams (ambiguous; expected exactly 1)")
   }
+  let st = matched[0]
+  let dur_us = match st.duration_us {
+    Some(d) if d > 0L => d
+    _ => measure_audio_stream_duration_us(path, st.index)?
+  }
+  Ok((st.index, dur_us))
 }
 
-fn check_av_duration_match(video_us : Int64, audio_us : Int64, max_frame_us : Int64) -> Result[Unit, String] {
-  let two_frames = max_frame_us * 2L
-  let tol_us = if two_frames > 120000L { two_frames } else { 120000L }
+fn check_av_duration_match(
+  video_us : Int64,
+  audio_us : Int64,
+  max_frame_us : Int64,
+  is_raw_pcm_wav : Bool,
+) -> Result[Unit, String] {
+  // Raw PCM WAV uses tight tolerance `max(1 frame + 2ms, 25ms)` (catches 100ms video vs 200ms WAV);
+  // pre-encoded AAC/Opus audio allows `max(2 frames, 65ms)` for codec priming/padding.
+  let tol_us = if is_raw_pcm_wav {
+    let one_frame_pad = max_frame_us + 2000L
+    if one_frame_pad > 25000L { one_frame_pad } else { 25000L }
+  } else {
+    let two_frames = max_frame_us * 2L
+    if two_frames > 65000L { two_frames } else { 65000L }
+  }
   let diff = if audio_us > video_us { audio_us - video_us } else { video_us - audio_us }
   if diff > tol_us {
     Err(
@@ -850,7 +1036,8 @@ fn check_av_duration_match(video_us : Int64, audio_us : Int64, max_frame_us : In
 /// Losslessly concatenate video clips using `ffmpeg::Remuxer` and optionally mux a single
 /// audio track (encoding `.wav` once to AAC M4A for MP4/MOV, Opus WebM for WebM,
 /// or FLAC/PCM16 MKA for Matroska `.mkv`).
-/// Refuses colliding/aliased input/output paths and rejects audio/video stream duration mismatches.
+/// Rejects colliding/aliased input/output paths, ambiguous multi-track inputs, and
+/// audio/video stream duration mismatches.
 pub fn join_clips(
   w : World,
   inputs : Array[String],
@@ -861,25 +1048,27 @@ pub fn join_clips(
   if inputs.length() == 0 {
     return Err("join_clips requires at least one input file")
   }
-  let out_norm = normalize_path_for_compare(w, out_path)
+  let all_inputs : Array[String] = []
   for p in inputs {
-    if normalize_path_for_compare(w, p) == out_norm {
-      return Err("join_clips refuses to overwrite input file '" + p + "'")
-    }
+    all_inputs.push(p)
   }
   match audio_path {
-    Some(ap) => {
-      if normalize_path_for_compare(w, ap) == out_norm {
-        return Err("join_clips refuses to overwrite audio input '" + ap + "'")
-      }
-    }
+    Some(ap) => all_inputs.push(ap)
     None => ()
   }
+  check_no_path_collisions(w, all_inputs, [out_path])?
+
   let mut video_total_us = 0L
   let mut max_frame_us = 33333L
+  let mut first_v_idx = -1
   let clips : Array[ffmpeg::Clip] = []
   for p in inputs {
-    let (dur_us, frame_us) = probe_selected_video_timing(p)?
+    let (v_idx, dur_us, frame_us) = probe_unique_video_timing(p)?
+    if first_v_idx < 0 {
+      first_v_idx = v_idx
+    } else if v_idx != first_v_idx {
+      return Err("clip '" + p + "' has video stream index " + v_idx.to_string() + " != first clip index " + first_v_idx.to_string())
+    }
     video_total_us = video_total_us + dur_us
     if frame_us > max_frame_us {
       max_frame_us = frame_us
@@ -892,11 +1081,13 @@ pub fn join_clips(
   let mut tmp_dir = ""
   let mut tmp_audio = ""
   let tracks : Array[ffmpeg::Track] = []
-  let mut streams = ffmpeg::Streams::All
+  let mut streams = ffmpeg::Streams::Only([first_v_idx])
   match audio_path {
-    None => ()
+    None => {
+      streams = ffmpeg::Streams::All
+    }
     Some(ap) => {
-      streams = ffmpeg::Streams::Video
+      streams = ffmpeg::Streams::Only([first_v_idx])
       if ends_with_ci(ap, ".wav") {
         tmp_dir = make_temp_dir(w, "join")?
         let (a_enc, fmt, ext, br) = if is_mp4_like {
@@ -922,7 +1113,7 @@ pub fn join_clips(
             return Err(e)
           }
         }
-        match check_av_duration_match(video_total_us, audio_us, max_frame_us) {
+        match check_av_duration_match(video_total_us, audio_us, max_frame_us, true) {
           Ok(()) => ()
           Err(e) => {
             let _ = fs::remove_file(w, tmp_audio)
@@ -930,11 +1121,19 @@ pub fn join_clips(
             return Err(e)
           }
         }
-        tracks.push(ffmpeg::track(tmp_audio))
+        let (mux_a_idx, _mux_dur) = match probe_unique_audio_timing(tmp_audio) {
+          Ok(v) => v
+          Err(e) => {
+            let _ = fs::remove_file(w, tmp_audio)
+            let _ = fs::remove_dir(w, tmp_dir)
+            return Err(e)
+          }
+        }
+        tracks.push(ffmpeg::Track::{ ..ffmpeg::track(tmp_audio), stream: Some(mux_a_idx) })
       } else {
-        let audio_us = probe_selected_audio_duration_us(ap)?
-        check_av_duration_match(video_total_us, audio_us, max_frame_us)?
-        tracks.push(ffmpeg::track(ap))
+        let (a_idx, audio_us) = probe_unique_audio_timing(ap)?
+        check_av_duration_match(video_total_us, audio_us, max_frame_us, false)?
+        tracks.push(ffmpeg::Track::{ ..ffmpeg::track(ap), stream: Some(a_idx) })
       }
     }
   }
@@ -1087,5 +1286,32 @@ pub fn run_color_calibration(w : World) -> Result[CalibResult, String] {
       let ok = wr_r >= 253 && wr_g >= 253 && wr_b >= 253 && bk_r <= 2 && bk_g <= 2 && bk_b <= 2
       Ok(CalibResult::{ encoder: enc, width, height, white, black, gray, blue, ok })
     }
+  }
+}
+
+/// Decode the last video frame (or sole image frame for PNG/WebP stills) to RGBA8 bytes.
+pub fn decode_last_video_frame_rgba(path : String) -> Result[(Int, Int, Bytes), String] {
+  let reader = match ffmpeg::Reader::open(path, ffmpeg::read_options()) {
+    Ok(r) => r
+    Err(e) => return Err("decode open failed for '" + path + "': " + e.message())
+  }
+  let mut last : Option[(Int, Int, Bytes)] = None
+  while true {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => {
+        last = Some((vf.width, vf.height, vf.rgba))
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => {
+        let _ = reader.close()
+        return Err("decode read_frame failed for '" + path + "': " + e.message())
+      }
+    }
+  }
+  let _ = reader.close()
+  match last {
+    Some(v) => Ok(v)
+    None => Err("no video frame decoded from '" + path + "'")
   }
 }

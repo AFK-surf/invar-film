@@ -24,8 +24,9 @@ test "clock exact integer frame timestamps without drift" {
   assert(time_us_of_ns(min_i64 + 1L) < 0L)
   // 2) checked_frame_time_ns rejects overflowing final multiply.
   assert(checked_frame_time_ns(10, 1, 1000000000).is_err())
-  // 3) checked_frame_index_at rejects 36_000_000s @ 60fps (> Int32 max frames).
+  // 3) checked_frame_index_at & checked_total_frames reject Int32 overflow instead of wrapping negative.
   assert(checked_frame_index_at(36000000L * ns_per_sec, 60, 1).is_err())
+  assert(checked_total_frames(35791394116666668L, 60, 1).is_err())
 }
 
 test "beat grid bpm, bars, and named cues" {
@@ -48,6 +49,9 @@ test "beat grid bpm, bars, and named cues" {
   assert(g_big.bar_ns(536870912) > 0L)
   let p_huge = phase_between(0L, min_i64, max_i64)
   assert(p_huge > 0.49 && p_huge < 0.51)
+  // Exact Int64 subtraction avoids Double cancellation at 2^53.
+  let base53 = 9007199254740992L
+  assert(phase_between(base53 + 1L, base53, base53 + 2L) == 0.5)
   assert(stagger_window(max_i64 - 1L, 10, max_i64 - 100L, 100L, 50L) >= 0.0)
 }
 
