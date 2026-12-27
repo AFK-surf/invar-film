@@ -5,7 +5,7 @@ A deterministic, pure-Pion motion graphics, architecture diagram, and interactiv
 - **Zero Python**, **zero system FFmpeg**, **MIT-clean** (default LGPL FFmpeg 9.0.3 prebuilt only — no GPL encoders).
 - **Same-clock audio & video**: one `Int64` nanosecond `BeatGrid` drives both GPU-rendered scenes and 48 kHz procedural DSP mastered to BS.1770-4 (`-16 LUFS`, `-1.5 dBTP` ceiling).
 - **Zero-rebuild live parameters**: typed `FilmParams` schema (`--params --json`), `--set k=v` overrides (including relative time offsets like `+350ms`), and `--params-json` with strict bounds validation.
-- **Studio-grade rendering**: streaming premultiplied 180° shutter linear-light Hann-weighted motion blur (skipped across declared cut/hold windows), FNV-1a frame deduplication, unified high-FPS slow motion (`--speed` with `--no-audio` guard), and distributed chunk rendering (`--chunk k/N`) joined losslessly via `ffmpeg::Remuxer`.
+- **Studio-grade rendering**: streaming premultiplied 180° shutter linear-light Hann-weighted motion blur (skipped across declared cut/hold windows), hold-interval GPU render skip, unified high-FPS slow motion (`--speed` with `--no-audio` guard), and distributed chunk rendering (`--chunk k/N`) joined losslessly via `ffmpeg::Remuxer`.
 
 ## Architecture
 

@@ -283,7 +283,7 @@ pub fn build_scene(root : view::View, _t_ns : Int64, params : film_core::ParamVa
   )
   layer_card(
     root, 484.0, 104.0, "L4", "film_host", "GPU Offscreen Engine",
-    ["Metal / GLES3 capture", "180° shutter blur", "Cut & hold gating", "FNV-1a frame dedup", "FilmSpec + AppSpec"],
+    ["Metal / GLES3 capture", "180° shutter blur", "Cut & hold gating", "Hold-interval skip", "FilmSpec + AppSpec"],
     "GPU · DUAL", pal, accent, true,
   )
   layer_card(
@@ -345,6 +345,7 @@ pub fn film_spec() -> film_host::FilmSpec {
     param_specs: param_specs(),
     build: build_scene,
     install_fonts: None,
+    required_glyphs: "",
     audio: None,
   }
 }

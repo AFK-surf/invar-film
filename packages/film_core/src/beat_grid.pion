@@ -60,9 +60,13 @@ pub fn BeatGrid::beat_ns(self : BeatGrid, b : Double) -> Int64 {
   }
 }
 
-/// Timestamp in nanoseconds of bar `bar` (0-based).
+/// Timestamp in nanoseconds of bar `bar` (0-based, widened to Int64 before multiply).
 pub fn BeatGrid::bar_ns(self : BeatGrid, bar : Int) -> Int64 {
-  self.beat_ns((bar * self.beats_per_bar).to_double())
+  let total_beats = match checked_mul_i64(bar.to_int64(), self.beats_per_bar.to_int64()) {
+    Ok(v) => v
+    Err(e) => panic("BeatGrid::bar_ns: " + e)
+  }
+  self.beat_ns(total_beats.to_double())
 }
 
 /// Look up a named cue marker timestamp.
@@ -86,5 +90,10 @@ pub fn phase_between(t_ns : Int64, a_ns : Int64, b_ns : Int64) -> Double {
   if t_ns >= b_ns {
     return 1.0
   }
-  (t_ns - a_ns).to_double() / (b_ns - a_ns).to_double()
+  let span = b_ns.to_double() - a_ns.to_double()
+  if span <= 0.0 {
+    return 1.0
+  }
+  let p = (t_ns.to_double() - a_ns.to_double()) / span
+  if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
 }

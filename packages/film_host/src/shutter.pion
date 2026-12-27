@@ -1,5 +1,5 @@
 // Pure timing, 180-degree shutter linear-light premultiplied streaming motion blur,
-// frame hashing/dedup, unified slow-motion timeline math, chunk slicing, and filmstrip composition.
+// hold-interval GPU skip, unified slow-motion timeline math, chunk slicing, and filmstrip composition.
 
 import "film_core"
 
@@ -140,100 +140,145 @@ pub fn LinearAccum::finish(self : LinearAccum) -> Bytes {
 
 /// Blend multiple RGBA8 frames in premultiplied linear-light space using normalized weights.
 /// Prevents hidden RGB fringes from bleeding out of transparent pixels.
-pub fn blend_linear_rgba_frames(frames : Array[Bytes], weights : Array[Double]) -> Bytes {
+pub fn try_blend_linear_rgba_frames(frames : Array[Bytes], weights : Array[Double]) -> Result[Bytes, String] {
   if frames.length() == 0 {
-    return Bytes::new(0)
+    return Err("blend_linear_rgba_frames requires at least one frame")
+  }
+  if frames.length() != weights.length() {
+    return Err("blend_linear_rgba_frames weights length mismatch")
+  }
+  let nbytes = frames[0].length()
+  if nbytes == 0 || (nbytes % 4) != 0 {
+    return Err("blend_linear_rgba_frames frame byte size must be positive and 4-byte aligned")
+  }
+  for k in 0..<frames.length() {
+    if frames[k].length() != nbytes {
+      return Err("blend_linear_rgba_frames frame lengths must match")
+    }
+    if !film_core::is_finite(weights[k]) || weights[k] < 0.0 {
+      return Err("blend_linear_rgba_frames weights must be finite and >= 0")
+    }
   }
   if frames.length() == 1 {
-    return frames[0]
+    return Ok(frames[0])
   }
-  let acc = LinearAccum::new(frames[0].length())
+  let acc = LinearAccum::new(nbytes)
   for k in 0..<frames.length() {
     acc.add(frames[k], weights[k])
   }
-  acc.finish()
+  Ok(acc.finish())
 }
 
-/// Fast 64-bit FNV-1a hash of RGBA8 frame bytes for adjacent-frame deduplication.
-pub fn hash_rgba_bytes(data : Bytes) -> Int64 {
-  let mut h : Int64 = -3750763034362895579L // FNV offset basis (0xcbf29ce484222325)
-  let prime : Int64 = 1099511628211L
-  let n = data.length()
-  let mut i = 0
-  while i < n {
-    h = (h ^ (data[i].to_int() & 0xFF).to_int64()) * prime
-    i = i + 1
+/// Blend multiple RGBA8 frames in premultiplied linear-light space using normalized weights.
+pub fn blend_linear_rgba_frames(frames : Array[Bytes], weights : Array[Double]) -> Bytes {
+  match try_blend_linear_rgba_frames(frames, weights) {
+    Ok(b) => b
+    Err(e) => panic(e)
   }
-  h
 }
 
-/// Exact equality check between two RGBA8 frames.
-pub fn frames_equal(a : Bytes, b : Bytes) -> Bool {
-  if a.length() != b.length() {
-    return false
+/// Return the hold-window index when `t_ns` lies inside a declared static hold `[start_ns, end_ns)`,
+/// or `-1` otherwise.
+pub fn hold_window_index_at(t_ns : Int64, holds : Array[film_core::HoldWindow]) -> Int {
+  film_core::hold_index_at(t_ns, holds)
+}
+
+/// True when `t_ns` can safely reuse `prev_frame` captured at `prev_t_ns` without invoking the GPU:
+/// both timestamps fall inside the same declared `HoldWindow`, and no `CutWindow` overlaps `[lo, hi]`.
+pub fn can_skip_hold_render(
+  prev_hold_idx : Int,
+  prev_t_ns : Int64,
+  t_ns : Int64,
+  holds : Array[film_core::HoldWindow],
+  cuts : Array[film_core::CutWindow],
+) -> (Bool, Int) {
+  let cur_hold_idx = film_core::hold_index_at(t_ns, holds)
+  if prev_hold_idx < 0 || cur_hold_idx != prev_hold_idx {
+    return (false, cur_hold_idx)
   }
-  let n = a.length()
-  let mut i = 0
-  while i < n {
-    if a[i] != b[i] {
-      return false
+  let lo = if prev_t_ns <= t_ns { prev_t_ns } else { t_ns }
+  let hi = if prev_t_ns <= t_ns { t_ns } else { prev_t_ns }
+  for c in cuts {
+    if hi >= c.start_ns && lo <= c.end_ns {
+      return (false, cur_hold_idx)
     }
-    i = i + 1
   }
-  true
+  (true, cur_hold_idx)
 }
+
+let max_output_frames : Int64 = 10000000L
 
 /// Exact source timestamp for output frame `out_frame` at playback speed `speed`.
-/// Example: `speed = 0.25` at 60fps advances source time by 1/240s per output frame.
+/// Single-rounding direct rational calculation avoids double-rounding drift (e.g. `1.8x` 6s 60fps = 200).
 pub fn sample_time_for_output_frame_ns(
   out_frame : Int,
   fps_num : Int,
   fps_den : Int,
   speed : Double,
 ) -> Int64 {
-  let base_ns = film_core::frame_time_ns(out_frame, fps_num, fps_den)
+  if speed == 1.0 {
+    return film_core::frame_time_ns(out_frame, fps_num, fps_den)
+  }
   let safe_speed = if !film_core::is_finite(speed) || speed <= 0.0 { 1.0 } else { speed }
-  (base_ns.to_double() * safe_speed + 0.5).to_int64()
+  let ns = (out_frame.to_double() * fps_den.to_double() * 1000000000.0 * safe_speed) / fps_num.to_double()
+  (ns + 0.5).to_int64()
 }
 
 /// Effective source-time period between consecutive output frames for shutter scaling.
 pub fn source_period_for_speed_ns(fps_num : Int, fps_den : Int, speed : Double) -> Int64 {
-  let base = film_core::frame_time_ns(1, fps_num, fps_den)
+  if speed == 1.0 {
+    return film_core::frame_time_ns(1, fps_num, fps_den)
+  }
   let safe_speed = if !film_core::is_finite(speed) || speed <= 0.0 { 1.0 } else { speed }
-  let scaled = (base.to_double() * safe_speed + 0.5).to_int64()
-  if scaled < 1L { 1L } else { scaled }
+  let scaled = (fps_den.to_double() * 1000000000.0 * safe_speed) / fps_num.to_double()
+  let rounded = (scaled + 0.5).to_int64()
+  if rounded < 1L { 1L } else { rounded }
 }
 
-/// Unified output frame count covering `[0, duration_ns)` upward (never truncates tail, never returns 0
-/// for positive `duration_ns`). Matches `sample_time_for_output_frame_ns` exactly.
+/// Unified checked output frame count covering `[0, duration_ns)` upward (never truncates tail,
+/// never returns 0 for positive `duration_ns`, rejects absurd speeds before looping).
 pub fn speed_output_frame_count(
   duration_ns : Int64,
   fps_num : Int,
   fps_den : Int,
   speed : Double,
-) -> Int {
-  if duration_ns <= 0L {
-    return 0
+) -> Result[Int, String] {
+  if fps_num <= 0 || fps_den <= 0 {
+    return Err("frame rate must be positive")
   }
   if !film_core::is_finite(speed) || speed <= 0.0 {
-    return film_core::total_frames(duration_ns, fps_num, fps_den)
+    return Err("speed must be finite and > 0")
+  }
+  if duration_ns <= 0L {
+    return Ok(0)
   }
   if speed == 1.0 {
-    return film_core::total_frames(duration_ns, fps_num, fps_den)
+    return Ok(film_core::total_frames(duration_ns, fps_num, fps_den))
   }
-  let src_total = film_core::total_frames(duration_ns, fps_num, fps_den)
-  let mut est = (src_total.to_double() / speed + 0.5).to_int()
+  // Single-rounding rational estimate: ceil(duration_ns * fps_num / (fps_den * 1e9 * speed)).
+  let est_d = (duration_ns.to_double() * fps_num.to_double()) / (fps_den.to_double() * 1000000000.0 * speed)
+  if !film_core::is_finite(est_d) || est_d > max_output_frames.to_double() {
+    return Err("speed=" + speed.to_string() + " produces more than " + max_output_frames.to_string() + " output frames")
+  }
+  let mut est = est_d.to_int()
   if est < 1 {
     est = 1
   }
-  // Adjust against the exact rounded source timestamp mapping.
-  while est > 1 && sample_time_for_output_frame_ns(est - 1, fps_num, fps_den, speed) >= duration_ns {
+  // Adjust by at most a couple of frames against the exact single-rounded timestamp mapping.
+  let mut steps = 0
+  while steps < 4 && est > 1 && sample_time_for_output_frame_ns(est - 1, fps_num, fps_den, speed) >= duration_ns {
     est = est - 1
+    steps = steps + 1
   }
-  while sample_time_for_output_frame_ns(est, fps_num, fps_den, speed) < duration_ns {
+  steps = 0
+  while steps < 4 && sample_time_for_output_frame_ns(est, fps_num, fps_den, speed) < duration_ns {
     est = est + 1
+    steps = steps + 1
   }
-  est
+  if est.to_int64() > max_output_frames {
+    return Err("output frame count exceeds limit")
+  }
+  Ok(est)
 }
 
 /// Parse `--chunk k/N` (1-indexed `k` in `1..=N`).
@@ -305,7 +350,10 @@ pub fn parse_frame_list(raw : String) -> Result[Array[Int], String] {
   Ok(out)
 }
 
+let max_filmstrip_bytes : Int64 = 268435456L // 256 MB
+
 /// Allocate a filmstrip canvas filled with `(bg_r, bg_g, bg_b, 255)` for streaming slot writes.
+/// Validates Int64 dimensions and caps total allocation at 256 MB.
 pub fn new_filmstrip_canvas(
   count : Int,
   src_w : Int,
@@ -315,16 +363,36 @@ pub fn new_filmstrip_canvas(
   bg_r : Int,
   bg_g : Int,
   bg_b : Int,
-) -> (Int, Int, Int, Bytes) {
+) -> Result[(Int, Int, Int, Bytes), String] {
   if count <= 0 || src_w <= 0 || src_h <= 0 || thumb_w <= 0 {
-    return (0, 0, 0, Bytes::new(0))
+    return Err("filmstrip dimensions and count must be positive")
   }
-  let thumb_h = (thumb_w.to_double() * src_h.to_double() / src_w.to_double() + 0.5).to_int()
+  if gap < 0 {
+    return Err("filmstrip gap must be >= 0")
+  }
+  let thumb_h_d = thumb_w.to_double() * src_h.to_double() / src_w.to_double() + 0.5
+  if !film_core::is_finite(thumb_h_d) || thumb_h_d > 32768.0 {
+    return Err("filmstrip thumbnail height out of bounds")
+  }
+  let thumb_h = thumb_h_d.to_int()
   let out_h = if thumb_h < 1 { 1 } else { thumb_h }
-  let pad = gap
-  let out_w = pad * 2 + count * thumb_w + (count - 1) * gap
-  let total_h = out_h + pad * 2
-  let out = Bytes::new(out_w * total_h * 4)
+  let pad = gap.to_int64()
+  let out_w_i64 = film_core::checked_add_i64(
+    film_core::checked_add_i64(
+      film_core::checked_mul_i64(pad, 2L)?,
+      film_core::checked_mul_i64(count.to_int64(), thumb_w.to_int64())?,
+    )?,
+    film_core::checked_mul_i64((count - 1).to_int64(), pad)?,
+  )?
+  let total_h_i64 = film_core::checked_add_i64(out_h.to_int64(), film_core::checked_mul_i64(pad, 2L)?)?
+  let px_i64 = film_core::checked_mul_i64(out_w_i64, total_h_i64)?
+  let total_bytes_i64 = film_core::checked_mul_i64(px_i64, 4L)?
+  if out_w_i64 <= 0L || total_h_i64 <= 0L || total_bytes_i64 > max_filmstrip_bytes || total_bytes_i64 > 2147483647L {
+    return Err("filmstrip canvas exceeds 256 MB memory budget")
+  }
+  let out_w = out_w_i64.to_int()
+  let total_h = total_h_i64.to_int()
+  let out = Bytes::new(total_bytes_i64.to_int())
   let mut p = 0
   let total_bytes = out.length()
   while p < total_bytes {
@@ -334,7 +402,7 @@ pub fn new_filmstrip_canvas(
     out[p + 3] = (255).to_byte()
     p = p + 4
   }
-  (out_w, total_h, out_h, out)
+  Ok((out_w, total_h, out_h, out))
 }
 
 /// Box-average downsample a single frame directly into slot `idx` of a filmstrip canvas.
@@ -398,7 +466,10 @@ pub fn compose_filmstrip_rgba(
   bg_b : Int,
 ) -> (Int, Int, Bytes) {
   let count = frames.length()
-  let (out_w, total_h, out_h, out) = new_filmstrip_canvas(count, src_w, src_h, thumb_w, gap, bg_r, bg_g, bg_b)
+  let (out_w, total_h, out_h, out) = match new_filmstrip_canvas(count, src_w, src_h, thumb_w, gap, bg_r, bg_g, bg_b) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
   for idx in 0..<count {
     write_filmstrip_slot(out, out_w, out_h, idx, frames[idx], src_w, src_h, thumb_w, gap)
   }

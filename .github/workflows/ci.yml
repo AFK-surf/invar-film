@@ -95,6 +95,24 @@ jobs:
           echo "film_encode tests took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::film_encode tests took ${dt}s (>60s)"; fi
 
+      - name: Install Linux native link deps for CLI build
+        run: |
+          t0=$(date +%s)
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libepoxy-dev
+          dt=$(( $(date +%s) - t0 ))
+          echo "Linux apt install took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::Linux apt install took ${dt}s (>60s)"; fi
+
+      - name: Build invar-film CLI on Linux
+        run: |
+          t0=$(date +%s)
+          mkdir -p out
+          pionc build -o out/invar-film packages/invar_film_cli
+          dt=$(( $(date +%s) - t0 ))
+          echo "Linux CLI build took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::Linux CLI build took ${dt}s (>60s)"; fi
+
       - name: Save cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
@@ -190,6 +208,31 @@ jobs:
           dt=$(( $(date +%s) - t0 ))
           echo "Smoke renders took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::Smoke renders took ${dt}s (>60s)"; fi
+
+      - name: Smoke init external project CLI (real git dependency semantics)
+        run: |
+          t0=$(date +%s)
+          TMPDIR_EXT=$(mktemp -d)
+          trap 'rm -rf "$TMPDIR_EXT"' EXIT
+          REPO_ROOT="$PWD"
+          HEAD_SHA=$(git rev-parse HEAD)
+          for tpl in motion concept diagram promo ui-demo; do
+            ./out/invar-film init "$TMPDIR_EXT/$tpl" --template "$tpl"
+            for pkg in film_core film_audio film_encode film_host; do
+              sed -i '' "s|{ git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/${pkg}\" }|{ git = \"file://${REPO_ROOT}\", rev = \"${HEAD_SHA}\", subdir = \"packages/${pkg}\" }|g" "$TMPDIR_EXT/$tpl/pion.toml"
+            done
+            pionc check "$TMPDIR_EXT/$tpl"
+          done
+          pionc build -o "$TMPDIR_EXT/motion/ext_motion" "$TMPDIR_EXT/motion"
+          "$TMPDIR_EXT/motion/ext_motion" --params --json | grep -q '"accent"'
+          "$TMPDIR_EXT/motion/ext_motion" --set accent=#2563EB --stills --at f0 --out "$TMPDIR_EXT/motion/out/f0.png"
+          test -s "$TMPDIR_EXT/motion/out/f0.png"
+          pionc build -o "$TMPDIR_EXT/ui-demo/ext_ui" "$TMPDIR_EXT/ui-demo"
+          "$TMPDIR_EXT/ui-demo/ext_ui" --script "wait 100" --fps 30 --max-frames 30 --profile draft --out "$TMPDIR_EXT/ui-demo/out/ui.mp4"
+          test -s "$TMPDIR_EXT/ui-demo/out/ui.mp4"
+          dt=$(( $(date +%s) - t0 ))
+          echo "External init project CLI smoke took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::External init project CLI smoke took ${dt}s (>60s)"; fi
 
       - name: Save cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

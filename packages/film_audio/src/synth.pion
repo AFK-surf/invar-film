@@ -49,6 +49,9 @@ fn remove_dc(samples : Array[Double]) -> Unit {
 
 fn fade_edges(samples : Array[Double], attack_samples : Int, release_samples : Int) -> Unit {
   let n = samples.length()
+  if n == 0 {
+    return
+  }
   let a = if attack_samples < 1 { 1 } else if attack_samples > n { n } else { attack_samples }
   let r = if release_samples < 1 { 1 } else if release_samples > n { n } else { release_samples }
   for i in 0..<a {
@@ -59,6 +62,19 @@ fn fade_edges(samples : Array[Double], attack_samples : Int, release_samples : I
     let idx = n - 1 - i
     let w = 0.5 * (1.0 - (3.1415926535897932 * i.to_double() / r.to_double()).cos())
     samples[idx] = samples[idx] * w
+  }
+}
+
+fn check_synth_params(label : String, sample_rate : Int, gain : Double, freq : Double) -> Unit {
+  match validate_sample_rate(sample_rate) {
+    Ok(()) => ()
+    Err(e) => panic(label + ": " + e)
+  }
+  if !film_core::is_finite(gain) {
+    panic(label + ": gain must be finite")
+  }
+  if !film_core::is_finite(freq) || freq <= 0.0 {
+    panic(label + ": frequency/pitch must be finite and > 0")
   }
 }
 
@@ -84,6 +100,7 @@ pub fn click_tactile(
   freq_hz : Double = 1480.0,
   sample_rate : Int = default_sample_rate,
 ) -> AudioBuffer {
+  check_synth_params("click_tactile", sample_rate, gain, freq_hz)
   let dur = 0.028
   let n = (sample_rate.to_double() * dur).to_int()
   let out : Array[Double] = []
@@ -105,6 +122,7 @@ pub fn tick_harmonic(
   freq_hz : Double = 980.0,
   sample_rate : Int = default_sample_rate,
 ) -> AudioBuffer {
+  check_synth_params("tick_harmonic", sample_rate, gain, freq_hz)
   let dur = 0.065
   let n = (sample_rate.to_double() * dur).to_int()
   let out : Array[Double] = []
@@ -127,6 +145,7 @@ pub fn try_whoosh_riser(
   end_hz : Double = 2400.0,
   sample_rate : Int = default_sample_rate,
 ) -> Result[AudioBuffer, String] {
+  validate_sample_rate(sample_rate)?
   if !film_core::is_finite(duration_ms) || duration_ms <= 0.0 {
     return Err("whoosh_riser: duration_ms must be finite and > 0")
   }
@@ -201,6 +220,7 @@ pub fn soft_thud(
   base_hz : Double = 58.0,
   sample_rate : Int = default_sample_rate,
 ) -> AudioBuffer {
+  check_synth_params("soft_thud", sample_rate, gain, base_hz)
   let dur = 0.26
   let n = (sample_rate.to_double() * dur).to_int()
   let out : Array[Double] = []
@@ -222,6 +242,7 @@ pub fn chime_confirm(
   root_hz : Double = 523.25,
   sample_rate : Int = default_sample_rate,
 ) -> AudioBuffer {
+  check_synth_params("chime_confirm", sample_rate, gain, root_hz)
   let dur = 0.62
   let n = (sample_rate.to_double() * dur).to_int()
   let out : Array[Double] = []
@@ -248,6 +269,7 @@ pub fn key_tap(
   pitch_scale : Double = 1.0,
   sample_rate : Int = default_sample_rate,
 ) -> AudioBuffer {
+  check_synth_params("key_tap", sample_rate, gain, pitch_scale)
   let dur = 0.036
   let n = (sample_rate.to_double() * dur).to_int()
   let out : Array[Double] = []

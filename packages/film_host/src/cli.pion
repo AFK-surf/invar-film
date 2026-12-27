@@ -1,0 +1,363 @@
+// Shared CLI runners reused by `invar_film_cli` and every `invar-film init` project.
+// Exposes the full zero-recompile parameter, still, filmstrip, shutter, slow-motion,
+// chunked rendering, and audio export surface to external standalone projects.
+
+import "film_core"
+import "film_encode"
+import "fs"
+
+fn cli_fmt_2dp(v : Double) -> String {
+  let neg = v < 0.0
+  let mag = if neg { -v } else { v }
+  let cents = (mag * 100.0 + 0.5).to_int()
+  let whole = cents / 100
+  let frac = cents % 100
+  let fs = if frac < 10 { "0" + frac.to_string() } else { frac.to_string() }
+  (if neg { "-" } else { "" }) + whole.to_string() + "." + fs
+}
+
+fn print_film_cli_usage(w : World, spec : FilmSpec) -> Unit {
+  io_println(w, spec.id + " - " + spec.title)
+  io_println(w, "")
+  io_println(w, "Usage:")
+  io_println(w, "  <bin> params [--json]")
+  io_println(w, "  <bin> --params [--json]")
+  io_println(w, "  <bin> [render] [--set k=v ...] [--params-json path]")
+  io_println(w, "                 [--profile draft|high|lossless|prores4444|webm-alpha|gif|png|webp]")
+  io_println(w, "                 [--stills] [--at f0,f30,f90] [--beats] [--strip] [--transparent]")
+  io_println(w, "                 [--shutter N] [--speed S] [--chunk k/N]")
+  io_println(w, "                 [--audio-wav path] [--no-audio] [--out path]")
+}
+
+fn print_app_cli_usage(w : World, app : AppSpec) -> Unit {
+  io_println(w, app.id + " - interactive app capture (pure-Pion LGPL video)")
+  io_println(w, "")
+  io_println(w, "Usage:")
+  io_println(w, "  <bin> [render] [--script <inline>] [--script-file <path>] [--prepare <inline>]")
+  io_println(w, "                 [--fps N] [--max-frames N] [--stills] [--at f0,f30]")
+  io_println(w, "                 [--profile draft|high|lossless|prores4444|webm-alpha|gif|png|webp]")
+  io_println(w, "                 [--transparent] [--out path]")
+  io_println(w, "  <bin> params [--json]")
+}
+
+/// Unified CLI entrypoint for stateless `FilmSpec` binaries (`invar-film` and `init` templates).
+pub fn run_film_cli(w : World, spec : FilmSpec, args : Array[String]) -> Int {
+  let mut start = 1
+  if args.length() >= 2 {
+    let first = args[1]
+    if first == "--help" || first == "-h" || first == "help" {
+      print_film_cli_usage(w, spec)
+      return 0
+    }
+    if first == "params" || first == "--params" {
+      for i in 2..<args.length() {
+        if args[i] != "--json" {
+          io_println(w, "error: unknown params flag '" + args[i] + "'")
+          return 1
+        }
+      }
+      io_println(w, film_core::schema_json(spec.param_specs))
+      return 0
+    }
+    if first == "render" {
+      start = 2
+    }
+  }
+
+  let mut profile = film_encode::EncodeProfile::High
+  let mut out_path = ""
+  let mut params_json_path = ""
+  let mut params_json_set = false
+  let kv_overrides : Array[(String, String)] = []
+  let mut stills_flag = false
+  let mut at_raw = ""
+  let mut beats_mode = false
+  let mut strip_mode = false
+  let mut transparent = false
+  let mut shutter_samples = 1
+  let mut speed = 1.0
+  let mut chunk_spec = ""
+  let mut audio_out_wav = ""
+  let mut include_audio = true
+
+  let mut i = start
+  while i < args.length() {
+    let a = args[i]
+    if a == "--help" || a == "-h" {
+      print_film_cli_usage(w, spec)
+      return 0
+    } else if a == "--set" && i + 1 < args.length() {
+      match film_core::parse_kv_override(args[i + 1]) {
+        Ok(pair) => kv_overrides.push(pair)
+        Err(e) => { io_println(w, "error: " + e); return 1 }
+      }
+      i = i + 2
+    } else if a == "--params-json" && i + 1 < args.length() {
+      params_json_path = args[i + 1]
+      params_json_set = true
+      i = i + 2
+    } else if a == "--profile" && i + 1 < args.length() {
+      match film_encode::parse_profile(args[i + 1]) {
+        Ok(p) => profile = p
+        Err(e) => { io_println(w, "error: " + e); return 1 }
+      }
+      i = i + 2
+    } else if a == "--out" && i + 1 < args.length() {
+      out_path = args[i + 1]
+      i = i + 2
+    } else if a == "--stills" {
+      stills_flag = true
+      i = i + 1
+    } else if a == "--at" && i + 1 < args.length() {
+      at_raw = args[i + 1]
+      i = i + 2
+    } else if a == "--beats" {
+      beats_mode = true
+      i = i + 1
+    } else if a == "--strip" {
+      strip_mode = true
+      i = i + 1
+    } else if a == "--transparent" {
+      transparent = true
+      i = i + 1
+    } else if a == "--shutter" && i + 1 < args.length() {
+      match args[i + 1].to_int() {
+        Some(n) if n >= 1 && n <= max_shutter_samples => shutter_samples = n
+        _ => {
+          io_println(w, "error: invalid --shutter value (expected 1.." + max_shutter_samples.to_string() + ")")
+          return 1
+        }
+      }
+      i = i + 2
+    } else if a == "--speed" && i + 1 < args.length() {
+      match args[i + 1].to_double() {
+        Some(s) if film_core::is_finite(s) && s > 0.0 => speed = s
+        _ => { io_println(w, "error: invalid --speed value (expected finite number > 0)"); return 1 }
+      }
+      i = i + 2
+    } else if a == "--chunk" && i + 1 < args.length() {
+      chunk_spec = args[i + 1]
+      i = i + 2
+    } else if a == "--audio-wav" && i + 1 < args.length() {
+      audio_out_wav = args[i + 1]
+      i = i + 2
+    } else if a == "--no-audio" {
+      include_audio = false
+      i = i + 1
+    } else {
+      io_println(w, "error: unknown render flag '" + a + "'")
+      return 1
+    }
+  }
+
+  let json_text = if !params_json_set {
+    ""
+  } else {
+    match fs::read_to_string(w, params_json_path) {
+      Ok(txt) => txt
+      Err(_) => { io_println(w, "error: failed to read --params-json " + params_json_path); return 1 }
+    }
+  }
+  let params = match film_core::resolve_params(spec.param_specs, kv_overrides, json_text, json_provided=params_json_set) {
+    Ok(p) => p
+    Err(e) => { io_println(w, "error: " + e); return 1 }
+  }
+
+  // Keep `stills_frames` empty in `--strip` mode (unless explicit `--at` is passed) so
+  // `render_film` captures all 6 contact-strip frames instead of collapsing to `[0]`.
+  let mut stills_frames : Array[Int] = []
+  if !at_raw.is_empty() {
+    match parse_frame_list(at_raw) {
+      Ok(fs_list) => stills_frames = fs_list
+      Err(e) => { io_println(w, "error: " + e); return 1 }
+    }
+  } else if !strip_mode && !beats_mode && (stills_flag || profile.is_image()) {
+    stills_frames = [0]
+  }
+
+  if out_path.is_empty() {
+    let ext = if strip_mode || beats_mode || stills_frames.length() > 0 {
+      if profile.is_image() { profile.default_ext() } else { "png" }
+    } else {
+      profile.default_ext()
+    }
+    out_path = spec.id + "." + ext
+  }
+
+  let opts = RenderOptions::{
+    ..default_render_options(profile, out_path, params),
+    shutter_samples,
+    speed,
+    stills_frames,
+    beats_mode,
+    strip_mode,
+    transparent,
+    chunk_spec,
+    include_audio,
+    audio_out_wav,
+  }
+  match render_film(w, spec, opts) {
+    Ok(rep) => {
+      io_println(w, "rendered: " + rep.out_path)
+      io_println(w, "size: " + rep.width.to_string() + "x" + rep.height.to_string() + " encoder=" + rep.encoder)
+      io_println(w, "frames: encoded=" + rep.frames_encoded.to_string() + " deduped=" + rep.frames_deduped.to_string() + " shutter_skips=" + rep.shutter_skips.to_string() + " files=" + rep.written_files.length().to_string())
+      if rep.audio_lufs > -100.0 {
+        io_println(w, "audio: integrated=" + cli_fmt_2dp(rep.audio_lufs) + " LUFS true_peak=" + cli_fmt_2dp(rep.audio_true_peak_dbtp) + " dBTP")
+      }
+      0
+    }
+    Err(e) => {
+      io_println(w, "error: " + e)
+      1
+    }
+  }
+}
+
+/// Unified CLI entrypoint for stateful `AppSpec` binaries generated by `invar-film init --template ui-demo`.
+pub fn run_app_cli(
+  w : World,
+  app : AppSpec,
+  args : Array[String],
+  default_script : String = "wait 200",
+  default_fps : Int = 60,
+  default_max_frames : Int = 1800,
+) -> Int {
+  let mut start = 1
+  if args.length() >= 2 {
+    let first = args[1]
+    if first == "--help" || first == "-h" || first == "help" {
+      print_app_cli_usage(w, app)
+      return 0
+    }
+    if first == "params" || first == "--params" {
+      for i in 2..<args.length() {
+        if args[i] != "--json" {
+          io_println(w, "error: unknown params flag '" + args[i] + "'")
+          return 1
+        }
+      }
+      io_println(w, "[]")
+      return 0
+    }
+    if first == "render" {
+      start = 2
+    }
+  }
+
+  let mut script = default_script
+  let mut script_file = ""
+  let mut prepare = ""
+  let mut fps = default_fps
+  let mut max_frames = default_max_frames
+  let mut stills_flag = false
+  let mut at_raw = ""
+  let mut profile = film_encode::EncodeProfile::High
+  let mut out_path = ""
+  let mut transparent = false
+
+  let mut i = start
+  while i < args.length() {
+    let a = args[i]
+    if a == "--help" || a == "-h" {
+      print_app_cli_usage(w, app)
+      return 0
+    } else if a == "--script" && i + 1 < args.length() {
+      script = args[i + 1]
+      script_file = ""
+      i = i + 2
+    } else if a == "--script-file" && i + 1 < args.length() {
+      script_file = args[i + 1]
+      i = i + 2
+    } else if a == "--prepare" && i + 1 < args.length() {
+      prepare = args[i + 1]
+      i = i + 2
+    } else if a == "--fps" && i + 1 < args.length() {
+      match args[i + 1].to_int() {
+        Some(n) if n > 0 => fps = n
+        _ => { io_println(w, "error: invalid --fps value (expected integer > 0)"); return 1 }
+      }
+      i = i + 2
+    } else if a == "--max-frames" && i + 1 < args.length() {
+      match args[i + 1].to_int() {
+        Some(n) if n > 0 => max_frames = n
+        _ => { io_println(w, "error: invalid --max-frames value (expected integer > 0)"); return 1 }
+      }
+      i = i + 2
+    } else if a == "--stills" {
+      stills_flag = true
+      i = i + 1
+    } else if a == "--at" && i + 1 < args.length() {
+      at_raw = args[i + 1]
+      i = i + 2
+    } else if a == "--profile" && i + 1 < args.length() {
+      match film_encode::parse_profile(args[i + 1]) {
+        Ok(p) => profile = p
+        Err(e) => { io_println(w, "error: " + e); return 1 }
+      }
+      i = i + 2
+    } else if a == "--out" && i + 1 < args.length() {
+      out_path = args[i + 1]
+      i = i + 2
+    } else if a == "--transparent" {
+      transparent = true
+      i = i + 1
+    } else {
+      io_println(w, "error: unknown app render flag '" + a + "'")
+      return 1
+    }
+  }
+
+  match check_transparent_supported(transparent) {
+    Ok(()) => ()
+    Err(e) => { io_println(w, "error: " + e); return 1 }
+  }
+  if !script_file.is_empty() {
+    match fs::read_to_string(w, script_file) {
+      Ok(txt) => script = txt
+      Err(_) => { io_println(w, "error: failed to read --script-file " + script_file); return 1 }
+    }
+  }
+  let mut stills_frames : Array[Int] = []
+  if !at_raw.is_empty() {
+    match parse_frame_list(at_raw) {
+      Ok(fs_list) => stills_frames = fs_list
+      Err(e) => { io_println(w, "error: " + e); return 1 }
+    }
+  } else if stills_flag || profile.is_image() {
+    stills_frames = [0]
+  }
+  if stills_frames.length() > 0 {
+    let img_profile = if profile.is_image() { profile } else { film_encode::EncodeProfile::Png }
+    if out_path.is_empty() {
+      out_path = app.id + "." + img_profile.default_ext()
+    }
+    match run_app_stills(w, app, script, stills_frames, out_path, fps=fps, max_frames=max_frames, profile=img_profile, prepare=prepare) {
+      Ok(rep) => {
+        io_println(w, "rendered: " + rep.out_path)
+        io_println(w, "size: " + rep.width.to_string() + "x" + rep.height.to_string() + " encoder=" + rep.encoder)
+        io_println(w, "frames: encoded=" + rep.frames_encoded.to_string() + " files=" + rep.written_files.length().to_string())
+        return 0
+      }
+      Err(e) => {
+        io_println(w, "error: " + e)
+        return 1
+      }
+    }
+  }
+  if out_path.is_empty() {
+    out_path = app.id + "." + profile.default_ext()
+  }
+
+  match run_app_film(w, app, script, out_path, fps=fps, max_frames=max_frames, profile=profile, prepare=prepare) {
+    Ok(rep) => {
+      io_println(w, "rendered: " + rep.out_path)
+      io_println(w, "size: " + rep.width.to_string() + "x" + rep.height.to_string() + " encoder=" + rep.encoder)
+      io_println(w, "frames: encoded=" + rep.frames_encoded.to_string() + " total=" + rep.frames_total.to_string())
+      0
+    }
+    Err(e) => {
+      io_println(w, "error: " + e)
+      1
+    }
+  }
+}
