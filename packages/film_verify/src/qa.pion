@@ -653,6 +653,7 @@ pub fn run_video_qa(
   let mut v_has_last_dur = false
   let mut v_gap_detected = false
   let mut v_cfr_drift = false
+  let mut v_pts_monotonic = true
 
   while true {
     match reader.read_frame() {
@@ -665,6 +666,7 @@ pub fn run_video_qa(
           vf.pts_us
         } else if vf.pts_us <= v_prev_pts_us {
           v_gap_detected = true
+          v_pts_monotonic = false
           v_prev_pts_us + (expected_frame_us + 0.5).to_int64()
         } else {
           if (vf.pts_us - v_prev_pts_us).to_double() > expected_frame_us * 1.5 + 2000.0 {
@@ -776,8 +778,9 @@ pub fn run_video_qa(
     Some(t) => (t.max_lum(), t.max_red(), t.max_flashes(), t.win_w, t.win_h)
     None => (0, 0, 0, 0, 0)
   }
+  let v_timeline_ok = !v_gap_detected && !v_cfr_drift
   let v_end_pts_us = v_last_pts_us + v_last_dur_us
-  let video_ms = if v_end_pts_us > v_start_pts_us && !v_gap_detected {
+  let video_ms = if v_pts_monotonic && v_end_pts_us > v_start_pts_us {
     (v_end_pts_us - v_start_pts_us).to_double() / 1000.0
   } else {
     (frame_count.to_double() * 1000.0) / fps
@@ -935,7 +938,7 @@ pub fn run_video_qa(
       let sync_ok = av_offset_ms.abs() <= 50.0 &&
         av_start_offset_ms.abs() <= 50.0 &&
         av_end_offset_ms.abs() <= 50.0 &&
-        !ea.gap_detected && !v_gap_detected && !v_cfr_drift
+        !ea.gap_detected && v_timeline_ok
       add_check(
         "av_sync",
         sync_ok,
@@ -951,11 +954,13 @@ pub fn run_video_qa(
     }
     None => ()
   }
-  if v_cfr_drift && abuf_opt.is_none() {
+  if !v_timeline_ok && abuf_opt.is_none() {
     add_check(
       "video_cfr_timeline",
       false,
-      "cumulative PTS drift or final frame duration exceeded CFR tolerance (2.5 ms)",
+      "video timeline check failed:" +
+      (if v_gap_detected { " video_gap=true" } else { "" }) +
+      (if v_cfr_drift { " video_cfr_drift=true" } else { "" }),
     )
   }
 

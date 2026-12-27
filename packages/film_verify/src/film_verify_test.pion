@@ -731,18 +731,20 @@ test "qa P1 controls: checkerboard, sat-red flash, 3 vs 4/s boundary, 3-frame sp
     None => assert(false)
   }
 
-  // 11. P1 #4 memory: FlickerTracker evicts and compacts sliding window over 300 continuous flashing frames.
+  // 11. P1 #4 memory: FlickerTracker evicts and compacts sliding window over 900 continuous flashing frames (~149 flashes).
   let ft = FlickerTracker::new(16, 16)
   let lut = make_srgb_lin_lut()
   let blk16 = Bytes::new(16 * 16 * 4); fill_solid(blk16, 16, 16, 0, 0, 0)
   let wht16 = Bytes::new(16 * 16 * 4); fill_solid(wht16, 16, 16, 255, 255, 255)
-  for i in 0..<300 {
+  let mut max_q = 0
+  for i in 0..<900 {
     let pts = (i.to_int64() * 1000000L) / 30L
     let img = if ((i / 3) % 2) == 0 { blk16 } else { wht16 }
     ft.push_frame(img, lut, pts)
+    if ft.queue_len() > max_q { max_q = ft.queue_len() }
   }
-  assert(ft.queue_len() <= 96, "FlickerTracker queue must stay compacted and bounded, got " + ft.queue_len().to_string())
-  assert(ft.max_flashes() >= 4, "expected >=4 flashes/s in 300-frame 5Hz stream, got " + ft.max_flashes().to_string())
+  assert(max_q <= 96, "FlickerTracker max queue_len must stay compacted and bounded (<=96), got " + max_q.to_string())
+  assert(ft.max_flashes() >= 4, "expected >=4 flashes/s in 900-frame 5Hz stream, got " + ft.max_flashes().to_string())
 
   // 12. P1 #3: Cumulative CFR PTS drift (100f @ 34333us + 100f @ 32333us -> 100ms drift) escapes adjacent check but fails check_cfr_pts_ok.
   let mut pts_d = 0L
@@ -788,6 +790,53 @@ test "qa P1 controls: checkerboard, sat-red flash, 3 vs 4/s boundary, 3-frame sp
       }
     }
     Err(e) => { cleanup_dir(w, dir, extra); assert(false, "failed to open drift.mkv: " + e.message()); return }
+  }
+
+  // Silent video with large last-frame PTS jump (0, 33333, 66667, 100000, 200000 us) must FAIL video_cfr_timeline
+  // and preserve true elapsed video_ms (>= 230.0 ms), contrasted against a normal silent CFR control that passes.
+  let gap_mkv = track("gap_silent.mkv")
+  let ok_mkv = track("cfr_silent.mkv")
+  let gap_pts : Array[Int64] = [0L, 33333L, 66667L, 100000L, 200000L]
+  match ffmpeg::Writer::open(gap_mkv, wc_d) {
+    Ok(wr) => {
+      let mut ok_g = true
+      for i in 0..<gap_pts.length() {
+        let _ = match wr.write_video_at(make_gradient_frame(160, 90, i), gap_pts[i]) {
+          Ok(_) => true
+          Err(_) => { ok_g = false; false }
+        }
+      }
+      let _ = wr.finish()
+      let _ = wr.close()
+      assert(ok_g, "failed to write gap_silent.mkv fixture")
+      let r_gap = match run_video_qa(w, gap_mkv) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+      assert(!r_gap.ok, "silent video with 100ms last-frame gap must fail QA: " + r_gap.format_text())
+      assert(r_gap.video_ms >= 230.0, "silent gap video_ms must reflect actual PTS span (>=230ms), got " + fmt_fixed(r_gap.video_ms, 2))
+      match find_qa_check(r_gap, "video_cfr_timeline") {
+        Some(c) => assert(c.status == "fail" && c.detail.contains("video_gap=true"), c.detail)
+        None => assert(false, "expected video_cfr_timeline failure check with video_gap=true")
+      }
+    }
+    Err(e) => { cleanup_dir(w, dir, extra); assert(false, "failed to open gap_silent.mkv: " + e.message()); return }
+  }
+  let ok_pts : Array[Int64] = [0L, 33333L, 66667L, 100000L, 133333L]
+  match ffmpeg::Writer::open(ok_mkv, wc_d) {
+    Ok(wr) => {
+      let mut ok_c = true
+      for i in 0..<ok_pts.length() {
+        let _ = match wr.write_video_at(make_gradient_frame(160, 90, i), ok_pts[i]) {
+          Ok(_) => true
+          Err(_) => { ok_c = false; false }
+        }
+      }
+      let _ = wr.finish()
+      let _ = wr.close()
+      assert(ok_c, "failed to write cfr_silent.mkv fixture")
+      let r_ok = match run_video_qa(w, ok_mkv) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+      assert(r_ok.ok, "normal silent CFR video must pass QA: " + r_ok.format_text())
+      assert(find_qa_check(r_ok, "video_cfr_timeline").is_none(), "normal silent CFR video must not emit video_cfr_timeline failure")
+    }
+    Err(e) => { cleanup_dir(w, dir, extra); assert(false, "failed to open cfr_silent.mkv: " + e.message()); return }
   }
 
   cleanup_dir(w, dir, extra)
