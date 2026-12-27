@@ -1,19 +1,49 @@
 // Click-free, zero-DC procedural UI and motion-graphics sound synthesizers sharing the film clock.
 
+import "film_core"
+
 let TAU : Double = 6.283185307179586476925286766559
 
+// Remove DC offset using a smooth endpoint-zeroing window so start/end samples stay strictly 0.0
+// while the total integral (DC mean) hits zero to machine epsilon.
 fn remove_dc(samples : Array[Double]) -> Unit {
   let n = samples.length()
   if n == 0 {
     return
   }
   let mut sum = 0.0
+  let mut w_sum = 0.0
+  let ramp = if n < 64 { n / 2 } else { 32 }
   for i in 0..<n {
     sum = sum + samples[i]
+    let w = if ramp <= 0 {
+      1.0
+    } else if i < ramp {
+      0.5 * (1.0 - (3.1415926535897932 * i.to_double() / ramp.to_double()).cos())
+    } else if i >= n - ramp {
+      let j = n - 1 - i
+      0.5 * (1.0 - (3.1415926535897932 * j.to_double() / ramp.to_double()).cos())
+    } else {
+      1.0
+    }
+    w_sum = w_sum + w
   }
-  let mean = sum / n.to_double()
+  if w_sum <= 0.0 {
+    return
+  }
+  let shift = sum / w_sum
   for i in 0..<n {
-    samples[i] = samples[i] - mean
+    let w = if ramp <= 0 {
+      1.0
+    } else if i < ramp {
+      0.5 * (1.0 - (3.1415926535897932 * i.to_double() / ramp.to_double()).cos())
+    } else if i >= n - ramp {
+      let j = n - 1 - i
+      0.5 * (1.0 - (3.1415926535897932 * j.to_double() / ramp.to_double()).cos())
+    } else {
+      1.0
+    }
+    samples[i] = samples[i] - shift * w
   }
 }
 
@@ -89,14 +119,26 @@ pub fn tick_harmonic(
   finalize_mono(out, sample_rate)
 }
 
-/// Filtered deterministic pseudo-noise + pitch sweep riser for transitions.
-pub fn whoosh_riser(
+/// Checked whoosh riser rejecting invalid or non-finite duration/frequencies.
+pub fn try_whoosh_riser(
   duration_ms : Double = 420.0,
   gain : Double = 0.35,
   start_hz : Double = 180.0,
   end_hz : Double = 2400.0,
   sample_rate : Int = default_sample_rate,
-) -> AudioBuffer {
+) -> Result[AudioBuffer, String] {
+  if !film_core::is_finite(duration_ms) || duration_ms <= 0.0 {
+    return Err("whoosh_riser: duration_ms must be finite and > 0")
+  }
+  if !film_core::is_finite(start_hz) || start_hz <= 0.0 {
+    return Err("whoosh_riser: start_hz must be finite and > 0")
+  }
+  if !film_core::is_finite(end_hz) || end_hz <= 0.0 {
+    return Err("whoosh_riser: end_hz must be finite and > 0")
+  }
+  if !film_core::is_finite(gain) {
+    return Err("whoosh_riser: gain must be finite")
+  }
   let dur = if duration_ms > 20.0 { duration_ms / 1000.0 } else { 0.02 }
   let n = (sample_rate.to_double() * dur).to_int()
   let left : Array[Double] = []
@@ -136,7 +178,21 @@ pub fn whoosh_riser(
   fade_edges(right, (sample_rate.to_double() * 0.004).to_int(), (sample_rate.to_double() * 0.01).to_int())
   remove_dc(left)
   remove_dc(right)
-  AudioBuffer::{ sample_rate, left, right }
+  Ok(AudioBuffer::{ sample_rate, left, right })
+}
+
+/// Filtered deterministic pseudo-noise + pitch sweep riser for transitions.
+pub fn whoosh_riser(
+  duration_ms : Double = 420.0,
+  gain : Double = 0.35,
+  start_hz : Double = 180.0,
+  end_hz : Double = 2400.0,
+  sample_rate : Int = default_sample_rate,
+) -> AudioBuffer {
+  match try_whoosh_riser(duration_ms=duration_ms, gain=gain, start_hz=start_hz, end_hz=end_hz, sample_rate=sample_rate) {
+    Ok(b) => b
+    Err(e) => panic(e)
+  }
 }
 
 /// Deep damped sub-thud for beat accents and card landings.

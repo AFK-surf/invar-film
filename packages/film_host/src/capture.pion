@@ -1,6 +1,8 @@
 // GPU offscreen capture backend over Invar's Metal / EGL-GLES3 host (`drawn_pixels_of`),
 // dual-mode engine for stateless `FilmSpec` (motion graphics & architecture diagrams)
-// and stateful `AppSpec` (interactive UI scripts via `film::picture` / `film::film`).
+// and stateful `AppSpec` (interactive UI scripts driven via `ui::Tester::tree` +
+// `film::run_drive_script`, encoded purely through `film_encode::VideoWriter` —
+// zero system `ffmpeg` / `libx264`).
 
 import "film"
 import "film_audio"
@@ -15,10 +17,8 @@ import "ui_svg"
 import "view"
 
 /// Pluggable backend descriptor.
-/// Phase 1 captures RGBA8 frames through `host::native_host().drawn_pixels_of`.
-/// When upstream transparent readback lands in `invar`'s `film` package, switching
-/// `read_rgba` to `film::read_rgba_inst` enables true straight-alpha GPU readback
-/// in ~10 lines without changing any caller or example.
+/// Phase 1 captures opaque premultiplied RGBA8 frames through `host::native_host().drawn_pixels_of`.
+/// Explicit `transparent=true` requests fail loudly until upstream straight-alpha readback lands.
 pub struct CaptureConfig {
   pub transparent : Bool
   pub clear_r : Double
@@ -64,6 +64,29 @@ pub struct FilmSpec {
   pub audio : Option[(film_core::ParamValues) -> film_audio::AudioBuffer]
 }
 
+fn checked_pixel_dim(logical : Double, scale : Double, label : String) -> Result[Int, String] {
+  if !film_core::is_finite(logical) || logical <= 0.0 || !film_core::is_finite(scale) || scale <= 0.0 {
+    return Err("invalid " + label + " dimensions")
+  }
+  let px_d = logical * scale + 0.5
+  if !film_core::is_finite(px_d) || px_d < 1.0 || px_d > 32768.0 {
+    return Err(label + " pixel dimension out of bounds")
+  }
+  Ok(px_d.to_int())
+}
+
+fn checked_rgba_len(pw : Int, ph : Int) -> Result[Int, String] {
+  if pw <= 0 || ph <= 0 {
+    return Err("pixel dimensions must be positive")
+  }
+  let px = film_core::checked_mul_i64(pw.to_int64(), ph.to_int64())?
+  let bytes = film_core::checked_mul_i64(px, 4L)?
+  if bytes > 2147483647L {
+    return Err("frame byte size overflows Int32")
+  }
+  Ok(bytes.to_int())
+}
+
 pub fn FilmSpec::pixel_width(self : FilmSpec) -> Int {
   (self.width * self.scale + 0.5).to_int()
 }
@@ -80,8 +103,8 @@ pub fn FilmSpec::frame_period_ns(self : FilmSpec) -> Int64 {
   film_core::frame_time_ns(1, self.fps_num, self.fps_den)
 }
 
-/// Stateful app capture specification wrapping `invar`'s `film::picture` / `film::film`
-/// and `.drive`/`.gesture` interaction scripts.
+/// Stateful app capture specification driven purely via `ui::Tester::tree` +
+/// `film::run_drive_script` and encoded with `film_encode::VideoWriter`.
 pub struct AppSpec {
   pub id : String
   pub width : Double
@@ -90,8 +113,44 @@ pub struct AppSpec {
   pub dark : Bool
   pub nav_able : Bool
   pub font_scale : Double
+  pub pointing : Option[ui::Pointing]
+  pub clear_r : Double
+  pub clear_g : Double
+  pub clear_b : Double
   pub build : (view::View) -> Unit
   pub install_fonts : Option[() -> Result[Unit, String]]
+}
+
+pub fn app_spec(
+  id : String,
+  width : Double,
+  height : Double,
+  build : (view::View) -> Unit,
+  scale : Double = 2.0,
+  dark : Bool = false,
+  nav_able : Bool = false,
+  font_scale : Double = 1.0,
+  pointing : Option[ui::Pointing] = None,
+  clear_r : Double = 0.98,
+  clear_g : Double = 0.98,
+  clear_b : Double = 0.99,
+  install_fonts : Option[() -> Result[Unit, String]] = None,
+) -> AppSpec {
+  AppSpec::{
+    id,
+    width,
+    height,
+    scale,
+    dark,
+    nav_able,
+    font_scale,
+    pointing,
+    clear_r,
+    clear_g,
+    clear_b,
+    build,
+    install_fonts,
+  }
 }
 
 /// Render options shared by CLI commands and tests.
@@ -105,6 +164,8 @@ pub struct RenderOptions {
   pub beats_mode : Bool
   pub strip_mode : Bool
   pub chunk_spec : String
+  /// Explicitly request a transparent (straight-alpha) scene background.
+  /// Distinct from `profile.supports_alpha()` so ordinary PNG/WebP stills keep opaque backgrounds.
   pub transparent : Bool
   pub include_audio : Bool
   pub strip_thumb_w : Int
@@ -126,7 +187,7 @@ pub fn default_render_options(
     beats_mode: false,
     strip_mode: false,
     chunk_spec: "",
-    transparent: profile.supports_alpha(),
+    transparent: false,
     include_audio: true,
     strip_thumb_w: 320,
     audio_out_wav: "",
@@ -147,7 +208,8 @@ pub struct RenderReport {
   pub encoder : String
 }
 
-// Install native text, image, glyph-atlas, and GPU shader hooks onto `Tester`'s fake host.
+// Install native text, glyph-ink-bbox, image, glyph-atlas, shader, GPU3D, and layer hooks
+// onto `Tester`'s fake host (aligned with upstream `invar/packages/film/src/film.pion`).
 fn patch_native_host_for_offscreen(cur : hostapi::Host) -> Unit {
   let native = host::native_host()
   cur.font_metrics = native.font_metrics
@@ -167,6 +229,7 @@ fn patch_native_host_for_offscreen(cur : hostapi::Host) -> Unit {
   cur.glyphs_ahead = native.glyphs_ahead
   let ext = hostapi::host_ext()
   let native_ext = host::native_host_ext()
+  ext.glyph_ink_bbox = native_ext.glyph_ink_bbox
   ext.atlas_pages_most = native_ext.atlas_pages_most
   ext.atlas_pages_now = native_ext.atlas_pages_now
   ext.atlas_pages = native_ext.atlas_pages
@@ -175,6 +238,27 @@ fn patch_native_host_for_offscreen(cur : hostapi::Host) -> Unit {
   ext.layer_render = native_ext.layer_render
   ext.layer_destroy = native_ext.layer_destroy
   hostapi::set_shader_hooks(host::shader_create, host::shader_destroy, host::shader_run)
+  hostapi::set_gpu3d_hooks(
+    host::gpu3d_caps,
+    host::gpu3d_buffer_create,
+    host::gpu3d_buffer_update,
+    host::gpu3d_buffer_destroy,
+    host::gpu3d_sampler_create,
+    host::gpu3d_sampler_destroy,
+    host::gpu3d_pipeline_create,
+    host::gpu3d_pipeline_destroy,
+    host::gpu3d_pass_run,
+    host::gpu3d_reset,
+    pipelines_create=Some(host::gpu3d_pipelines_create),
+    texture_create=Some(host::gpu3d_texture_create),
+    texture_destroy=Some(host::gpu3d_texture_destroy),
+    backend_name=Some(host::gpu3d_backend_name),
+  )
+  hostapi::set_mesh_hook(host::mesh_draw_batch)
+  hostapi::set_layer_read_hook(host::layer_read_rgba)
+  hostapi::set_layer_upload_hook(host::layer_upload_rgba)
+  unsafe { hostapi::set_native_shape(host::shape_detached_ptr()) }
+  unsafe { hostapi::set_native_glyph_ink_bbox(host::glyph_ink_bbox_detached_ptr()) }
   cur.face_add = native.face_add
   cur.face_add_bytes = native.face_add_bytes
   cur.face_clear = native.face_clear
@@ -210,22 +294,31 @@ fn fixed_to_bytes(src : FixedArray[Byte], n : Int) -> Bytes {
   out
 }
 
-/// Capture a single frame from a live `Tester` using `drawn_pixels_of` (Metal / GLES3 offscreen).
-/// Note: premultiplied RGBA8 is returned cleanly; transparent straight-alpha readback switches
-/// to `film::read_rgba_inst` once upstream `invar` exposes it.
-fn capture_scene_rgba(
+fn check_transparent_supported(transparent : Bool) -> Result[Unit, String] {
+  if transparent {
+    Err("transparent GPU readback is not supported by the pinned invar offscreen backend yet; render with an opaque background or upgrade to straight-alpha readback")
+  } else {
+    Ok(())
+  }
+}
+
+/// Shared raw RGBA8 offscreen capture for both `FilmSpec` and `AppSpec`.
+fn capture_raw_rgba(
   t : ui::Tester,
-  spec : FilmSpec,
+  width : Double,
+  height : Double,
+  scale : Double,
   pw : Int,
   ph : Int,
   cfg : CaptureConfig,
 ) -> Result[Bytes, String] {
+  check_transparent_supported(cfg.transparent)?
+  let buf_len = checked_rgba_len(pw, ph)?
   let scene = match ui::view_tree() {
-    Some(tr) => ui::encode_tree_scene(tr, spec.width, spec.height, spec.scale, t.time())
+    Some(tr) => ui::encode_tree_scene(tr, width, height, scale, t.time())
     None => t.scene()
   }
   let (inst, count) = film::prepare_metal_instances(scene)
-  let buf_len = pw * ph * 4
   let out_fixed = FixedArray::make(buf_len, (0).to_byte())
   let ok = hostapi::drawn_pixels_of(
     inst,
@@ -233,7 +326,7 @@ fn capture_scene_rgba(
     cfg.clear_r,
     cfg.clear_g,
     cfg.clear_b,
-    spec.scale,
+    scale,
     pw,
     ph,
     out_fixed,
@@ -242,6 +335,16 @@ fn capture_scene_rgba(
     return Err("GPU offscreen readback failed (drawn_pixels_of returned false)")
   }
   Ok(fixed_to_bytes(out_fixed, buf_len))
+}
+
+fn capture_scene_rgba(
+  t : ui::Tester,
+  spec : FilmSpec,
+  pw : Int,
+  ph : Int,
+  cfg : CaptureConfig,
+) -> Result[Bytes, String] {
+  capture_raw_rgba(t, spec.width, spec.height, spec.scale, pw, ph, cfg)
 }
 
 /// Check whether the native GPU offscreen backend is ready on this machine.
@@ -326,48 +429,43 @@ fn settle_tester_frame(t : ui::Tester, spec : FilmSpec, t_ns : Int64, time_sig :
   }
 }
 
-/// Render a single frame (with optional 180-degree linear-light shutter blur) from an open tester.
+/// Render a single frame (with streaming premultiplied linear-light 180-degree shutter blur)
+/// from an open tester. Multi-sampling is skipped ONLY when `shutter_samples <= 1` or when
+/// the actual shutter window `[t_first, t_last]` overlaps a declared cut or hold window.
 fn render_at_with_tester(
   t : ui::Tester,
   spec : FilmSpec,
   time_sig : signals::Signal[Int64],
   t_ns : Int64,
+  source_period_ns : Int64,
   shutter_samples : Int,
   cfg : CaptureConfig,
   pw : Int,
   ph : Int,
 ) -> Result[(Bytes, Bool), String] {
-  let period = spec.frame_period_ns()
-  let use_blur = should_blur_frame(t_ns, period, shutter_samples, spec.cuts, spec.holds)
+  let use_blur = should_blur_frame(
+    t_ns,
+    source_period_ns,
+    shutter_samples,
+    spec.duration_ns,
+    spec.cuts,
+    spec.holds,
+  )
   if !use_blur {
     settle_tester_frame(t, spec, t_ns, time_sig)
     let frame = capture_scene_rgba(t, spec, pw, ph, cfg)?
-    return Ok((frame, false))
+    return Ok((frame, shutter_samples > 1))
   }
-  let times = shutter_sample_times_ns(t_ns, period, shutter_samples, spec.duration_ns)
+  let buf_len = checked_rgba_len(pw, ph)?
+  let times = shutter_sample_times_ns(t_ns, source_period_ns, shutter_samples, spec.duration_ns)
   let weights = hann_weights(times.length())
-  // Probe center + first tap first: skip extra taps when frame is static.
-  settle_tester_frame(t, spec, times[0], time_sig)
-  let f0 = capture_scene_rgba(t, spec, pw, ph, cfg)?
-  settle_tester_frame(t, spec, times[times.length() - 1], time_sig)
-  let f_end = capture_scene_rgba(t, spec, pw, ph, cfg)?
-  if frames_equal(f0, f_end) {
-    settle_tester_frame(t, spec, t_ns, time_sig)
-    let fc = capture_scene_rgba(t, spec, pw, ph, cfg)?
-    if frames_equal(f0, fc) {
-      return Ok((fc, true))
-    }
-    let samples : Array[Bytes] = [f0, fc, f_end]
-    return Ok((blend_linear_rgba_frames(samples, hann_weights(3)), false))
-  }
-  let samples : Array[Bytes] = [f0]
-  for i in 1..<(times.length() - 1) {
+  let acc = LinearAccum::new(buf_len)
+  for i in 0..<times.length() {
     settle_tester_frame(t, spec, times[i], time_sig)
     let fi = capture_scene_rgba(t, spec, pw, ph, cfg)?
-    samples.push(fi)
+    acc.add(fi, weights[i])
   }
-  samples.push(f_end)
-  Ok((blend_linear_rgba_frames(samples, weights), false))
+  Ok((acc.finish(), false))
 }
 
 /// Render a single still RGBA8 frame for tests or CLI previews.
@@ -378,8 +476,13 @@ pub fn render_still_rgba(
   shutter_samples : Int = 1,
   transparent : Bool = false,
 ) -> Result[Bytes, String] {
-  let pw = spec.pixel_width()
-  let ph = spec.pixel_height()
+  check_transparent_supported(transparent)?
+  if shutter_samples < 1 || shutter_samples > max_shutter_samples {
+    return Err("shutter_samples must be in [1, " + max_shutter_samples.to_string() + "]")
+  }
+  let pw = checked_pixel_dim(spec.width, spec.scale, "width")?
+  let ph = checked_pixel_dim(spec.height, spec.scale, "height")?
+  let _ = checked_rgba_len(pw, ph)?
   let cfg = capture_config(
     clear_r=spec.clear_r,
     clear_g=spec.clear_g,
@@ -388,7 +491,17 @@ pub fn render_still_rgba(
   )
   let time_sig = signals::signal(t_ns)
   let t = open_film_tester(spec, params, time_sig)?
-  let res = render_at_with_tester(t, spec, time_sig, t_ns, shutter_samples, cfg, pw, ph)
+  let res = render_at_with_tester(
+    t,
+    spec,
+    time_sig,
+    t_ns,
+    spec.frame_period_ns(),
+    shutter_samples,
+    cfg,
+    pw,
+    ph,
+  )
   t.dispose(keep_glyph_atlas=true)
   match res {
     Ok((rgba, _)) => Ok(rgba)
@@ -396,7 +509,7 @@ pub fn render_still_rgba(
   }
 }
 
-fn ensure_parent_dir(w : World, path : String) -> Unit {
+fn ensure_parent_dir(w : World, path : String) -> Result[Unit, String] {
   let mut last_slash = -1
   for i in 0..<path.length() {
     if path.code_unit_at(i) == 47 {
@@ -405,7 +518,12 @@ fn ensure_parent_dir(w : World, path : String) -> Unit {
   }
   if last_slash > 0 {
     let dir = path.slice(0, last_slash)
-    let _ = fs::create_dir_all(w, dir)
+    match fs::create_dir_all(w, dir) {
+      Ok(_) => Ok(())
+      Err(_) => Err("failed to create output directory: " + dir)
+    }
+  } else {
+    Ok(())
   }
 }
 
@@ -424,21 +542,24 @@ fn strip_ext(path : String) -> String {
   }
 }
 
-fn collect_beat_frames(spec : FilmSpec) -> Array[Int] {
+// Collect every beat timestamp inside `[0, duration_ns)` using the unified output-frame timeline
+// (no hardcoded 64-beat cap).
+fn collect_beat_frames(spec : FilmSpec, out_total : Int, speed : Double) -> Array[Int] {
   let out : Array[Int] = []
-  let total = spec.total_frames()
-  if total <= 0 {
+  if out_total <= 0 {
     return [0]
   }
+  let safe_speed = if !film_core::is_finite(speed) || speed <= 0.0 { 1.0 } else { speed }
   let mut b = 0
-  while b < 64 {
+  while true {
     let bt = spec.grid.beat_ns(b.to_double())
     if bt >= spec.duration_ns {
       break
     }
     if bt >= 0L {
-      let f = (bt * spec.fps_num.to_int64() / (1000000000L * spec.fps_den.to_int64())).to_int()
-      let clamped = if f >= total { total - 1 } else { f }
+      let scaled_bt = (bt.to_double() / safe_speed + 0.5).to_int64()
+      let f = film_core::frame_index_at(scaled_bt, spec.fps_num, spec.fps_den)
+      let clamped = if f >= out_total { out_total - 1 } else if f < 0 { 0 } else { f }
       if out.length() == 0 || out[out.length() - 1] != clamped {
         out.push(clamped)
       }
@@ -451,73 +572,65 @@ fn collect_beat_frames(spec : FilmSpec) -> Array[Int] {
   out
 }
 
-/// Main stateless `FilmSpec` rendering entrypoint supporting stills, beats, filmstrip,
-/// 180-degree shutter blur, true high-FPS slow-mo, chunked rendering, and BS.1770-4 audio muxing.
+/// Main stateless `FilmSpec` rendering entrypoint supporting stills, beats, streaming filmstrip,
+/// streaming 180-degree shutter blur, unified high-FPS slow-mo, chunked rendering, and BS.1770-4 audio muxing.
 pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[RenderReport, String] {
-  let pw = spec.pixel_width()
-  let ph = spec.pixel_height()
-  let total = spec.total_frames()
+  check_transparent_supported(opts.transparent)?
+  if opts.shutter_samples < 1 || opts.shutter_samples > max_shutter_samples {
+    return Err("shutter_samples must be in [1, " + max_shutter_samples.to_string() + "]")
+  }
+  if !film_core::is_finite(opts.speed) || opts.speed <= 0.0 {
+    return Err("speed must be finite and > 0")
+  }
+  let pw = checked_pixel_dim(spec.width, spec.scale, "width")?
+  let ph = checked_pixel_dim(spec.height, spec.scale, "height")?
+  let _ = checked_rgba_len(pw, ph)?
+  let out_total = speed_output_frame_count(spec.duration_ns, spec.fps_num, spec.fps_den, opts.speed)
+  let source_period_ns = source_period_for_speed_ns(spec.fps_num, spec.fps_den, opts.speed)
   let cfg = capture_config(
     clear_r=spec.clear_r,
     clear_g=spec.clear_g,
     clear_b=spec.clear_b,
     transparent=opts.transparent,
   )
-  let time_sig = signals::signal(0L)
-  let t = open_film_tester(spec, opts.params, time_sig)?
 
   // 1) Still / Beats / Filmstrip modes
   let target_frames : Array[Int] = if opts.beats_mode {
-    collect_beat_frames(spec)
-  } else if opts.stills_frames.length() > 0 {
-    opts.stills_frames
-  } else if opts.strip_mode {
+    collect_beat_frames(spec, out_total, opts.speed)
+  } else if opts.strip_mode && opts.stills_frames.length() == 0 {
     let auto : Array[Int] = []
     let n_strip = 6
     for i in 0..<n_strip {
-      let idx = if total <= 1 { 0 } else { (i * (total - 1)) / (n_strip - 1) }
+      let idx = if out_total <= 1 { 0 } else { (i * (out_total - 1)) / (n_strip - 1) }
       auto.push(idx)
     }
     auto
+  } else if opts.stills_frames.length() > 0 {
+    opts.stills_frames
   } else {
     []
   }
 
+  let is_chunk = !opts.chunk_spec.is_empty()
+  let speed_is_one = (opts.speed - 1.0).abs() <= 1.0e-6
+
+  // Validate audio options before opening GPU tester.
+  if !opts.audio_out_wav.is_empty() && spec.audio.is_none() {
+    return Err("requested --audio-wav, but example '" + spec.id + "' has no audio track")
+  }
+  if target_frames.length() == 0 && !speed_is_one && opts.include_audio && spec.audio.is_some() && !is_chunk && opts.profile != film_encode::EncodeProfile::Gif {
+    return Err("--speed != 1.0 requires --no-audio (refusing to mux original-speed audio with retimed video)")
+  }
+
+  let time_sig = signals::signal(0L)
+  let t = open_film_tester(spec, opts.params, time_sig)?
+
   if target_frames.length() > 0 {
-    let written : Array[String] = []
-    let captured : Array[Bytes] = []
-    let mut skips = 0
-    for f in target_frames {
-      let safe_f = if f < 0 { 0 } else if f >= total { total - 1 } else { f }
-      let t_ns = sample_time_for_output_frame_ns(safe_f, spec.fps_num, spec.fps_den, opts.speed)
-      let (rgba, skipped) = match render_at_with_tester(t, spec, time_sig, t_ns, opts.shutter_samples, cfg, pw, ph) {
-        Ok(v) => v
-        Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
-      }
-      if skipped { skips = skips + 1 }
-      captured.push(rgba)
-      if !opts.strip_mode {
-        let img_profile = if opts.profile.is_image() { opts.profile } else { film_encode::EncodeProfile::Png }
-        let out_file = if target_frames.length() == 1 && !opts.beats_mode {
-          opts.out_path
-        } else {
-          strip_ext(opts.out_path) + "_f" + safe_f.to_string() + "." + img_profile.default_ext()
-        }
-        ensure_parent_dir(w, out_file)
-        let encoded = match film_encode::encode_still_bytes(pw, ph, rgba, img_profile) {
-          Ok(b) => b
-          Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
-        }
-        match fs::write_file(w, out_file, encoded) {
-          Ok(()) => written.push(out_file)
-          Err(_) => { t.dispose(keep_glyph_atlas=true); return Err("failed to write still: " + out_file) }
-        }
-      }
-    }
-    t.dispose(keep_glyph_atlas=true)
+    let img_profile = if opts.profile.is_image() { opts.profile } else { film_encode::EncodeProfile::Png }
     if opts.strip_mode {
-      let (sw, sh, sbytes) = compose_filmstrip_rgba(
-        captured,
+      // Streaming filmstrip: downsample each frame immediately into thumbnail canvas so full-res buffers are freed.
+      let (sw, sh, out_h, strip_canvas) = new_filmstrip_canvas(
+        target_frames.length(),
         pw,
         ph,
         opts.strip_thumb_w,
@@ -526,20 +639,32 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
         16,
         22,
       )
-      let img_profile = if opts.profile.is_image() { opts.profile } else { film_encode::EncodeProfile::Png }
-      ensure_parent_dir(w, opts.out_path)
-      let encoded = film_encode::encode_still_bytes(sw, sh, sbytes, img_profile)?
+      let mut skips = 0
+      for idx in 0..<target_frames.length() {
+        let f = target_frames[idx]
+        let safe_f = if f < 0 { 0 } else if f >= out_total { out_total - 1 } else { f }
+        let t_ns = sample_time_for_output_frame_ns(safe_f, spec.fps_num, spec.fps_den, opts.speed)
+        let (rgba, skipped) = match render_at_with_tester(t, spec, time_sig, t_ns, source_period_ns, opts.shutter_samples, cfg, pw, ph) {
+          Ok(v) => v
+          Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
+        }
+        if skipped { skips = skips + 1 }
+        write_filmstrip_slot(strip_canvas, sw, out_h, idx, rgba, pw, ph, opts.strip_thumb_w, 12)
+      }
+      t.dispose(keep_glyph_atlas=true)
+      ensure_parent_dir(w, opts.out_path)?
+      let encoded = film_encode::encode_still_bytes(sw, sh, strip_canvas, img_profile)?
       match fs::write_file(w, opts.out_path, encoded) {
-        Ok(()) => written.push(opts.out_path)
+        Ok(()) => ()
         Err(_) => return Err("failed to write filmstrip: " + opts.out_path)
       }
       return Ok(RenderReport::{
         out_path: opts.out_path,
-        written_files: written,
+        written_files: [opts.out_path],
         width: sw,
         height: sh,
-        frames_total: total,
-        frames_encoded: captured.length(),
+        frames_total: out_total,
+        frames_encoded: target_frames.length(),
         frames_deduped: 0,
         shutter_skips: skips,
         audio_lufs: -120.0,
@@ -547,13 +672,43 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
         encoder: img_profile.name(),
       })
     }
-    let img_profile = if opts.profile.is_image() { opts.profile } else { film_encode::EncodeProfile::Png }
+
+    // Streaming stills/beats: encode & persist each frame immediately so RAM stays bounded.
+    let written : Array[String] = []
+    let mut skips = 0
+    for f in target_frames {
+      let safe_f = if f < 0 { 0 } else if f >= out_total { out_total - 1 } else { f }
+      let t_ns = sample_time_for_output_frame_ns(safe_f, spec.fps_num, spec.fps_den, opts.speed)
+      let (rgba, skipped) = match render_at_with_tester(t, spec, time_sig, t_ns, source_period_ns, opts.shutter_samples, cfg, pw, ph) {
+        Ok(v) => v
+        Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
+      }
+      if skipped { skips = skips + 1 }
+      let out_file = if target_frames.length() == 1 && !opts.beats_mode {
+        opts.out_path
+      } else {
+        strip_ext(opts.out_path) + "_f" + safe_f.to_string() + "." + img_profile.default_ext()
+      }
+      match ensure_parent_dir(w, out_file) {
+        Ok(()) => ()
+        Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
+      }
+      let encoded = match film_encode::encode_still_bytes(pw, ph, rgba, img_profile) {
+        Ok(b) => b
+        Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
+      }
+      match fs::write_file(w, out_file, encoded) {
+        Ok(()) => written.push(out_file)
+        Err(_) => { t.dispose(keep_glyph_atlas=true); return Err("failed to write still: " + out_file) }
+      }
+    }
+    t.dispose(keep_glyph_atlas=true)
     return Ok(RenderReport::{
       out_path: written[0],
       written_files: written,
       width: pw,
       height: ph,
-      frames_total: total,
+      frames_total: out_total,
       frames_encoded: written.length(),
       frames_deduped: 0,
       shutter_skips: skips,
@@ -563,60 +718,55 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
     })
   }
 
-  // 2) Video render mode (supports --speed, --shutter, --chunk k/N, audio mastering)
-  let safe_speed = if opts.speed <= 0.0 { 1.0 } else { opts.speed }
-  let out_total = if safe_speed == 1.0 {
-    total
-  } else {
-    (total.to_double() / safe_speed + 0.5).to_int()
-  }
-  let (start_f, end_f, is_chunk) = if !opts.chunk_spec.is_empty() {
+  // 2) Video render mode (unified speed timeline, streaming shutter blur, chunk validation, BS.1770-4 audio)
+  let (start_f, end_f) = if is_chunk {
     match parse_chunk_spec(opts.chunk_spec) {
       Ok((k, n)) => match chunk_frame_range(out_total, k, n) {
-        Ok((s, e)) => (s, e, true)
+        Ok(rng) => rng
         Err(err) => { t.dispose(keep_glyph_atlas=true); return Err(err) }
       }
       Err(err) => { t.dispose(keep_glyph_atlas=true); return Err(err) }
     }
   } else {
-    (0, out_total, false)
+    (0, out_total)
   }
 
   let mut audio_lufs = -120.0
   let mut audio_tp = -120.0
   let mut audio_buf_opt : Option[film_audio::AudioBuffer] = None
   let mut sample_rate = 0
-  if opts.include_audio && !is_chunk && opts.profile != film_encode::EncodeProfile::Gif {
+  let need_mux_audio = opts.include_audio && !is_chunk && opts.profile != film_encode::EncodeProfile::Gif
+  let need_wav_export = !opts.audio_out_wav.is_empty()
+  if need_mux_audio || need_wav_export {
     match spec.audio {
       Some(gen) => {
         let raw_buf = gen(opts.params)
         let mr = film_audio::master_loudness(raw_buf, target_lufs=-16.0, ceiling_dbtp=-1.5)
         audio_lufs = mr.output_lufs
         audio_tp = mr.true_peak_dbtp
-        sample_rate = mr.buffer.sample_rate
-        if !opts.audio_out_wav.is_empty() {
-          ensure_parent_dir(w, opts.audio_out_wav)
-          let _ = film_encode::write_wav_file(w, opts.audio_out_wav, mr.buffer)
+        if need_wav_export {
+          match ensure_parent_dir(w, opts.audio_out_wav) {
+            Ok(()) => ()
+            Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
+          }
+          match film_encode::write_wav_file(w, opts.audio_out_wav, mr.buffer) {
+            Ok(()) => ()
+            Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
+          }
         }
-        audio_buf_opt = Some(mr.buffer)
-      }
-      None => ()
-    }
-  } else if !opts.audio_out_wav.is_empty() {
-    match spec.audio {
-      Some(gen) => {
-        let raw_buf = gen(opts.params)
-        let mr = film_audio::master_loudness(raw_buf, target_lufs=-16.0, ceiling_dbtp=-1.5)
-        audio_lufs = mr.output_lufs
-        audio_tp = mr.true_peak_dbtp
-        ensure_parent_dir(w, opts.audio_out_wav)
-        let _ = film_encode::write_wav_file(w, opts.audio_out_wav, mr.buffer)
+        if need_mux_audio {
+          sample_rate = mr.buffer.sample_rate
+          audio_buf_opt = Some(mr.buffer)
+        }
       }
       None => ()
     }
   }
 
-  ensure_parent_dir(w, opts.out_path)
+  match ensure_parent_dir(w, opts.out_path) {
+    Ok(()) => ()
+    Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
+  }
   let wr = match film_encode::open_video_writer(
     opts.out_path,
     pw,
@@ -638,8 +788,8 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
   let mut encoded_count = 0
 
   for f in start_f..<end_f {
-    let t_ns = sample_time_for_output_frame_ns(f, spec.fps_num, spec.fps_den, safe_speed)
-    let (rgba, skipped) = match render_at_with_tester(t, spec, time_sig, t_ns, opts.shutter_samples, cfg, pw, ph) {
+    let t_ns = sample_time_for_output_frame_ns(f, spec.fps_num, spec.fps_den, opts.speed)
+    let (rgba, skipped) = match render_at_with_tester(t, spec, time_sig, t_ns, source_period_ns, opts.shutter_samples, cfg, pw, ph) {
       Ok(v) => v
       Err(e) => { wr.close(); t.dispose(keep_glyph_atlas=true); return Err(e) }
     }
@@ -692,33 +842,149 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
   })
 }
 
-/// Render a stateful interactive app via Invar's `film::film_tree` + `.drive`/`.gesture` script.
+/// Render a stateful interactive app purely via `ui::Tester::tree` + `film::run_drive_script`
+/// + `capture_raw_rgba` + `film_encode::VideoWriter` (zero system `ffmpeg` / `libx264`).
 pub fn run_app_film(
+  w : World,
   app : AppSpec,
   script : String,
   out_path : String,
   fps : Int = 60,
-) -> Result[Unit, String] {
-  let build = fn(root : view::View) {
+  max_frames : Int = 1800,
+  profile : film_encode::EncodeProfile = film_encode::EncodeProfile::High,
+) -> Result[RenderReport, String] {
+  if fps <= 0 {
+    return Err("fps must be positive")
+  }
+  if max_frames <= 0 {
+    return Err("max_frames must be positive")
+  }
+  let pw = checked_pixel_dim(app.width, app.scale, "width")?
+  let ph = checked_pixel_dim(app.height, app.scale, "height")?
+  let _ = checked_rgba_len(pw, ph)?
+  if !host::init_offscreen(app.width, app.height, app.scale) {
+    return Err("failed to initialize GPU offscreen backend")
+  }
+  ensure_parent_dir(w, out_path)?
+
+  let mut font_err = ""
+  let run_begun = fn() {
+    patch_native_host_for_offscreen(hostapi::host())
     ui_svg::enable()
     match app.install_fonts {
-      Some(f) => {
-        let _ = f()
+      Some(f) => match f() {
+        Ok(()) => ()
+        Err(e) => { font_err = e }
       }
       None => ()
     }
-    (app.build)(root)
   }
-  let ok = film::film_tree(
-    build,
-    script=script,
-    out=out_path,
-    w=app.width,
-    h=app.height,
-    scale=app.scale,
-    dark=app.dark,
-    fps=fps,
-    nav_able=app.nav_able,
-  )
-  if ok { Ok(()) } else { Err("app film capture failed for " + app.id) }
+  let t = match app.pointing {
+    Some(pt) => ui::Tester::tree(
+      app.build,
+      w=app.width,
+      h=app.height,
+      scale=app.scale,
+      dark=app.dark,
+      nav_able=app.nav_able,
+      pointing=pt,
+      window_inset=false,
+      window_corner=0.0,
+      corners_held=false,
+      unnamed_press_held=false,
+      unseen_press_held=false,
+      effect_in_view_held=false,
+      untracked_read_held=false,
+      fanout_limit=0,
+      keep_glyph_atlas=true,
+      keep_app_fonts=true,
+      begun=run_begun,
+    )
+    None => ui::Tester::tree(
+      app.build,
+      w=app.width,
+      h=app.height,
+      scale=app.scale,
+      dark=app.dark,
+      nav_able=app.nav_able,
+      window_inset=false,
+      window_corner=0.0,
+      corners_held=false,
+      unnamed_press_held=false,
+      unseen_press_held=false,
+      effect_in_view_held=false,
+      untracked_read_held=false,
+      fanout_limit=0,
+      keep_glyph_atlas=true,
+      keep_app_fonts=true,
+      begun=run_begun,
+    )
+  }
+  if !font_err.is_empty() {
+    t.dispose(keep_glyph_atlas=true)
+    return Err("font setup failed for " + app.id + ": " + font_err)
+  }
+  t.check_looks(false)
+  t.corners_look(false)
+  t.set_rows_on_pixels(true)
+  if app.font_scale > 0.0 && (app.font_scale - 1.0).abs() > 1.0e-6 {
+    t.set_font_scale(app.font_scale)
+  }
+
+  let wr = match film_encode::open_video_writer(out_path, pw, ph, fps, 1, profile, 0) {
+    Ok(v) => v
+    Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
+  }
+  let cfg = capture_config(clear_r=app.clear_r, clear_g=app.clear_g, clear_b=app.clear_b, transparent=false)
+  let frame_idx = signals::ref_new(0)
+  let mut cap_err = ""
+  let write_one = fn(_idx : Int) -> Bool {
+    match capture_raw_rgba(t, app.width, app.height, app.scale, pw, ph, cfg) {
+      Ok(rgba) => match wr.write_frame(rgba) {
+        Ok(()) => true
+        Err(e) => { cap_err = e; false }
+      }
+      Err(e) => { cap_err = e; false }
+    }
+  }
+
+  let ok = if script.is_empty() {
+    t.frame_at(0.0)
+    if write_one(0) {
+      frame_idx.v = 1
+      true
+    } else {
+      false
+    }
+  } else {
+    film::run_drive_script(t, script, max_frames, write_one, frame_idx)
+  }
+  if !ok {
+    wr.close()
+    t.dispose(keep_glyph_atlas=true)
+    let _ = fs::remove_file(w, out_path)
+    if !cap_err.is_empty() {
+      return Err("app film capture failed for " + app.id + ": " + cap_err)
+    }
+    return Err("app film drive script failed for " + app.id)
+  }
+  let enc_name = wr.choice.encoder
+  match wr.finish() {
+    Ok(()) => ()
+    Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
+  }
+  t.dispose(keep_glyph_atlas=true)
+  Ok(RenderReport::{
+    out_path,
+    written_files: [out_path],
+    width: pw,
+    height: ph,
+    frames_total: frame_idx.v,
+    frames_encoded: frame_idx.v,
+    frames_deduped: 0,
+    shutter_skips: 0,
+    audio_lufs: -120.0,
+    audio_true_peak_dbtp: -120.0,
+    encoder: enc_name,
+  })
 }

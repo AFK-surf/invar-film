@@ -208,8 +208,21 @@ pub fn build_scene(root : view::View, _t_ns : Int64, params : film_core::ParamVa
   let theme = params.get_choice("theme", "light")
   let is_dark = theme == "dark"
   let pal = palette_for(is_dark)
-  let accent = params.get_color("accent", if is_dark { 0x60A5FAFFL } else { 0x1E40AFFFL })
-  let accent_hex = params.get_color_hex("accent", if is_dark { "#60A5FA" } else { "#1E40AF" })
+  // Auto-select high-contrast sky blue (#60A5FA) on dark theme unless user explicitly overrides `accent`.
+  let accent = if params.is_overridden("accent") {
+    params.get_color("accent", if is_dark { 0x60A5FAFFL } else { 0x1E40AFFFL })
+  } else if is_dark {
+    0x60A5FAFFL
+  } else {
+    0x1E40AFFFL
+  }
+  let accent_hex = if params.is_overridden("accent") {
+    params.get_color_hex("accent", if is_dark { "#60A5FA" } else { "#1E40AF" })
+  } else if is_dark {
+    "#60A5FA"
+  } else {
+    "#1E40AF"
+  }
   let edition = params.get_string("edition", "PHASE 1 · PURE PION PIPELINE")
 
   // Editorial warm paper or deep slate background

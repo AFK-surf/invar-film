@@ -8,6 +8,16 @@ test "clock exact integer frame timestamps without drift" {
   assert(total_frames(ns_of_sec(1.0) + 1L, 60, 1) == 61)
   assert(frame_index_at(frame_time_ns(123, 60, 1), 60, 1) == 123)
   assert(time_us_of_ns(1234567L) == 1235L)
+  // Full-remainder roundtrip check at 60fps and NTSC 30000/1001.
+  for f in 0..<240 {
+    assert(frame_index_at(frame_time_ns(f, 60, 1), 60, 1) == f)
+    assert(frame_index_at(frame_time_ns(f, 30000, 1001), 30000, 1001) == f)
+  }
+  // Exact total_frames consistency with rounded frame_time_ns.
+  let f1 = frame_time_ns(1, 60, 1)
+  assert(total_frames(f1, 60, 1) == 1)
+  assert(total_frames(f1 + 1L, 60, 1) == 2)
+  assert(total_frames(frame_time_ns(30000, 30000, 1001), 30000, 1001) == 30000)
 }
 
 test "beat grid bpm, bars, and named cues" {
@@ -128,8 +138,35 @@ test "params schema, relative time offsets, JSON, and strict errors" {
   assert(resolve_params(specs, [("nope", "1")]).is_err())
   // Out-of-range float must error
   assert(resolve_params(specs, [("zoom", "5.0")]).is_err())
+  // NaN / Inf must error
+  assert(resolve_params(specs, [("zoom", "NaN")]).is_err())
+  assert(resolve_params(specs, [("zoom", "inf")]).is_err())
   // Invalid choice must error
   assert(resolve_params(specs, [("theme", "neon")]).is_err())
   // Out-of-range time offset must error
   assert(resolve_params(specs, [("hit_ms", "-2000ms")]).is_err())
+  // Int64 overflow must error
+  assert(parse_i64_strict("99999999999999999999999").is_err())
+  assert(parse_time_ms_value("+9223372036854775807ms", 10L).is_err())
+  // Empty JSON file must error when explicitly provided
+  assert(resolve_params(specs, [], json_text="", json_provided=true).is_err())
+  // Overridden flag tracks explicit overrides only
+  match resolve_params(specs, [("accent", "#2563EB")]) {
+    Ok(v) => {
+      assert(v.is_overridden("accent"))
+      assert(!v.is_overridden("theme"))
+    }
+    Err(e) => panic(e)
+  }
+  // Control char escaping in JSON schema
+  let esc_schema = schema_json([string_param("note", "a\u{07}b", "hi", max_len=16)])
+  assert(esc_schema.contains("\\u0007"))
+  // Overdamped spring remains stable at high zeta
+  let over = spring_spec(100.0, 1000.0, 1.0)
+  let ov = over.sample(0.5)
+  assert(is_finite(ov) && ov > 0.0 && ov < 1.0)
+  // Premultiplied lerp avoids bleeding hidden RGB from transparent pixels
+  let mixed = lerp_linear_rgba(0xFF000000L, 0xFFFFFFFFL, 0.5)
+  let (xr, xg, xb, xa) = unpack_rgba8(mixed)
+  assert(xr >= 253 && xg >= 253 && xb >= 253 && xa >= 126 && xa <= 130)
 }

@@ -1,4 +1,4 @@
-// 48 kHz stereo Float64 audio buffer, strict-zero silence, PCM16 export, and zero-dep WAV read/write.
+// 48 kHz stereo Float64 audio buffer, strict-zero silence, PCM16 export, and strict WAV read/write.
 
 import "audio_dsp"
 import "film_core"
@@ -37,6 +37,18 @@ pub fn frame_of_ns(t_ns : Int64, sample_rate : Int = default_sample_rate) -> Int
   (sec * sr + (rem * sr + 500000000L) / 1000000000L).to_int()
 }
 
+/// Signed sample index corresponding to `t_ns` (preserves negative offsets for leading clipping).
+pub fn frame_of_ns_signed(t_ns : Int64, sample_rate : Int = default_sample_rate) -> Int {
+  if sample_rate <= 0 || t_ns == 0L {
+    return 0
+  }
+  if t_ns > 0L {
+    frame_of_ns(t_ns, sample_rate)
+  } else {
+    -frame_of_ns(-t_ns, sample_rate)
+  }
+}
+
 /// Allocate a strictly zeroed stereo buffer (silence is true digital zero, zero noise floor).
 pub fn AudioBuffer::silence(
   duration_ns : Int64,
@@ -64,7 +76,49 @@ pub fn AudioBuffer::clone(self : AudioBuffer) -> AudioBuffer {
   AudioBuffer::{ sample_rate: self.sample_rate, left, right }
 }
 
+/// Checked mix of `clip` into `self` at `offset_ns` (supports negative offsets by clipping head).
+/// Returns `Err` when sample rates differ or gain/pan are non-finite.
+pub fn AudioBuffer::try_mix_at(
+  self : AudioBuffer,
+  offset_ns : Int64,
+  clip : AudioBuffer,
+  gain : Double = 1.0,
+  pan : Double = 0.0,
+) -> Result[Unit, String] {
+  if self.sample_rate != clip.sample_rate {
+    return Err(
+      "sample rate mismatch in mix_at: dst=" +
+      self.sample_rate.to_string() +
+      " src=" +
+      clip.sample_rate.to_string(),
+    )
+  }
+  if !film_core::is_finite(gain) || !film_core::is_finite(pan) {
+    return Err("gain and pan must be finite")
+  }
+  if gain == 0.0 {
+    return Ok(())
+  }
+  let start = frame_of_ns_signed(offset_ns, self.sample_rate)
+  let dst_n = self.frames()
+  let src_n = clip.frames()
+  let p = if pan < -1.0 { -1.0 } else if pan > 1.0 { 1.0 } else { pan }
+  let gl = gain * (if p > 0.0 { 1.0 - p } else { 1.0 })
+  let gr = gain * (if p < 0.0 { 1.0 + p } else { 1.0 })
+  let first_src = if start < 0 { -start } else { 0 }
+  for i in first_src..<src_n {
+    let di = start + i
+    if di >= dst_n {
+      break
+    }
+    self.left[di] = self.left[di] + clip.left[i] * gl
+    self.right[di] = self.right[di] + clip.right[i] * gr
+  }
+  Ok(())
+}
+
 /// Mix `clip` into `self` starting at `offset_ns`, scaled by `gain` and stereo `pan` (`-1` left .. `1` right).
+/// Panics if `clip.sample_rate != self.sample_rate`.
 pub fn AudioBuffer::mix_at(
   self : AudioBuffer,
   offset_ns : Int64,
@@ -72,25 +126,9 @@ pub fn AudioBuffer::mix_at(
   gain : Double = 1.0,
   pan : Double = 0.0,
 ) -> Unit {
-  if gain == 0.0 {
-    return
-  }
-  let start = frame_of_ns(offset_ns, self.sample_rate)
-  let dst_n = self.frames()
-  let src_n = clip.frames()
-  let p = if pan < -1.0 { -1.0 } else if pan > 1.0 { 1.0 } else { pan }
-  let gl = gain * (if p > 0.0 { 1.0 - p } else { 1.0 })
-  let gr = gain * (if p < 0.0 { 1.0 + p } else { 1.0 })
-  for i in 0..<src_n {
-    let di = start + i
-    if di < 0 {
-      continue
-    }
-    if di >= dst_n {
-      break
-    }
-    self.left[di] = self.left[di] + clip.left[i] * gl
-    self.right[di] = self.right[di] + clip.right[i] * gr
+  match self.try_mix_at(offset_ns, clip, gain=gain, pan=pan) {
+    Ok(()) => ()
+    Err(e) => panic(e)
   }
 }
 
@@ -151,11 +189,11 @@ fn read_i16_le(b : Bytes, pos : Int) -> Int {
   if u >= 32768 { u - 65536 } else { u }
 }
 
-fn read_u32_le(b : Bytes, pos : Int) -> Int {
-  (b[pos].to_int() & 0xFF) |
-  ((b[pos + 1].to_int() & 0xFF) << 8) |
-  ((b[pos + 2].to_int() & 0xFF) << 16) |
-  ((b[pos + 3].to_int() & 0xFF) << 24)
+fn read_u32_le_i64(b : Bytes, pos : Int) -> Int64 {
+  (b[pos].to_int() & 0xFF).to_int64() |
+  ((b[pos + 1].to_int() & 0xFF).to_int64() << 8) |
+  ((b[pos + 2].to_int() & 0xFF).to_int64() << 16) |
+  ((b[pos + 3].to_int() & 0xFF).to_int64() << 24)
 }
 
 /// Export interleaved little-endian stereo Int16 PCM bytes (feeds `ffmpeg::Writer::write_audio`).
@@ -200,54 +238,85 @@ pub fn AudioBuffer::to_wav_bytes(self : AudioBuffer) -> Bytes {
 }
 
 /// Decode a 16-bit PCM mono or stereo RIFF WAV byte buffer into an `AudioBuffer`.
+/// Strictly validates RIFF length, chunk bounds, frame alignment, and sample rate (`>= 8000 Hz`).
 pub fn AudioBuffer::from_wav_bytes(data : Bytes) -> Result[AudioBuffer, String] {
-  if data.length() < 44 {
+  let total_len = data.length().to_int64()
+  if total_len < 44L {
     return Err("WAV too short")
   }
   if data[0].to_int() != 82 || data[1].to_int() != 73 || data[2].to_int() != 70 || data[3].to_int() != 70 ||
   data[8].to_int() != 87 || data[9].to_int() != 65 || data[10].to_int() != 86 || data[11].to_int() != 69 {
     return Err("not a RIFF WAVE file")
   }
-  let mut pos = 12
+  let riff_size = read_u32_le_i64(data, 4)
+  if riff_size < 36L || 8L + riff_size > total_len {
+    return Err("invalid RIFF payload size")
+  }
+  let riff_end = 8L + riff_size
+  let mut pos = 12L
+  let mut has_fmt = false
   let mut channels = 0
-  let mut sample_rate = 0
+  let mut sample_rate = 0L
+  let mut byte_rate = 0L
+  let mut block_align = 0
   let mut bits = 0
   let mut fmt_tag = 0
-  let mut data_start = -1
-  let mut data_len = 0
-  while pos + 8 <= data.length() {
-    let cid0 = data[pos].to_int()
-    let cid1 = data[pos + 1].to_int()
-    let cid2 = data[pos + 2].to_int()
-    let cid3 = data[pos + 3].to_int()
-    let sz = read_u32_le(data, pos + 4)
-    if sz < 0 || pos + 8 + sz > data.length() {
+  let mut data_start = -1L
+  let mut data_len = 0L
+  while pos + 8L <= riff_end {
+    let pi = pos.to_int()
+    let cid0 = data[pi].to_int()
+    let cid1 = data[pi + 1].to_int()
+    let cid2 = data[pi + 2].to_int()
+    let cid3 = data[pi + 3].to_int()
+    let sz = read_u32_le_i64(data, pi + 4)
+    if sz < 0L || pos + 8L + sz > riff_end {
       return Err("invalid WAV chunk size")
     }
     if cid0 == 102 && cid1 == 109 && cid2 == 116 && cid3 == 32 {
-      if sz < 16 {
+      if sz < 16L {
         return Err("fmt chunk too small")
       }
-      fmt_tag = read_u16_le(data, pos + 8)
-      channels = read_u16_le(data, pos + 10)
-      sample_rate = read_u32_le(data, pos + 12)
-      bits = read_u16_le(data, pos + 22)
+      has_fmt = true
+      fmt_tag = read_u16_le(data, pi + 8)
+      channels = read_u16_le(data, pi + 10)
+      sample_rate = read_u32_le_i64(data, pi + 12)
+      byte_rate = read_u32_le_i64(data, pi + 16)
+      block_align = read_u16_le(data, pi + 20)
+      bits = read_u16_le(data, pi + 22)
     } else if cid0 == 100 && cid1 == 97 && cid2 == 116 && cid3 == 97 {
-      data_start = pos + 8
+      data_start = pos + 8L
       data_len = sz
     }
-    let pad = if (sz & 1) == 1 { 1 } else { 0 }
-    pos = pos + 8 + sz + pad
+    let pad = if (sz & 1L) == 1L { 1L } else { 0L }
+    pos = pos + 8L + sz + pad
   }
-  if fmt_tag != 1 || bits != 16 || (channels != 1 && channels != 2) || sample_rate <= 0 || data_start < 0 {
+  if !has_fmt || data_start < 0L {
+    return Err("WAV missing fmt or data chunk")
+  }
+  if fmt_tag != 1 || bits != 16 || (channels != 1 && channels != 2) {
     return Err("unsupported WAV format (expected 16-bit PCM mono/stereo)")
   }
-  let frame_bytes = channels * 2
-  let n_frames = data_len / frame_bytes
+  if sample_rate < 8000L || sample_rate > 384000L {
+    return Err("unsupported WAV sample rate (expected 8000..384000 Hz)")
+  }
+  let frame_bytes = (channels * 2).to_int64()
+  if block_align.to_int64() != frame_bytes {
+    return Err("invalid WAV block_align")
+  }
+  if byte_rate != sample_rate * frame_bytes {
+    return Err("invalid WAV byte_rate")
+  }
+  if (data_len % frame_bytes) != 0L {
+    return Err("WAV data chunk is not aligned to whole PCM frames")
+  }
+  let n_frames = (data_len / frame_bytes).to_int()
+  let ds = data_start.to_int()
+  let fb = frame_bytes.to_int()
   let left : Array[Double] = []
   let right : Array[Double] = []
   for i in 0..<n_frames {
-    let off = data_start + i * frame_bytes
+    let off = ds + i * fb
     let l = read_i16_le(data, off).to_double() / 32767.0
     let r = if channels == 2 {
       read_i16_le(data, off + 2).to_double() / 32767.0
@@ -257,5 +326,5 @@ pub fn AudioBuffer::from_wav_bytes(data : Bytes) -> Result[AudioBuffer, String] 
     left.push(l)
     right.push(r)
   }
-  Ok(AudioBuffer::{ sample_rate, left, right })
+  Ok(AudioBuffer::{ sample_rate: sample_rate.to_int(), left, right })
 }

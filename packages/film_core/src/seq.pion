@@ -25,12 +25,15 @@ pub fn window(t_ns : Int64, start_ns : Int64, end_ns : Int64) -> Double {
   phase_between(t_ns, start_ns, end_ns)
 }
 
-/// Stagger offset in nanoseconds for item `index`.
+/// Stagger offset in nanoseconds for item `index` (clamped on Int64 overflow).
 pub fn stagger(index : Int, step_ns : Int64) -> Int64 {
   if index <= 0 || step_ns <= 0L {
     0L
   } else {
-    index.to_int64() * step_ns
+    match checked_mul_i64(index.to_int64(), step_ns) {
+      Ok(v) => v
+      Err(_) => max_i64
+    }
   }
 }
 

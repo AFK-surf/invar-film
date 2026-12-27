@@ -1,10 +1,13 @@
-// LGPL FFmpeg video/audio encoding pipeline, encoder probing, fallback chains,
-// PNG/WebP still export, and lossless Remuxer clip joining.
+// LGPL FFmpeg video/audio encoding pipeline, encoder probing, trial-open fallback chains,
+// HD BT.709 color calibration, PNG/WebP still export, and lossless Remuxer clip joining.
 
 import "ffmpeg"
 import "film_audio"
+import "film_core"
 import "fs"
+import "os"
 import "png"
+import "rand"
 import "webp"
 
 #derive(Eq)
@@ -114,8 +117,8 @@ fn pick_first_encoder(candidates : Array[String]) -> String {
   ""
 }
 
-/// Probe the linked FFmpeg build and resolve the LGPL-safe encoder fallback chains.
-/// Note: GPL-only encoders are intentionally never selected.
+/// Probe the linked FFmpeg build and resolve LGPL-safe encoder selections.
+/// GPL-only encoders are intentionally never selected.
 pub fn probe_encoders() -> EncoderProbe {
   let video_encoders : Array[String] = []
   let v_candidates = [
@@ -161,9 +164,11 @@ pub fn probe_encoders() -> EncoderProbe {
   }
 
   let h264_encoder = pick_first_encoder(["h264_videotoolbox", "libopenh264", "h264_mf", "h264_nvenc", "h264_vaapi", "mpeg4"])
-  let prores_alpha_encoder = pick_first_encoder(["prores_ks", "prores_aw", "prores"])
+  // Strict alpha guarantee: only prores_ks supports yuva444p10le alpha; never downgrade to prores_aw/prores.
+  let prores_alpha_encoder = if ffmpeg::has_encoder("prores_ks") { "prores_ks" } else { "" }
   let webm_alpha_encoder = pick_first_encoder(["libvpx-vp9", "libvpx"])
-  let lossless_encoder = pick_first_encoder(["ffv1", "prores_ks", "png"])
+  // Strict lossless guarantee: only true lossless codecs (ffv1 / png); never fall back to lossy prores_ks.
+  let lossless_encoder = pick_first_encoder(["ffv1", "png"])
   let audio_aac_available = ffmpeg::has_encoder("aac")
 
   EncoderProbe::{
@@ -181,6 +186,12 @@ pub fn probe_encoders() -> EncoderProbe {
   }
 }
 
+fn hex_digit_char(n : Int) -> String {
+  let d = "0123456789abcdef"
+  let i = n & 15
+  d.slice(i, i + 1)
+}
+
 fn json_escape(s : String) -> String {
   let mut out = ""
   for i in 0..<s.length() {
@@ -189,12 +200,18 @@ fn json_escape(s : String) -> String {
       out = out + "\\\""
     } else if ch == 92 {
       out = out + "\\\\"
+    } else if ch == 8 {
+      out = out + "\\b"
+    } else if ch == 12 {
+      out = out + "\\f"
     } else if ch == 10 {
       out = out + "\\n"
     } else if ch == 13 {
       out = out + "\\r"
     } else if ch == 9 {
       out = out + "\\t"
+    } else if ch >= 0 && ch < 32 {
+      out = out + "\\u00" + hex_digit_char(ch >> 4) + hex_digit_char(ch)
     } else {
       out = out + s.slice(i, i + 1)
     }
@@ -275,6 +292,194 @@ fn target_bitrate(width : Int, height : Int, fps_num : Int, fps_den : Int, bpp_x
   if br < 1000000L { 1000000L } else { br }
 }
 
+fn h264_choice_for(
+  enc : String,
+  br : Int64,
+  draft : Bool,
+  audio_aac_available : Bool,
+) -> EncoderChoice {
+  // Never pass `allow_sw=1` to VideoToolbox: mixing hardware header setup and software
+  // frame encoding under concurrency can emit unplayable MP4s.
+  let opts : Array[(String, String)] = if enc == "h264_videotoolbox" && draft {
+    [("realtime", "1")]
+  } else {
+    []
+  }
+  EncoderChoice::{
+    encoder: enc,
+    format: "mp4",
+    pixel_format: "yuv420p",
+    ext: "mp4",
+    bit_rate: br,
+    options: opts,
+    alpha: false,
+    index_first: true,
+    audio_encoder: if audio_aac_available { "aac" } else { "" },
+    audio_bit_rate: if draft { 128000L } else { 192000L },
+  }
+}
+
+/// Return the ordered list of LGPL-safe encoder candidates for `profile`.
+/// `open_video_writer` tries candidates in order so device/format open errors fall back cleanly.
+pub fn candidate_choices(
+  profile : EncodeProfile,
+  width : Int,
+  height : Int,
+  fps_num : Int,
+  fps_den : Int,
+) -> Result[Array[EncoderChoice], String] {
+  let has_aac = ffmpeg::has_encoder("aac")
+  match profile {
+    Draft => {
+      let br = target_bitrate(width, height, fps_num, fps_den, 12L)
+      let cands : Array[EncoderChoice] = []
+      for name in ["h264_videotoolbox", "libopenh264", "h264_mf", "h264_nvenc", "h264_vaapi", "mpeg4"] {
+        if ffmpeg::has_encoder(name) {
+          cands.push(h264_choice_for(name, br, true, has_aac))
+        }
+      }
+      if cands.length() == 0 {
+        return Err("no LGPL H.264/MPEG4 encoder available in FFmpeg build")
+      }
+      Ok(cands)
+    }
+    High => {
+      // ~0.28 bits/pixel/frame keeps sharp UI text & solid white=255 / black=0 clean.
+      let br = target_bitrate(width, height, fps_num, fps_den, 28L)
+      let cands : Array[EncoderChoice] = []
+      for name in ["h264_videotoolbox", "libopenh264", "h264_mf", "h264_nvenc", "h264_vaapi", "mpeg4"] {
+        if ffmpeg::has_encoder(name) {
+          cands.push(h264_choice_for(name, br, false, has_aac))
+        }
+      }
+      if cands.length() == 0 {
+        return Err("no LGPL H.264/MPEG4 encoder available in FFmpeg build")
+      }
+      Ok(cands)
+    }
+    Lossless => {
+      // Strict true lossless only: never fall back to lossy prores_ks.
+      let cands : Array[EncoderChoice] = []
+      let a_enc = if ffmpeg::has_encoder("flac") {
+        "flac"
+      } else if ffmpeg::has_encoder("pcm_s16le") {
+        "pcm_s16le"
+      } else {
+        ""
+      }
+      if ffmpeg::has_encoder("ffv1") {
+        cands.push(EncoderChoice::{
+          encoder: "ffv1",
+          format: "matroska",
+          pixel_format: "bgr0",
+          ext: "mkv",
+          bit_rate: 0L,
+          options: [("level", "3"), ("g", "1")],
+          alpha: false,
+          index_first: false,
+          audio_encoder: a_enc,
+          audio_bit_rate: 0L,
+        })
+      }
+      if ffmpeg::has_encoder("png") {
+        cands.push(EncoderChoice::{
+          encoder: "png",
+          format: "matroska",
+          pixel_format: "rgb24",
+          ext: "mkv",
+          bit_rate: 0L,
+          options: [],
+          alpha: false,
+          index_first: false,
+          audio_encoder: a_enc,
+          audio_bit_rate: 0L,
+        })
+      }
+      if cands.length() == 0 {
+        return Err("no true lossless encoder (ffv1/png) available in FFmpeg build")
+      }
+      Ok(cands)
+    }
+    Prores4444 => {
+      // Strict alpha-preserving ProRes 4444 only: never downgrade to prores_aw/prores.
+      if !ffmpeg::has_encoder("prores_ks") {
+        return Err("prores_ks encoder (required for ProRes 4444 alpha) is not available in FFmpeg build")
+      }
+      Ok([
+        EncoderChoice::{
+          encoder: "prores_ks",
+          format: "mov",
+          pixel_format: "yuva444p10le",
+          ext: "mov",
+          bit_rate: 0L,
+          options: [("profile", "4"), ("vendor", "apl0")],
+          alpha: true,
+          index_first: true,
+          audio_encoder: if ffmpeg::has_encoder("pcm_s16le") { "pcm_s16le" } else { "" },
+          audio_bit_rate: 0L,
+        },
+      ])
+    }
+    WebmAlpha => {
+      let cands : Array[EncoderChoice] = []
+      let a_enc = if ffmpeg::has_encoder("libopus") { "libopus" } else { "" }
+      if ffmpeg::has_encoder("libvpx-vp9") {
+        cands.push(EncoderChoice::{
+          encoder: "libvpx-vp9",
+          format: "webm",
+          pixel_format: "yuva420p",
+          ext: "webm",
+          bit_rate: 0L,
+          options: [("crf", "24"), ("b", "0"), ("row-mt", "1"), ("deadline", "good"), ("cpu-used", "2")],
+          alpha: true,
+          index_first: false,
+          audio_encoder: a_enc,
+          audio_bit_rate: 128000L,
+        })
+      }
+      if ffmpeg::has_encoder("libvpx") {
+        cands.push(EncoderChoice::{
+          encoder: "libvpx",
+          format: "webm",
+          pixel_format: "yuva420p",
+          ext: "webm",
+          bit_rate: 0L,
+          options: [("crf", "16"), ("b", "0")],
+          alpha: true,
+          index_first: false,
+          audio_encoder: a_enc,
+          audio_bit_rate: 128000L,
+        })
+      }
+      if cands.length() == 0 {
+        return Err("no alpha-capable VP8/VP9 encoder available in FFmpeg build")
+      }
+      Ok(cands)
+    }
+    Gif => {
+      if !ffmpeg::has_encoder("gif") {
+        return Err("gif encoder not available in FFmpeg build")
+      }
+      Ok([
+        EncoderChoice::{
+          encoder: "gif",
+          format: "gif",
+          pixel_format: "",
+          ext: "gif",
+          bit_rate: 0L,
+          options: [],
+          alpha: false,
+          index_first: false,
+          audio_encoder: "",
+          audio_bit_rate: 0L,
+        },
+      ])
+    }
+    Png => Err("use encode_png_bytes for still PNG export"),
+    Webp => Err("use encode_webp_bytes for still WebP export"),
+  }
+}
+
 pub fn resolve_profile(
   profile : EncodeProfile,
   width : Int,
@@ -282,164 +487,8 @@ pub fn resolve_profile(
   fps_num : Int,
   fps_den : Int,
 ) -> Result[EncoderChoice, String] {
-  let probe = probe_encoders()
-  match profile {
-    Draft => {
-      if probe.h264_encoder.is_empty() {
-        return Err("no LGPL H.264/MPEG4 encoder available in FFmpeg build")
-      }
-      let br = target_bitrate(width, height, fps_num, fps_den, 12L)
-      let opts : Array[(String, String)] = if probe.h264_encoder == "h264_videotoolbox" {
-        [("realtime", "1")]
-      } else {
-        []
-      }
-      Ok(EncoderChoice::{
-        encoder: probe.h264_encoder,
-        format: "mp4",
-        pixel_format: "yuv420p",
-        ext: "mp4",
-        bit_rate: br,
-        options: opts,
-        alpha: false,
-        index_first: true,
-        audio_encoder: if probe.audio_aac_available { "aac" } else { "" },
-        audio_bit_rate: 128000L,
-      })
-    }
-    High => {
-      if probe.h264_encoder.is_empty() {
-        return Err("no LGPL H.264/MPEG4 encoder available in FFmpeg build")
-      }
-      // ~0.28 bits/pixel/frame keeps sharp UI text & solid white=255 / black=0 clean.
-      let br = target_bitrate(width, height, fps_num, fps_den, 28L)
-      let opts : Array[(String, String)] = if probe.h264_encoder == "h264_videotoolbox" {
-        [("allow_sw", "1")]
-      } else {
-        []
-      }
-      Ok(EncoderChoice::{
-        encoder: probe.h264_encoder,
-        format: "mp4",
-        pixel_format: "yuv420p",
-        ext: "mp4",
-        bit_rate: br,
-        options: opts,
-        alpha: false,
-        index_first: true,
-        audio_encoder: if probe.audio_aac_available { "aac" } else { "" },
-        audio_bit_rate: 192000L,
-      })
-    }
-    Lossless => {
-      if probe.lossless_encoder.is_empty() {
-        return Err("no lossless encoder (ffv1/prores_ks/png) available in FFmpeg build")
-      }
-      let fmt = if probe.lossless_encoder == "prores_ks" { "mov" } else { "matroska" }
-      let ext = if probe.lossless_encoder == "prores_ks" { "mov" } else { "mkv" }
-      let pxf = if probe.lossless_encoder == "ffv1" {
-        "bgr0"
-      } else if probe.lossless_encoder == "prores_ks" {
-        "yuva444p10le"
-      } else {
-        "rgb24"
-      }
-      let opts : Array[(String, String)] = if probe.lossless_encoder == "ffv1" {
-        [("level", "3"), ("g", "1")]
-      } else if probe.lossless_encoder == "prores_ks" {
-        [("profile", "4")]
-      } else {
-        []
-      }
-      let a_enc = if fmt == "matroska" && ffmpeg::has_encoder("flac") {
-        "flac"
-      } else if ffmpeg::has_encoder("pcm_s16le") {
-        "pcm_s16le"
-      } else {
-        ""
-      }
-      Ok(EncoderChoice::{
-        encoder: probe.lossless_encoder,
-        format: fmt,
-        pixel_format: pxf,
-        ext,
-        bit_rate: 0L,
-        options: opts,
-        alpha: probe.lossless_encoder == "prores_ks",
-        index_first: fmt == "mov",
-        audio_encoder: a_enc,
-        audio_bit_rate: 0L,
-      })
-    }
-    Prores4444 => {
-      if probe.prores_alpha_encoder.is_empty() {
-        return Err("no ProRes encoder available in FFmpeg build")
-      }
-      let pxf = if probe.prores_alpha_encoder == "prores_ks" { "yuva444p10le" } else { "yuv444p10le" }
-      let opts : Array[(String, String)] = if probe.prores_alpha_encoder == "prores_ks" {
-        [("profile", "4"), ("vendor", "apl0")]
-      } else {
-        []
-      }
-      Ok(EncoderChoice::{
-        encoder: probe.prores_alpha_encoder,
-        format: "mov",
-        pixel_format: pxf,
-        ext: "mov",
-        bit_rate: 0L,
-        options: opts,
-        alpha: probe.prores_alpha_encoder == "prores_ks",
-        index_first: true,
-        audio_encoder: if ffmpeg::has_encoder("pcm_s16le") { "pcm_s16le" } else { "" },
-        audio_bit_rate: 0L,
-      })
-    }
-    WebmAlpha => {
-      if probe.webm_alpha_encoder.is_empty() {
-        return Err("no VP8/VP9 encoder available in FFmpeg build")
-      }
-      let opts : Array[(String, String)] = if probe.webm_alpha_encoder == "libvpx-vp9" {
-        [("crf", "24"), ("b", "0"), ("row-mt", "1"), ("deadline", "good"), ("cpu-used", "2")]
-      } else {
-        [("crf", "16"), ("b", "0")]
-      }
-      Ok(EncoderChoice::{
-        encoder: probe.webm_alpha_encoder,
-        format: "webm",
-        pixel_format: "yuva420p",
-        ext: "webm",
-        bit_rate: 0L,
-        options: opts,
-        alpha: true,
-        index_first: false,
-        audio_encoder: if ffmpeg::has_encoder("libopus") { "libopus" } else { "" },
-        audio_bit_rate: 128000L,
-      })
-    }
-    Gif => {
-      if !ffmpeg::has_encoder("gif") {
-        return Err("gif encoder not available in FFmpeg build")
-      }
-      Ok(EncoderChoice::{
-        encoder: "gif",
-        format: "gif",
-        pixel_format: "",
-        ext: "gif",
-        bit_rate: 0L,
-        options: [],
-        alpha: false,
-        index_first: false,
-        audio_encoder: "",
-        audio_bit_rate: 0L,
-      })
-    }
-    Png => {
-      Err("use encode_png_bytes for still PNG export")
-    }
-    Webp => {
-      Err("use encode_webp_bytes for still WebP export")
-    }
-  }
+  let cands = candidate_choices(profile, width, height, fps_num, fps_den)?
+  Ok(cands[0])
 }
 
 pub struct VideoWriter {
@@ -448,6 +497,7 @@ pub struct VideoWriter {
   pub has_audio : Bool
   pub width : Int
   pub height : Int
+  pub expected_frame_bytes : Int
 }
 
 fn ends_with_ci(s : String, suffix : String) -> Bool {
@@ -467,6 +517,18 @@ fn ends_with_ci(s : String, suffix : String) -> Bool {
   true
 }
 
+fn checked_frame_byte_count(width : Int, height : Int) -> Result[Int, String] {
+  if width <= 0 || height <= 0 {
+    return Err("video dimensions must be positive")
+  }
+  let px = film_core::checked_mul_i64(width.to_int64(), height.to_int64())?
+  let n = film_core::checked_mul_i64(px, 4L)?
+  if n > 2147483647L {
+    return Err("RGBA frame size overflows Int32")
+  }
+  Ok(n.to_int())
+}
+
 pub fn open_video_writer(
   path : String,
   width : Int,
@@ -476,49 +538,52 @@ pub fn open_video_writer(
   profile : EncodeProfile,
   audio_sample_rate : Int,
 ) -> Result[VideoWriter, String] {
-  if width <= 0 || height <= 0 {
-    return Err("video dimensions must be positive")
-  }
+  let expected_frame_bytes = checked_frame_byte_count(width, height)?
   if fps_num <= 0 || fps_den <= 0 {
     return Err("video frame rate must be positive")
   }
-  let choice = resolve_profile(profile, width, height, fps_num, fps_den)?
-  let vcfg = ffmpeg::VideoConfig::{
-    ..ffmpeg::video_config(width=width, height=height, fps=fps_num),
-    fps_num,
-    fps_den,
-    encoder: choice.encoder,
-    pixel_format: choice.pixel_format,
-    bit_rate: choice.bit_rate,
-    options: choice.options,
-    tags: [],
+  let candidates = candidate_choices(profile, width, height, fps_num, fps_den)?
+  let mut last_err = ""
+  for choice in candidates {
+    let vcfg = ffmpeg::VideoConfig::{
+      ..ffmpeg::video_config(width=width, height=height, fps=fps_num),
+      fps_num,
+      fps_den,
+      encoder: choice.encoder,
+      pixel_format: choice.pixel_format,
+      bit_rate: choice.bit_rate,
+      options: choice.options,
+      tags: [],
+    }
+    let audio_tracks : Array[ffmpeg::AudioConfig] = []
+    let mut has_audio = false
+    if audio_sample_rate > 0 && !choice.audio_encoder.is_empty() {
+      audio_tracks.push(ffmpeg::AudioConfig::{
+        ..ffmpeg::audio_config(sample_rate=audio_sample_rate, channels=2),
+        encoder: choice.audio_encoder,
+        bit_rate: choice.audio_bit_rate,
+      })
+      has_audio = true
+    }
+    let wcfg = ffmpeg::WriterConfig::{
+      ..ffmpeg::writer_config(),
+      video: Some(vcfg),
+      audio: audio_tracks,
+      format: choice.format,
+      index_first: choice.index_first,
+    }
+    match ffmpeg::Writer::open(path, wcfg) {
+      Ok(w) => return Ok(VideoWriter::{ writer: w, choice, has_audio, width, height, expected_frame_bytes })
+      Err(e) => {
+        last_err = choice.encoder + ": " + e.message()
+      }
+    }
   }
-  let audio_tracks : Array[ffmpeg::AudioConfig] = []
-  let mut has_audio = false
-  if audio_sample_rate > 0 && !choice.audio_encoder.is_empty() {
-    audio_tracks.push(ffmpeg::AudioConfig::{
-      ..ffmpeg::audio_config(sample_rate=audio_sample_rate, channels=2),
-      encoder: choice.audio_encoder,
-      bit_rate: choice.audio_bit_rate,
-    })
-    has_audio = true
-  }
-  let wcfg = ffmpeg::WriterConfig::{
-    ..ffmpeg::writer_config(),
-    video: Some(vcfg),
-    audio: audio_tracks,
-    format: choice.format,
-    index_first: choice.index_first,
-  }
-  match ffmpeg::Writer::open(path, wcfg) {
-    Ok(w) => Ok(VideoWriter::{ writer: w, choice, has_audio, width, height })
-    Err(e) => Err("ffmpeg writer open failed (" + choice.encoder + "): " + e.message())
-  }
+  Err("ffmpeg writer open failed for all LGPL candidates (" + last_err + ")")
 }
 
 pub fn VideoWriter::write_frame(self : VideoWriter, rgba : Bytes) -> Result[Unit, String] {
-  let expected = self.width * self.height * 4
-  if rgba.length() != expected {
+  if rgba.length() != self.expected_frame_bytes {
     return Err("RGBA frame size mismatch")
   }
   match self.writer.write_video(rgba) {
@@ -581,29 +646,57 @@ pub fn encode_still_bytes(
   }
 }
 
-/// Transcode a WAV file (16-bit PCM) into a temporary AAC M4A container for lossless Remuxer muxing.
-fn encode_wav_to_m4a(w : World, wav_path : String, out_m4a : String) -> Result[Unit, String] {
+// Create an exclusive temporary directory using atomic `create_dir` + PID + CSPRNG hex suffix.
+fn make_temp_dir(w : World, label : String) -> Result[String, String] {
+  let base = fs::temp_dir(w)
+  let pid = os::pid(w)
+  for attempt in 0..<16 {
+    let tok = match rand::random_hex(w, 8) {
+      Ok(h) => h
+      Err(_) => "a" + attempt.to_string()
+    }
+    let dir = base + "/invar-film-" + label + "-" + pid.to_string() + "-" + tok
+    match fs::create_dir(w, dir) {
+      Ok(true) => return Ok(dir)
+      Ok(false) => ()
+      Err(_) => ()
+    }
+  }
+  Err("failed to allocate unique temp directory")
+}
+
+/// Transcode a WAV file (16-bit PCM) into a temporary encoded container (`aac` M4A for MP4/MOV,
+/// or `libopus` WebM for WebM) for lossless Remuxer muxing.
+fn encode_wav_for_mux(
+  w : World,
+  wav_path : String,
+  out_path : String,
+  audio_encoder : String,
+  container_format : String,
+  bit_rate : Int64,
+) -> Result[Int64, String] {
+  if !ffmpeg::has_encoder(audio_encoder) {
+    return Err(audio_encoder + " encoder not available for audio muxing")
+  }
   let wav_bytes = match fs::read_file(w, wav_path) {
     Ok(b) => b
     Err(_) => return Err("failed to read audio WAV: " + wav_path)
   }
   let buf = film_audio::AudioBuffer::from_wav_bytes(wav_bytes)?
+  let audio_us = film_core::time_us_of_ns(buf.duration_ns())
   let pcm = buf.to_pcm16_le_bytes()
-  if !ffmpeg::has_encoder("aac") {
-    return Err("aac encoder not available for MP4 audio muxing")
-  }
   let acfg = ffmpeg::AudioConfig::{
     ..ffmpeg::audio_config(sample_rate=buf.sample_rate, channels=2),
-    encoder: "aac",
-    bit_rate: 192000L,
+    encoder: audio_encoder,
+    bit_rate,
   }
   let wcfg = ffmpeg::WriterConfig::{
     ..ffmpeg::writer_config(),
     audio: [acfg],
-    format: "mp4",
+    format: container_format,
     index_first: false,
   }
-  let writer = match ffmpeg::Writer::open(out_m4a, wcfg) {
+  let writer = match ffmpeg::Writer::open(out_path, wcfg) {
     Ok(wr) => wr
     Err(e) => return Err("failed to open temp audio mux writer: " + e.message())
   }
@@ -611,19 +704,31 @@ fn encode_wav_to_m4a(w : World, wav_path : String, out_m4a : String) -> Result[U
     Ok(()) => ()
     Err(e) => {
       let _ = writer.close()
+      let _ = fs::remove_file(w, out_path)
       return Err("failed to encode audio track: " + e.message())
     }
   }
   let fin = writer.finish()
   let _ = writer.close()
   match fin {
-    Ok(()) => Ok(())
-    Err(e) => Err("failed to finish temp audio track: " + e.message())
+    Ok(()) => Ok(audio_us)
+    Err(e) => {
+      let _ = fs::remove_file(w, out_path)
+      Err("failed to finish temp audio track: " + e.message())
+    }
+  }
+}
+
+fn probe_duration_us(path : String) -> Option[Int64] {
+  match ffmpeg::probe(path) {
+    Ok(info) => info.duration_us
+    Err(_) => None
   }
 }
 
 /// Losslessly concatenate video clips using `ffmpeg::Remuxer` and optionally mux a single
-/// audio track (encoding `.wav` once to AAC M4A when targeting MP4/MOV).
+/// audio track (encoding `.wav` once to AAC M4A for MP4/MOV or Opus WebM for WebM).
+/// Refuses colliding input/output paths and rejects severe audio/video duration mismatches.
 pub fn join_clips(
   w : World,
   inputs : Array[String],
@@ -634,11 +739,32 @@ pub fn join_clips(
   if inputs.length() == 0 {
     return Err("join_clips requires at least one input file")
   }
+  for p in inputs {
+    if p == out_path {
+      return Err("join_clips refuses to overwrite input file '" + p + "'")
+    }
+  }
+  match audio_path {
+    Some(ap) => {
+      if ap == out_path {
+        return Err("join_clips refuses to overwrite audio input '" + ap + "'")
+      }
+    }
+    None => ()
+  }
+  let mut video_total_us = 0L
+  let mut all_have_dur = true
   let clips : Array[ffmpeg::Clip] = []
   for p in inputs {
+    match probe_duration_us(p) {
+      Some(d) => video_total_us = video_total_us + d
+      None => all_have_dur = false
+    }
     clips.push(ffmpeg::clip(p))
   }
   let is_mp4_like = ends_with_ci(out_path, ".mp4") || ends_with_ci(out_path, ".mov") || ends_with_ci(out_path, ".m4v")
+  let is_webm = ends_with_ci(out_path, ".webm")
+  let mut tmp_dir = ""
   let mut tmp_audio = ""
   let tracks : Array[ffmpeg::Track] = []
   let mut streams = ffmpeg::Streams::All
@@ -646,11 +772,58 @@ pub fn join_clips(
     None => ()
     Some(ap) => {
       streams = ffmpeg::Streams::Video
-      if is_mp4_like && ends_with_ci(ap, ".wav") {
-        tmp_audio = out_path + ".mux_tmp.m4a"
-        encode_wav_to_m4a(w, ap, tmp_audio)?
+      if ends_with_ci(ap, ".wav") {
+        tmp_dir = make_temp_dir(w, "join")?
+        let (a_enc, fmt, ext, br) = if is_mp4_like {
+          ("aac", "mp4", ".m4a", 192000L)
+        } else if is_webm {
+          ("libopus", "webm", ".webm", 128000L)
+        } else {
+          let _ = fs::remove_dir(w, tmp_dir)
+          return Err("unsupported output container for WAV muxing: " + out_path + " (expected .mp4/.mov/.m4v or .webm)")
+        }
+        tmp_audio = tmp_dir + "/mux_audio" + ext
+        let audio_us = match encode_wav_for_mux(w, ap, tmp_audio, a_enc, fmt, br) {
+          Ok(us) => us
+          Err(e) => {
+            let _ = fs::remove_file(w, tmp_audio)
+            let _ = fs::remove_dir(w, tmp_dir)
+            return Err(e)
+          }
+        }
+        if all_have_dur && video_total_us > 0L {
+          let diff = if audio_us > video_total_us { audio_us - video_total_us } else { video_total_us - audio_us }
+          if diff > 500000L {
+            let _ = fs::remove_file(w, tmp_audio)
+            let _ = fs::remove_dir(w, tmp_dir)
+            return Err(
+              "audio/video duration mismatch: video=" +
+              (video_total_us / 1000L).to_string() +
+              "ms audio=" +
+              (audio_us / 1000L).to_string() +
+              "ms",
+            )
+          }
+        }
         tracks.push(ffmpeg::track(tmp_audio))
       } else {
+        if all_have_dur && video_total_us > 0L {
+          match probe_duration_us(ap) {
+            Some(audio_us) => {
+              let diff = if audio_us > video_total_us { audio_us - video_total_us } else { video_total_us - audio_us }
+              if diff > 500000L {
+                return Err(
+                  "audio/video duration mismatch: video=" +
+                  (video_total_us / 1000L).to_string() +
+                  "ms audio=" +
+                  (audio_us / 1000L).to_string() +
+                  "ms",
+                )
+              }
+            }
+            None => ()
+          }
+        }
         tracks.push(ffmpeg::track(ap))
       }
     }
@@ -665,6 +838,9 @@ pub fn join_clips(
   if !tmp_audio.is_empty() {
     let _ = fs::remove_file(w, tmp_audio)
   }
+  if !tmp_dir.is_empty() {
+    let _ = fs::remove_dir(w, tmp_dir)
+  }
   match res {
     Ok(_) => Ok(())
     Err(e) => Err("remux join failed: " + e.message())
@@ -676,5 +852,129 @@ pub fn write_wav_file(w : World, path : String, buf : film_audio::AudioBuffer) -
   match fs::write_file(w, path, buf.to_wav_bytes()) {
     Ok(()) => Ok(())
     Err(_) => Err("failed to write WAV file: " + path)
+  }
+}
+
+/// Result of HD BT.709 color calibration roundtrip verification.
+pub struct CalibResult {
+  pub encoder : String
+  pub width : Int
+  pub height : Int
+  pub white : (Int, Int, Int)
+  pub black : (Int, Int, Int)
+  pub gray : (Int, Int, Int)
+  pub blue : (Int, Int, Int)
+  pub ok : Bool
+}
+
+fn fill_rect(rgba : Bytes, stride_w : Int, x0 : Int, y0 : Int, rw : Int, rh : Int, r : Int, g : Int, b : Int, a : Int) -> Unit {
+  for y in y0..<(y0 + rh) {
+    for x in x0..<(x0 + rw) {
+      let off = (y * stride_w + x) * 4
+      rgba[off] = r.to_byte()
+      rgba[off + 1] = g.to_byte()
+      rgba[off + 2] = b.to_byte()
+      rgba[off + 3] = a.to_byte()
+    }
+  }
+}
+
+fn avg_patch_rgb(rgba : Bytes, w : Int, cx : Int, cy : Int, half : Int) -> (Int, Int, Int) {
+  let mut sr = 0
+  let mut sg = 0
+  let mut sb = 0
+  let mut n = 0
+  for y in (cy - half)..=(cy + half) {
+    for x in (cx - half)..=(cx + half) {
+      let off = (y * w + x) * 4
+      sr = sr + (rgba[off].to_int() & 0xFF)
+      sg = sg + (rgba[off + 1].to_int() & 0xFF)
+      sb = sb + (rgba[off + 2].to_int() & 0xFF)
+      n = n + 1
+    }
+  }
+  (sr / n, sg / n, sb / n)
+}
+
+/// Encode and decode back an HD 1280x720 4-patch calibration MP4 inside an isolated temporary
+/// directory, asserting white >= 253 and black <= 2 (prevents QuickTime / BT.709 gray washout).
+pub fn run_color_calibration(w : World) -> Result[CalibResult, String] {
+  let width = 1280
+  let height = 720
+  let tmp_dir = make_temp_dir(w, "calib")?
+  let path = tmp_dir + "/calib.mp4"
+  let frame = Bytes::new(width * height * 4)
+  fill_rect(frame, width, 0, 0, 640, 360, 255, 255, 255, 255)
+  fill_rect(frame, width, 640, 0, 640, 360, 0, 0, 0, 255)
+  fill_rect(frame, width, 0, 360, 640, 360, 128, 128, 128, 255)
+  fill_rect(frame, width, 640, 360, 640, 360, 0, 122, 255, 255)
+
+  let wr = match open_video_writer(path, width, height, 30, 1, EncodeProfile::High, 0) {
+    Ok(v) => v
+    Err(e) => {
+      let _ = fs::remove_dir(w, tmp_dir)
+      return Err(e)
+    }
+  }
+  let enc = wr.choice.encoder
+  for _i in 0..<8 {
+    match wr.write_frame(frame) {
+      Ok(()) => ()
+      Err(e) => {
+        wr.close()
+        let _ = fs::remove_file(w, path)
+        let _ = fs::remove_dir(w, tmp_dir)
+        return Err(e)
+      }
+    }
+  }
+  match wr.finish() {
+    Ok(()) => ()
+    Err(e) => {
+      let _ = fs::remove_file(w, path)
+      let _ = fs::remove_dir(w, tmp_dir)
+      return Err(e)
+    }
+  }
+  let reader = match ffmpeg::Reader::open(path, ffmpeg::read_options()) {
+    Ok(r) => r
+    Err(e) => {
+      let _ = fs::remove_file(w, path)
+      let _ = fs::remove_dir(w, tmp_dir)
+      return Err("calib open failed: " + e.message())
+    }
+  }
+  let mut vf_opt : Option[ffmpeg::VideoFrame] = None
+  while true {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => {
+        vf_opt = Some(vf)
+        break
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => {
+        let _ = reader.close()
+        let _ = fs::remove_file(w, path)
+        let _ = fs::remove_dir(w, tmp_dir)
+        return Err("calib read_frame failed: " + e.message())
+      }
+    }
+  }
+  let _ = reader.close()
+  let _ = fs::remove_file(w, path)
+  let _ = fs::remove_dir(w, tmp_dir)
+  match vf_opt {
+    None => Err("calib decoded no video frame"),
+    Some(vf) => {
+      let white = avg_patch_rgb(vf.rgba, vf.width, 320, 180, 16)
+      let black = avg_patch_rgb(vf.rgba, vf.width, 960, 180, 16)
+      let gray = avg_patch_rgb(vf.rgba, vf.width, 320, 540, 16)
+      let blue = avg_patch_rgb(vf.rgba, vf.width, 960, 540, 16)
+      let (wr_r, wr_g, wr_b) = white
+      let (bk_r, bk_g, bk_b) = black
+      let ok = wr_r >= 253 && wr_g >= 253 && wr_b >= 253 && bk_r <= 2 && bk_g <= 2 && bk_b <= 2
+      Ok(CalibResult::{ encoder: enc, width, height, white, black, gray, blue, ok })
+    }
   }
 }

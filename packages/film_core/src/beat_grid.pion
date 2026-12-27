@@ -18,8 +18,8 @@ pub fn BeatGrid::new(
   beats_per_bar : Int = 4,
   cues : Array[CueMarker] = [],
 ) -> BeatGrid {
-  if bpm <= 0.0 {
-    panic("BeatGrid::new: bpm must be positive")
+  if !is_finite(bpm) || bpm <= 0.0 {
+    panic("BeatGrid::new: bpm must be finite and positive")
   }
   let bpb = if beats_per_bar > 0 { beats_per_bar } else { 4 }
   BeatGrid::{ bpm, offset_ns, beats_per_bar: bpb, cues }
@@ -50,8 +50,14 @@ pub fn BeatGrid::beat_len_ns(self : BeatGrid) -> Int64 {
 
 /// Timestamp in nanoseconds of beat `b` (0-based, fractional allowed).
 pub fn BeatGrid::beat_ns(self : BeatGrid, b : Double) -> Int64 {
+  if !is_finite(b) {
+    panic("BeatGrid::beat_ns: beat must be finite")
+  }
   let delta = ns_of_sec(b * 60.0 / self.bpm)
-  self.offset_ns + delta
+  match checked_add_i64(self.offset_ns, delta) {
+    Ok(v) => v
+    Err(e) => panic("BeatGrid::beat_ns: " + e)
+  }
 }
 
 /// Timestamp in nanoseconds of bar `bar` (0-based).

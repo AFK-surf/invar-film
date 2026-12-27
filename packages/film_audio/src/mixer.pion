@@ -4,15 +4,23 @@ fn db_to_lin(db : Double) -> Double {
   (10.0).pow(db / 20.0)
 }
 
-/// Duck `bed` whenever `trigger` exceeds `threshold_db` by up to `duck_db` (negative dB reduces gain).
-pub fn duck_under(
+/// Checked sidechain ducking returning `Err` on sample-rate mismatch.
+pub fn try_duck_under(
   bed : AudioBuffer,
   trigger : AudioBuffer,
   threshold_db : Double = -24.0,
   duck_db : Double = -10.0,
   attack_ms : Double = 8.0,
   release_ms : Double = 180.0,
-) -> AudioBuffer {
+) -> Result[AudioBuffer, String] {
+  if bed.sample_rate != trigger.sample_rate {
+    return Err(
+      "sample rate mismatch in duck_under: bed=" +
+      bed.sample_rate.to_string() +
+      " trigger=" +
+      trigger.sample_rate.to_string(),
+    )
+  }
   let out = bed.clone()
   let n = out.frames()
   let trig_n = trigger.frames()
@@ -38,5 +46,20 @@ pub fn duck_under(
     out.left[i] = out.left[i] * gain_env
     out.right[i] = out.right[i] * gain_env
   }
-  out
+  Ok(out)
+}
+
+/// Duck `bed` whenever `trigger` exceeds `threshold_db` by up to `duck_db` (negative dB reduces gain).
+pub fn duck_under(
+  bed : AudioBuffer,
+  trigger : AudioBuffer,
+  threshold_db : Double = -24.0,
+  duck_db : Double = -10.0,
+  attack_ms : Double = 8.0,
+  release_ms : Double = 180.0,
+) -> AudioBuffer {
+  match try_duck_under(bed, trigger, threshold_db=threshold_db, duck_db=duck_db, attack_ms=attack_ms, release_ms=release_ms) {
+    Ok(b) => b
+    Err(e) => panic(e)
+  }
 }

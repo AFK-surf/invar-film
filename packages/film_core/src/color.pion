@@ -121,15 +121,23 @@ pub fn hex_of_rgba(rgba : Int64) -> String {
   }
 }
 
-/// Interpolate two `0xRRGGBBAA` colors in linear light (premultiplied alpha safe).
+/// Interpolate two `0xRRGGBBAA` colors in premultiplied linear light so transparent
+/// colors never bleed hidden RGB values into neighboring opaque pixels.
 pub fn lerp_linear_rgba(a : Int64, b : Int64, t : Double) -> Int64 {
   let x = color_clamp01(t)
   let (ar, ag, ab, aa) = unpack_rgba8(a)
   let (br, bg, bb, ba) = unpack_rgba8(b)
-  let lr = lerp(srgb_u8_to_linear(ar), srgb_u8_to_linear(br), x)
-  let lg = lerp(srgb_u8_to_linear(ag), srgb_u8_to_linear(bg), x)
-  let lb = lerp(srgb_u8_to_linear(ab), srgb_u8_to_linear(bb), x)
-  let la = lerp(aa.to_double() / 255.0, ba.to_double() / 255.0, x)
+  let fa = aa.to_double() / 255.0
+  let fb = ba.to_double() / 255.0
+  let pr = lerp(srgb_u8_to_linear(ar) * fa, srgb_u8_to_linear(br) * fb, x)
+  let pg = lerp(srgb_u8_to_linear(ag) * fa, srgb_u8_to_linear(bg) * fb, x)
+  let pb = lerp(srgb_u8_to_linear(ab) * fa, srgb_u8_to_linear(bb) * fb, x)
+  let la = lerp(fa, fb, x)
+  let (lr, lg, lb) = if la > 1.0e-7 {
+    (pr / la, pg / la, pb / la)
+  } else {
+    (0.0, 0.0, 0.0)
+  }
   let oa = (la * 255.0 + 0.5).to_int()
   pack_rgba8(linear_to_srgb_u8(lr), linear_to_srgb_u8(lg), linear_to_srgb_u8(lb), oa)
 }

@@ -6,17 +6,20 @@
 //   invar-film params <example> [--json]
 //   invar-film render <example> [--set k=v ...] [--params-json path]
 //              [--profile draft|high|lossless|prores4444|webm-alpha|gif|png|webp]
-//              [--stills] [--at f0,f30,f90] [--beats] [--strip]
+//              [--stills] [--at f0,f30,f90] [--beats] [--strip] [--transparent]
 //              [--shutter N] [--speed S] [--chunk k/N] [--audio-wav path] [--no-audio] [--out path]
 //   invar-film join --inputs a.mp4,b.mp4 [--audio mix.wav] --out final.mp4
 
 import "architecture_blueprint"
-import "ffmpeg"
 import "film_core"
 import "film_encode"
 import "film_host"
 import "fs"
 import "relay_pulse"
+
+let pinned_invar_rev : String = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14"
+let invar_film_repo : String = "https://github.com/AFK-surf/invar-film.git"
+let invar_repo : String = "https://github.com/AFK-surf/invar.git"
 
 fn println_out(w : World, s : String) -> Unit {
   io_println(w, s)
@@ -32,7 +35,7 @@ fn print_usage(w : World) -> Unit {
   println_out(w, "  invar-film params <relay_pulse|architecture_blueprint> [--json]")
   println_out(w, "  invar-film render <example> [--set k=v ...] [--params-json path]")
   println_out(w, "                    [--profile draft|high|lossless|prores4444|webm-alpha|gif|png|webp]")
-  println_out(w, "                    [--stills] [--at f0,f30,f90] [--beats] [--strip]")
+  println_out(w, "                    [--stills] [--at f0,f30,f90] [--beats] [--strip] [--transparent]")
   println_out(w, "                    [--shutter N] [--speed S] [--chunk k/N]")
   println_out(w, "                    [--audio-wav path] [--no-audio] [--out path]")
   println_out(w, "  invar-film join --inputs a.mp4,b.mp4 [--audio mix.wav] --out final.mp4")
@@ -76,6 +79,16 @@ fn fmt_2dp(v : Double) -> String {
   (if neg { "-" } else { "" }) + whole.to_string() + "." + fs
 }
 
+fn path_exists(w : World, path : String) -> Bool {
+  match fs::open_read(w, path) {
+    Ok(f) => {
+      let _ = fs::close(w, f)
+      true
+    }
+    Err(_) => false
+  }
+}
+
 fn cmd_doctor(w : World, args : Array[String]) -> Int {
   let mut as_json = false
   for i in 2..<args.length() {
@@ -99,89 +112,181 @@ fn cmd_doctor(w : World, args : Array[String]) -> Int {
   0
 }
 
-fn avg_patch_rgb(rgba : Bytes, w : Int, cx : Int, cy : Int, half : Int) -> (Int, Int, Int) {
-  let mut sr = 0
-  let mut sg = 0
-  let mut sb = 0
-  let mut n = 0
-  for y in (cy - half)..=(cy + half) {
-    for x in (cx - half)..=(cx + half) {
-      let off = (y * w + x) * 4
-      sr = sr + (rgba[off].to_int() & 0xFF)
-      sg = sg + (rgba[off + 1].to_int() & 0xFF)
-      sb = sb + (rgba[off + 2].to_int() & 0xFF)
-      n = n + 1
-    }
-  }
-  (sr / n, sg / n, sb / n)
-}
-
-fn fill_patch(rgba : Bytes, w : Int, x0 : Int, y0 : Int, rw : Int, rh : Int, r : Int, g : Int, b : Int) -> Unit {
-  for y in y0..<(y0 + rh) {
-    for x in x0..<(x0 + rw) {
-      let off = (y * w + x) * 4
-      rgba[off] = r.to_byte()
-      rgba[off + 1] = g.to_byte()
-      rgba[off + 2] = b.to_byte()
-      rgba[off + 3] = (255).to_byte()
-    }
-  }
-}
-
 fn cmd_calib(w : World) -> Int {
-  let width = 1280
-  let height = 720
-  let path = ".invar_film_calib_tmp.mp4"
-  let frame = Bytes::new(width * height * 4)
-  fill_patch(frame, width, 0, 0, 640, 360, 255, 255, 255)
-  fill_patch(frame, width, 640, 0, 640, 360, 0, 0, 0)
-  fill_patch(frame, width, 0, 360, 640, 360, 128, 128, 128)
-  fill_patch(frame, width, 640, 360, 640, 360, 0, 122, 255)
-  let wr = match film_encode::open_video_writer(path, width, height, 30, 1, film_encode::EncodeProfile::High, 0) {
-    Ok(v) => v
-    Err(e) => { println_out(w, "error: " + e); return 1 }
-  }
-  let enc = wr.choice.encoder
-  for _i in 0..<8 {
-    match wr.write_frame(frame) {
-      Ok(()) => ()
-      Err(e) => { wr.close(); println_out(w, "error: " + e); return 1 }
+  match film_encode::run_color_calibration(w) {
+    Err(e) => {
+      println_out(w, "error: " + e)
+      1
     }
-  }
-  match wr.finish() {
-    Ok(()) => ()
-    Err(e) => { println_out(w, "error: " + e); return 1 }
-  }
-  let reader = match ffmpeg::Reader::open(path, ffmpeg::read_options()) {
-    Ok(r) => r
-    Err(e) => { let _ = fs::remove_file(w, path); println_out(w, "error: " + e.message()); return 1 }
-  }
-  let mut vf_opt : Option[ffmpeg::VideoFrame] = None
-  while true {
-    match reader.read_frame() {
-      Ok(Some(ffmpeg::Frame::Video(vf))) => { vf_opt = Some(vf); break }
-      Ok(Some(_)) => ()
-      Ok(None) => break
-      Err(e) => { let _ = reader.close(); let _ = fs::remove_file(w, path); println_out(w, "error: " + e.message()); return 1 }
-    }
-  }
-  let _ = reader.close()
-  let _ = fs::remove_file(w, path)
-  match vf_opt {
-    None => { println_out(w, "error: no frame decoded"); 1 }
-    Some(vf) => {
-      let (wr_r, wr_g, wr_b) = avg_patch_rgb(vf.rgba, vf.width, 320, 180, 16)
-      let (bk_r, bk_g, bk_b) = avg_patch_rgb(vf.rgba, vf.width, 960, 180, 16)
-      let (gy_r, gy_g, gy_b) = avg_patch_rgb(vf.rgba, vf.width, 320, 540, 16)
-      let (bl_r, bl_g, bl_b) = avg_patch_rgb(vf.rgba, vf.width, 960, 540, 16)
-      println_out(w, "encoder=" + enc + " size=1280x720")
+    Ok(res) => {
+      let (wr_r, wr_g, wr_b) = res.white
+      let (bk_r, bk_g, bk_b) = res.black
+      let (gy_r, gy_g, gy_b) = res.gray
+      let (bl_r, bl_g, bl_b) = res.blue
+      println_out(w, "encoder=" + res.encoder + " size=" + res.width.to_string() + "x" + res.height.to_string())
       println_out(w, "white_target=(255,255,255) decoded=(" + wr_r.to_string() + "," + wr_g.to_string() + "," + wr_b.to_string() + ")")
       println_out(w, "black_target=(0,0,0) decoded=(" + bk_r.to_string() + "," + bk_g.to_string() + "," + bk_b.to_string() + ")")
       println_out(w, "gray_target=(128,128,128) decoded=(" + gy_r.to_string() + "," + gy_g.to_string() + "," + gy_b.to_string() + ")")
       println_out(w, "blue_target=(0,122,255) decoded=(" + bl_r.to_string() + "," + bl_g.to_string() + "," + bl_b.to_string() + ")")
-      if wr_r >= 253 && wr_g >= 253 && wr_b >= 253 && bk_r <= 2 && bk_g <= 2 && bk_b <= 2 { 0 } else { 1 }
+      if res.ok { 0 } else { 1 }
     }
   }
+}
+
+fn template_pion_toml(template : String) -> String {
+  "[package]\n" +
+  "name = \"my_film\"\n" +
+  "version = \"0.1.0\"\n" +
+  "license = \"MIT\"\n" +
+  "description = \"Pure-Pion invar-film project (" + template + ")\"\n\n" +
+  "[dependencies]\n" +
+  "film_core = { git = \"" + invar_film_repo + "\", subdir = \"packages/film_core\" }\n" +
+  "film_audio = { git = \"" + invar_film_repo + "\", subdir = \"packages/film_audio\" }\n" +
+  "film_encode = { git = \"" + invar_film_repo + "\", subdir = \"packages/film_encode\" }\n" +
+  "film_host = { git = \"" + invar_film_repo + "\", subdir = \"packages/film_host\" }\n" +
+  "view = { git = \"" + invar_repo + "\", rev = \"" + pinned_invar_rev + "\", subdir = \"packages/view\" }\n" +
+  "fs = { std = true }\n\n" +
+  "[native]\n" +
+  "allow_deps = [\"film\", \"halt\", \"host\", \"hostapi\", \"ffmpeg\"]\n\n" +
+  "[link.macos]\n" +
+  "flags = [\"-Wl,-objc_stubs_small\"]\n" +
+  "frameworks = [\"Foundation\", \"Cocoa\", \"Metal\", \"QuartzCore\", \"CoreText\", \"CoreGraphics\", \"ImageIO\", \"AVFoundation\", \"CoreMedia\", \"CoreVideo\", \"WebKit\"]\n"
+}
+
+fn template_main_pion(template : String) -> String {
+  if template == "ui-demo" {
+    "// Starter ui-demo app capture generated by `invar-film init`.\n\n" +
+    "import \"film_encode\"\n" +
+    "import \"film_host\"\n" +
+    "import \"view\"\n\n" +
+    "pub fn build_app(root : view::View) -> Unit {\n" +
+    "  let _ = root.w(960.0).h(540.0).bg(0x0B0E14FFL)\n" +
+    "  let _ = root.box(fn(card : view::View) {\n" +
+    "    let _ = card.over_xy(280.0, 170.0).size(400.0, 200.0).r(20.0).bg(0x161D2BFFL).border(0xFFFFFF22L, 1.0)\n" +
+    "      .as_col().align_items(view::Along::Middle).justify(view::Lies::Middle).gap_px(10.0)\n" +
+    "    let _ = card.box(fn(t : view::View) { let _ = t.label(\"UI DEMO\", size=28.0, color=0xFFFFFFFFL, weight=700) })\n" +
+    "    let _ = card.box(fn(s : view::View) { let _ = s.label(\"Pure-Pion LGPL video capture\", size=13.0, color=0x94A3B8FFL, weight=500) })\n" +
+    "  })\n" +
+    "}\n\n" +
+    "pub fn main(w : World) -> Int {\n" +
+    "  let app = film_host::app_spec(\"ui_demo\", 960.0, 540.0, build_app, scale=2.0, dark=true)\n" +
+    "  match film_host::run_app_film(w, app, \"wait 200\", \"out/ui_demo.mp4\", fps=60, max_frames=60, profile=film_encode::EncodeProfile::High) {\n" +
+    "    Ok(rep) => { io_println(w, \"rendered: \" + rep.out_path); 0 }\n" +
+    "    Err(e) => { io_println(w, \"error: \" + e); 1 }\n" +
+    "  }\n" +
+    "}\n"
+  } else {
+    "// Starter " + template + " film generated by `invar-film init`.\n\n" +
+    "import \"film_core\"\n" +
+    "import \"film_encode\"\n" +
+    "import \"film_host\"\n" +
+    "import \"view\"\n\n" +
+    "pub fn param_specs() -> Array[film_core::ParamSpec] {\n" +
+    "  [\n" +
+    "    film_core::color_param(\"accent\", \"Accent color\", \"#2563EB\"),\n" +
+    "    film_core::float_param(\"zoom\", \"Zoom factor\", 1.0, 0.85, 1.18),\n" +
+    "  ]\n" +
+    "}\n\n" +
+    "pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamValues) -> Unit {\n" +
+    "  let accent = params.get_color(\"accent\", 0x2563EBFFL)\n" +
+    "  let zoom = params.get_float(\"zoom\", 1.0)\n" +
+    "  let t = film_core::sec_of_ns(t_ns)\n" +
+    "  let pulse = (0.94 + 0.06 * (t * 6.283185307179586).sin()) * zoom\n" +
+    "  let _ = root.w(960.0).h(540.0).bg(0x0B0E14FFL)\n" +
+    "  let _ = root.box(fn(b : view::View) {\n" +
+    "    let bw = 300.0 * pulse\n" +
+    "    let bh = 200.0 * pulse\n" +
+    "    let _ = b.over_xy(480.0 - bw * 0.5, 270.0 - bh * 0.5).size(bw, bh).r(24.0).bg(accent)\n" +
+    "  })\n" +
+    "}\n\n" +
+    "pub fn film_spec() -> film_host::FilmSpec {\n" +
+    "  film_host::FilmSpec::{\n" +
+    "    id: \"my_film\",\n" +
+    "    title: \"My " + template + " Film\",\n" +
+    "    width: 960.0,\n" +
+    "    height: 540.0,\n" +
+    "    scale: 2.0,\n" +
+    "    fps_num: 60,\n" +
+    "    fps_den: 1,\n" +
+    "    duration_ns: film_core::ns_of_sec(2.0),\n" +
+    "    dark: true,\n" +
+    "    clear_r: 11.0 / 255.0,\n" +
+    "    clear_g: 14.0 / 255.0,\n" +
+    "    clear_b: 20.0 / 255.0,\n" +
+    "    grid: film_core::BeatGrid::new(120.0),\n" +
+    "    cuts: [],\n" +
+    "    holds: [],\n" +
+    "    param_specs: param_specs(),\n" +
+    "    build: build_scene,\n" +
+    "    install_fonts: None,\n" +
+    "    audio: None,\n" +
+    "  }\n" +
+    "}\n\n" +
+    "pub fn main(w : World) -> Int {\n" +
+    "  let spec = film_spec()\n" +
+    "  let params = match film_core::resolve_params(spec.param_specs, []) {\n" +
+    "    Ok(p) => p\n" +
+    "    Err(e) => { io_println(w, \"error: \" + e); return 1 }\n" +
+    "  }\n" +
+    "  let opts = film_host::default_render_options(film_encode::EncodeProfile::Png, \"out/frame0.png\", params)\n" +
+    "  match film_host::render_film(w, spec, film_host::RenderOptions::{ ..opts, stills_frames: [0] }) {\n" +
+    "    Ok(rep) => { io_println(w, \"rendered: \" + rep.out_path); 0 }\n" +
+    "    Err(e) => { io_println(w, \"error: \" + e); 1 }\n" +
+    "  }\n" +
+    "}\n"
+  }
+}
+
+/// Safely scaffold a new runnable pure-Pion project without overwriting any existing file.
+pub fn init_project(w : World, dir : String, template : String) -> Result[Unit, String] {
+  let valid = template == "motion" || template == "concept" || template == "diagram" || template == "promo" || template == "ui-demo"
+  if !valid {
+    return Err("unknown template '" + template + "' (expected motion|concept|diagram|promo|ui-demo)")
+  }
+  let toml_path = dir + "/pion.toml"
+  let src_path = dir + "/src/main.pion"
+  let readme_path = dir + "/README.md"
+
+  // Refuse to overwrite ANY existing target file before creating directories or writing bytes.
+  let targets = [toml_path, src_path, readme_path]
+  for p in targets {
+    if path_exists(w, p) {
+      return Err("refusing to overwrite existing file: " + p)
+    }
+  }
+  match fs::create_dir_all(w, dir + "/src") {
+    Ok(_) => ()
+    Err(_) => return Err("failed to create project directory: " + dir + "/src")
+  }
+  let toml = template_pion_toml(template)
+  let src = template_main_pion(template)
+  let readme = "# My invar-film Project (" + template + ")\n\nGenerated with `invar-film init --template " + template + "`.\n\nRun:\n\n```sh\npionc run .\n```\n"
+  let contents = [(toml_path, toml), (src_path, src), (readme_path, readme)]
+  let created : Array[String] = []
+  for pair in contents {
+    let (p, body) = pair
+    // Re-check atomic create_new semantics via exclusive open to avoid TOCTOU overwrites.
+    let f = match fs::create_new(w, p) {
+      Ok(file) => file
+      Err(_) => {
+        for c in created { let _ = fs::remove_file(w, c) }
+        return Err("failed to create file (already exists or unwritable): " + p)
+      }
+    }
+    match fs::write_all(w, f, body.to_bytes()) {
+      Ok(()) => {
+        let _ = fs::close(w, f)
+        created.push(p)
+      }
+      Err(_) => {
+        let _ = fs::close(w, f)
+        let _ = fs::remove_file(w, p)
+        for c in created { let _ = fs::remove_file(w, c) }
+        return Err("failed to write file: " + p)
+      }
+    }
+  }
+  Ok(())
 }
 
 fn cmd_init(w : World, args : Array[String]) -> Int {
@@ -201,20 +306,16 @@ fn cmd_init(w : World, args : Array[String]) -> Int {
       return 1
     }
   }
-  let valid = template == "motion" || template == "concept" || template == "diagram" || template == "promo" || template == "ui-demo"
-  if !valid {
-    println_out(w, "error: unknown template '" + template + "' (expected motion|concept|diagram|promo|ui-demo)")
-    return 1
+  match init_project(w, dir, template) {
+    Ok(()) => {
+      println_out(w, "Initialized " + template + " project in " + dir)
+      0
+    }
+    Err(e) => {
+      println_out(w, "error: " + e)
+      1
+    }
   }
-  let _ = fs::create_dir_all(w, dir + "/src")
-  let toml = "[package]\nname = \"my_film\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\ndescription = \"Pure-Pion invar-film project (" + template + ")\"\n\n[dependencies]\nfilm_core = { git = \"https://github.com/AFK-surf/invar-film.git\", subdir = \"packages/film_core\" }\nfilm_audio = { git = \"https://github.com/AFK-surf/invar-film.git\", subdir = \"packages/film_audio\" }\nfilm_host = { git = \"https://github.com/AFK-surf/invar-film.git\", subdir = \"packages/film_host\" }\n"
-  let src = "// Starter " + template + " film generated by `invar-film init`.\n\nimport \"film_core\"\nimport \"film_host\"\n\npub fn param_specs() -> Array[film_core::ParamSpec] {\n  [\n    film_core::color_param(\"accent\", \"Accent color\", \"#2563EB\"),\n    film_core::float_param(\"zoom\", \"Zoom factor\", 1.0, 0.8, 1.4),\n  ]\n}\n\npub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamValues) -> Unit {\n  let accent = params.get_color(\"accent\", 0x2563EBFFL)\n  let t = film_core::sec_of_ns(t_ns)\n  let pulse = 0.92 + 0.08 * (t * 6.28318).sin()\n  let _ = root.w(960.0).h(540.0).bg(0x0B0E14FFL)\n  let _ = root.box(fn(b) {\n    let _ = b.over_xy(330.0, 170.0).size(300.0 * pulse, 200.0 * pulse).r(24.0).bg(accent)\n  })\n}\n"
-  let readme = "# My invar-film Project (" + template + ")\n\nGenerated with `invar-film init --template " + template + "`.\n"
-  let _ = fs::write_file(w, dir + "/pion.toml", toml.to_bytes())
-  let _ = fs::write_file(w, dir + "/src/main.pion", src.to_bytes())
-  let _ = fs::write_file(w, dir + "/README.md", readme.to_bytes())
-  println_out(w, "Initialized " + template + " project in " + dir)
-  0
 }
 
 fn cmd_params(w : World, args : Array[String]) -> Int {
@@ -245,11 +346,13 @@ fn cmd_render(w : World, args : Array[String]) -> Int {
   let mut profile = film_encode::EncodeProfile::High
   let mut out_path = ""
   let mut params_json_path = ""
+  let mut params_json_set = false
   let kv_overrides : Array[(String, String)] = []
   let mut stills_flag = false
   let mut at_raw = ""
   let mut beats_mode = false
   let mut strip_mode = false
+  let mut transparent = false
   let mut shutter_samples = 1
   let mut speed = 1.0
   let mut chunk_spec = ""
@@ -267,6 +370,7 @@ fn cmd_render(w : World, args : Array[String]) -> Int {
       i = i + 2
     } else if a == "--params-json" && i + 1 < args.length() {
       params_json_path = args[i + 1]
+      params_json_set = true
       i = i + 2
     } else if a == "--profile" && i + 1 < args.length() {
       match film_encode::parse_profile(args[i + 1]) {
@@ -289,16 +393,22 @@ fn cmd_render(w : World, args : Array[String]) -> Int {
     } else if a == "--strip" {
       strip_mode = true
       i = i + 1
+    } else if a == "--transparent" {
+      transparent = true
+      i = i + 1
     } else if a == "--shutter" && i + 1 < args.length() {
       match args[i + 1].to_int() {
-        Some(n) if n >= 1 => shutter_samples = n
-        _ => { println_out(w, "error: invalid --shutter value"); return 1 }
+        Some(n) if n >= 1 && n <= film_host::max_shutter_samples => shutter_samples = n
+        _ => {
+          println_out(w, "error: invalid --shutter value (expected 1.." + film_host::max_shutter_samples.to_string() + ")")
+          return 1
+        }
       }
       i = i + 2
     } else if a == "--speed" && i + 1 < args.length() {
       match args[i + 1].to_double() {
-        Some(s) if s > 0.0 => speed = s
-        _ => { println_out(w, "error: invalid --speed value"); return 1 }
+        Some(s) if film_core::is_finite(s) && s > 0.0 => speed = s
+        _ => { println_out(w, "error: invalid --speed value (expected finite number > 0)"); return 1 }
       }
       i = i + 2
     } else if a == "--chunk" && i + 1 < args.length() {
@@ -316,7 +426,7 @@ fn cmd_render(w : World, args : Array[String]) -> Int {
     }
   }
 
-  let json_text = if params_json_path.is_empty() {
+  let json_text = if !params_json_set {
     ""
   } else {
     match fs::read_to_string(w, params_json_path) {
@@ -324,18 +434,20 @@ fn cmd_render(w : World, args : Array[String]) -> Int {
       Err(_) => { println_out(w, "error: failed to read --params-json " + params_json_path); return 1 }
     }
   }
-  let params = match film_core::resolve_params(spec.param_specs, kv_overrides, json_text) {
+  let params = match film_core::resolve_params(spec.param_specs, kv_overrides, json_text, json_provided=params_json_set) {
     Ok(p) => p
     Err(e) => { println_out(w, "error: " + e); return 1 }
   }
 
+  // Keep `stills_frames` empty in `--strip` mode (unless explicit `--at` is passed) so
+  // `render_film` captures all 6 contact-strip frames instead of collapsing to `[0]`.
   let mut stills_frames : Array[Int] = []
   if !at_raw.is_empty() {
     match film_host::parse_frame_list(at_raw) {
       Ok(fs_list) => stills_frames = fs_list
       Err(e) => { println_out(w, "error: " + e); return 1 }
     }
-  } else if stills_flag || profile.is_image() {
+  } else if !strip_mode && !beats_mode && (stills_flag || profile.is_image()) {
     stills_frames = [0]
   }
 
@@ -355,6 +467,7 @@ fn cmd_render(w : World, args : Array[String]) -> Int {
     stills_frames,
     beats_mode,
     strip_mode,
+    transparent,
     chunk_spec,
     include_audio,
     audio_out_wav,

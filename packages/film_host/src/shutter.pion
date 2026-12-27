@@ -1,9 +1,10 @@
-// Pure timing, 180-degree shutter linear-light motion blur, frame hashing/dedup,
-// slow-motion sampling, chunk slicing, and horizontal filmstrip composition.
+// Pure timing, 180-degree shutter linear-light premultiplied streaming motion blur,
+// frame hashing/dedup, unified slow-motion timeline math, chunk slicing, and filmstrip composition.
 
 import "film_core"
 
 let pi : Double = 3.14159265358979323846
+pub let max_shutter_samples : Int = 32
 
 /// Normalized Hann window weights across `samples` taps for smooth shutter blending.
 pub fn hann_weights(samples : Int) -> Array[Double] {
@@ -32,28 +33,24 @@ pub fn hann_weights(samples : Int) -> Array[Double] {
   out
 }
 
-/// Sample timestamps centered at `center_ns` spanning a 180-degree shutter (half a frame period).
+/// Sample timestamps centered at `center_ns` spanning a 180-degree shutter (half of `source_period_ns`).
 pub fn shutter_sample_times_ns(
   center_ns : Int64,
-  frame_period_ns : Int64,
+  source_period_ns : Int64,
   samples : Int,
   duration_ns : Int64,
 ) -> Array[Int64] {
   if samples <= 1 {
     return [center_ns]
   }
-  // 180-degree shutter = 0.5 of frame period, centered around `center_ns`.
-  let shutter_span = frame_period_ns / 2L
+  // 180-degree shutter = 0.5 of source step period, centered around `center_ns`.
+  let shutter_span = source_period_ns / 2L
   let start_off = -(shutter_span / 2L)
   let out : Array[Int64] = []
   let max_t = if duration_ns > 0L { duration_ns - 1L } else { 0L }
   for i in 0..<samples {
-    let frac = if samples == 1 {
-      0.5
-    } else {
-      i.to_double() / (samples - 1).to_double()
-    }
-    let raw_t = center_ns + start_off + (frac * shutter_span.to_double()).to_int64()
+    let frac = i.to_double() / (samples - 1).to_double()
+    let raw_t = center_ns + start_off + (frac * shutter_span.to_double() + 0.5).to_int64()
     let clamped = if raw_t < 0L {
       0L
     } else if duration_ns > 0L && raw_t > max_t {
@@ -66,31 +63,23 @@ pub fn shutter_sample_times_ns(
   out
 }
 
-/// Determine whether a frame may be motion-blurred (disabled across hard cuts and holds).
+/// Determine whether a frame may be motion-blurred by checking the actual shutter interval
+/// `[t_first, t_last]` against both `cuts` AND `holds` (never only the center timestamp).
 pub fn should_blur_frame(
   center_ns : Int64,
-  frame_period_ns : Int64,
+  source_period_ns : Int64,
   shutter_samples : Int,
+  duration_ns : Int64,
   cuts : Array[film_core::CutWindow],
   holds : Array[film_core::HoldWindow],
 ) -> Bool {
   if shutter_samples <= 1 {
     return false
   }
-  let half_shutter = frame_period_ns / 4L
-  let t0 = if center_ns > half_shutter { center_ns - half_shutter } else { 0L }
-  let t1 = center_ns + half_shutter
-  for c in cuts {
-    if t0 <= c.end_ns && t1 >= c.start_ns {
-      return false
-    }
-  }
-  for h in holds {
-    if center_ns >= h.start_ns && center_ns <= h.end_ns {
-      return false
-    }
-  }
-  true
+  let times = shutter_sample_times_ns(center_ns, source_period_ns, shutter_samples, duration_ns)
+  let t0 = times[0]
+  let t1 = times[times.length() - 1]
+  !film_core::shutter_overlaps_cut_or_hold(t0, t1, cuts, holds)
 }
 
 fn clamp_u8(x : Double) -> Byte {
@@ -99,8 +88,58 @@ fn clamp_u8(x : Double) -> Byte {
   c.to_byte()
 }
 
-/// Blend multiple RGBA8 frames in linear-light space using normalized weights.
-/// Expects every frame to have identical byte length (`w * h * 4`).
+/// Streaming premultiplied linear-light accumulator so multi-tap shutter blur never holds
+/// N full-resolution RGBA frames in memory simultaneously.
+pub struct LinearAccum {
+  nbytes : Int
+  buf : FixedArray[Double]
+}
+
+pub fn LinearAccum::new(nbytes : Int) -> LinearAccum {
+  LinearAccum::{ nbytes, buf: FixedArray::make(nbytes, 0.0) }
+}
+
+pub fn LinearAccum::add(self : LinearAccum, frame : Bytes, weight : Double) -> Unit {
+  let n = self.nbytes
+  let mut p = 0
+  while p + 3 < n {
+    let a = (frame[p + 3].to_int() & 0xFF).to_double() / 255.0
+    let wa = weight * a
+    let r = film_core::srgb_to_linear((frame[p].to_int() & 0xFF).to_double() / 255.0)
+    let g = film_core::srgb_to_linear((frame[p + 1].to_int() & 0xFF).to_double() / 255.0)
+    let b = film_core::srgb_to_linear((frame[p + 2].to_int() & 0xFF).to_double() / 255.0)
+    self.buf[p] = self.buf[p] + r * wa
+    self.buf[p + 1] = self.buf[p + 1] + g * wa
+    self.buf[p + 2] = self.buf[p + 2] + b * wa
+    self.buf[p + 3] = self.buf[p + 3] + wa
+    p = p + 4
+  }
+}
+
+pub fn LinearAccum::finish(self : LinearAccum) -> Bytes {
+  let n = self.nbytes
+  let out = Bytes::new(n)
+  let mut p = 0
+  while p + 3 < n {
+    let la = self.buf[p + 3]
+    if la > 1.0e-7 {
+      out[p] = clamp_u8(film_core::linear_to_srgb(self.buf[p] / la))
+      out[p + 1] = clamp_u8(film_core::linear_to_srgb(self.buf[p + 1] / la))
+      out[p + 2] = clamp_u8(film_core::linear_to_srgb(self.buf[p + 2] / la))
+      out[p + 3] = clamp_u8(la)
+    } else {
+      out[p] = (0).to_byte()
+      out[p + 1] = (0).to_byte()
+      out[p + 2] = (0).to_byte()
+      out[p + 3] = (0).to_byte()
+    }
+    p = p + 4
+  }
+  out
+}
+
+/// Blend multiple RGBA8 frames in premultiplied linear-light space using normalized weights.
+/// Prevents hidden RGB fringes from bleeding out of transparent pixels.
 pub fn blend_linear_rgba_frames(frames : Array[Bytes], weights : Array[Double]) -> Bytes {
   if frames.length() == 0 {
     return Bytes::new(0)
@@ -108,34 +147,11 @@ pub fn blend_linear_rgba_frames(frames : Array[Bytes], weights : Array[Double]) 
   if frames.length() == 1 {
     return frames[0]
   }
-  let nbytes = frames[0].length()
-  let out = Bytes::new(nbytes)
-  let nf = frames.length()
-  let mut p = 0
-  while p + 3 < nbytes {
-    let mut lr = 0.0
-    let mut lg = 0.0
-    let mut lb = 0.0
-    let mut la = 0.0
-    for k in 0..<nf {
-      let wt = weights[k]
-      let f = frames[k]
-      let a = (f[p + 3].to_int() & 0xFF).to_double() / 255.0
-      let r = film_core::srgb_to_linear((f[p].to_int() & 0xFF).to_double() / 255.0)
-      let g = film_core::srgb_to_linear((f[p + 1].to_int() & 0xFF).to_double() / 255.0)
-      let b = film_core::srgb_to_linear((f[p + 2].to_int() & 0xFF).to_double() / 255.0)
-      lr = lr + r * wt
-      lg = lg + g * wt
-      lb = lb + b * wt
-      la = la + a * wt
-    }
-    out[p] = clamp_u8(film_core::linear_to_srgb(lr))
-    out[p + 1] = clamp_u8(film_core::linear_to_srgb(lg))
-    out[p + 2] = clamp_u8(film_core::linear_to_srgb(lb))
-    out[p + 3] = clamp_u8(la)
-    p = p + 4
+  let acc = LinearAccum::new(frames[0].length())
+  for k in 0..<frames.length() {
+    acc.add(frames[k], weights[k])
   }
-  out
+  acc.finish()
 }
 
 /// Fast 64-bit FNV-1a hash of RGBA8 frame bytes for adjacent-frame deduplication.
@@ -167,7 +183,7 @@ pub fn frames_equal(a : Bytes, b : Bytes) -> Bool {
   true
 }
 
-/// Exact timestamp for an output frame when true high-FPS slow motion is active.
+/// Exact source timestamp for output frame `out_frame` at playback speed `speed`.
 /// Example: `speed = 0.25` at 60fps advances source time by 1/240s per output frame.
 pub fn sample_time_for_output_frame_ns(
   out_frame : Int,
@@ -176,8 +192,48 @@ pub fn sample_time_for_output_frame_ns(
   speed : Double,
 ) -> Int64 {
   let base_ns = film_core::frame_time_ns(out_frame, fps_num, fps_den)
-  let safe_speed = if speed <= 0.0 { 1.0 } else { speed }
+  let safe_speed = if !film_core::is_finite(speed) || speed <= 0.0 { 1.0 } else { speed }
   (base_ns.to_double() * safe_speed + 0.5).to_int64()
+}
+
+/// Effective source-time period between consecutive output frames for shutter scaling.
+pub fn source_period_for_speed_ns(fps_num : Int, fps_den : Int, speed : Double) -> Int64 {
+  let base = film_core::frame_time_ns(1, fps_num, fps_den)
+  let safe_speed = if !film_core::is_finite(speed) || speed <= 0.0 { 1.0 } else { speed }
+  let scaled = (base.to_double() * safe_speed + 0.5).to_int64()
+  if scaled < 1L { 1L } else { scaled }
+}
+
+/// Unified output frame count covering `[0, duration_ns)` upward (never truncates tail, never returns 0
+/// for positive `duration_ns`). Matches `sample_time_for_output_frame_ns` exactly.
+pub fn speed_output_frame_count(
+  duration_ns : Int64,
+  fps_num : Int,
+  fps_den : Int,
+  speed : Double,
+) -> Int {
+  if duration_ns <= 0L {
+    return 0
+  }
+  if !film_core::is_finite(speed) || speed <= 0.0 {
+    return film_core::total_frames(duration_ns, fps_num, fps_den)
+  }
+  if speed == 1.0 {
+    return film_core::total_frames(duration_ns, fps_num, fps_den)
+  }
+  let src_total = film_core::total_frames(duration_ns, fps_num, fps_den)
+  let mut est = (src_total.to_double() / speed + 0.5).to_int()
+  if est < 1 {
+    est = 1
+  }
+  // Adjust against the exact rounded source timestamp mapping.
+  while est > 1 && sample_time_for_output_frame_ns(est - 1, fps_num, fps_den, speed) >= duration_ns {
+    est = est - 1
+  }
+  while sample_time_for_output_frame_ns(est, fps_num, fps_den, speed) < duration_ns {
+    est = est + 1
+  }
+  est
 }
 
 /// Parse `--chunk k/N` (1-indexed `k` in `1..=N`).
@@ -203,12 +259,19 @@ pub fn parse_chunk_spec(spec : String) -> Result[(Int, Int), String] {
 }
 
 /// Compute half-open frame range `[start_frame, end_frame)` for chunk `k` of `N` (1-indexed).
+/// Rejects configurations that would produce an empty chunk (e.g. `N > total_frames`).
 pub fn chunk_frame_range(total_frames : Int, k : Int, n : Int) -> Result[(Int, Int), String] {
   if total_frames <= 0 || n <= 0 || k < 1 || k > n {
     return Err("invalid chunk_frame_range arguments")
   }
+  if n > total_frames {
+    return Err("chunk count N=" + n.to_string() + " exceeds total frames=" + total_frames.to_string() + " (would produce empty chunk)")
+  }
   let start = ((k - 1).to_int64() * total_frames.to_int64() / n.to_int64()).to_int()
   let end = (k.to_int64() * total_frames.to_int64() / n.to_int64()).to_int()
+  if end <= start {
+    return Err("chunk " + k.to_string() + "/" + n.to_string() + " is empty for total frames=" + total_frames.to_string())
+  }
   Ok((start, end))
 }
 
@@ -242,6 +305,87 @@ pub fn parse_frame_list(raw : String) -> Result[Array[Int], String] {
   Ok(out)
 }
 
+/// Allocate a filmstrip canvas filled with `(bg_r, bg_g, bg_b, 255)` for streaming slot writes.
+pub fn new_filmstrip_canvas(
+  count : Int,
+  src_w : Int,
+  src_h : Int,
+  thumb_w : Int,
+  gap : Int,
+  bg_r : Int,
+  bg_g : Int,
+  bg_b : Int,
+) -> (Int, Int, Int, Bytes) {
+  if count <= 0 || src_w <= 0 || src_h <= 0 || thumb_w <= 0 {
+    return (0, 0, 0, Bytes::new(0))
+  }
+  let thumb_h = (thumb_w.to_double() * src_h.to_double() / src_w.to_double() + 0.5).to_int()
+  let out_h = if thumb_h < 1 { 1 } else { thumb_h }
+  let pad = gap
+  let out_w = pad * 2 + count * thumb_w + (count - 1) * gap
+  let total_h = out_h + pad * 2
+  let out = Bytes::new(out_w * total_h * 4)
+  let mut p = 0
+  let total_bytes = out.length()
+  while p < total_bytes {
+    out[p] = bg_r.to_byte()
+    out[p + 1] = bg_g.to_byte()
+    out[p + 2] = bg_b.to_byte()
+    out[p + 3] = (255).to_byte()
+    p = p + 4
+  }
+  (out_w, total_h, out_h, out)
+}
+
+/// Box-average downsample a single frame directly into slot `idx` of a filmstrip canvas.
+pub fn write_filmstrip_slot(
+  out : Bytes,
+  out_w : Int,
+  out_h : Int,
+  idx : Int,
+  f : Bytes,
+  src_w : Int,
+  src_h : Int,
+  thumb_w : Int,
+  gap : Int,
+) -> Unit {
+  let ox = gap + idx * (thumb_w + gap)
+  let oy = gap
+  for ty in 0..<out_h {
+    let sy0 = (ty * src_h) / out_h
+    let mut sy1 = ((ty + 1) * src_h) / out_h
+    if sy1 <= sy0 { sy1 = sy0 + 1 }
+    if sy1 > src_h { sy1 = src_h }
+    for tx in 0..<thumb_w {
+      let sx0 = (tx * src_w) / thumb_w
+      let mut sx1 = ((tx + 1) * src_w) / thumb_w
+      if sx1 <= sx0 { sx1 = sx0 + 1 }
+      if sx1 > src_w { sx1 = src_w }
+      let mut sr = 0
+      let mut sg = 0
+      let mut sb = 0
+      let mut sa = 0
+      let mut n = 0
+      for sy in sy0..<sy1 {
+        let row_off = sy * src_w * 4
+        for sx in sx0..<sx1 {
+          let off = row_off + sx * 4
+          sr = sr + (f[off].to_int() & 0xFF)
+          sg = sg + (f[off + 1].to_int() & 0xFF)
+          sb = sb + (f[off + 2].to_int() & 0xFF)
+          sa = sa + (f[off + 3].to_int() & 0xFF)
+          n = n + 1
+        }
+      }
+      let dst = ((oy + ty) * out_w + (ox + tx)) * 4
+      out[dst] = (sr / n).to_byte()
+      out[dst + 1] = (sg / n).to_byte()
+      out[dst + 2] = (sb / n).to_byte()
+      out[dst + 3] = (sa / n).to_byte()
+    }
+  }
+}
+
 /// Downscale and stitch multiple RGBA8 frames side-by-side into a horizontal contact strip.
 pub fn compose_filmstrip_rgba(
   frames : Array[Bytes],
@@ -254,63 +398,9 @@ pub fn compose_filmstrip_rgba(
   bg_b : Int,
 ) -> (Int, Int, Bytes) {
   let count = frames.length()
-  if count == 0 || src_w <= 0 || src_h <= 0 || thumb_w <= 0 {
-    return (0, 0, Bytes::new(0))
-  }
-  let thumb_h = (thumb_w.to_double() * src_h.to_double() / src_w.to_double() + 0.5).to_int()
-  let out_h = if thumb_h < 1 { 1 } else { thumb_h }
-  let pad = gap
-  let out_w = pad * 2 + count * thumb_w + (count - 1) * gap
-  let total_h = out_h + pad * 2
-  let out = Bytes::new(out_w * total_h * 4)
-  // Fill solid background
-  let mut p = 0
-  let total_bytes = out.length()
-  while p < total_bytes {
-    out[p] = bg_r.to_byte()
-    out[p + 1] = bg_g.to_byte()
-    out[p + 2] = bg_b.to_byte()
-    out[p + 3] = (255).to_byte()
-    p = p + 4
-  }
-  // Box-averaged downsample each frame into its slot
+  let (out_w, total_h, out_h, out) = new_filmstrip_canvas(count, src_w, src_h, thumb_w, gap, bg_r, bg_g, bg_b)
   for idx in 0..<count {
-    let f = frames[idx]
-    let ox = pad + idx * (thumb_w + gap)
-    let oy = pad
-    for ty in 0..<out_h {
-      let sy0 = (ty * src_h) / out_h
-      let mut sy1 = ((ty + 1) * src_h) / out_h
-      if sy1 <= sy0 { sy1 = sy0 + 1 }
-      if sy1 > src_h { sy1 = src_h }
-      for tx in 0..<thumb_w {
-        let sx0 = (tx * src_w) / thumb_w
-        let mut sx1 = ((tx + 1) * src_w) / thumb_w
-        if sx1 <= sx0 { sx1 = sx0 + 1 }
-        if sx1 > src_w { sx1 = src_w }
-        let mut sr = 0
-        let mut sg = 0
-        let mut sb = 0
-        let mut sa = 0
-        let mut n = 0
-        for sy in sy0..<sy1 {
-          let row_off = sy * src_w * 4
-          for sx in sx0..<sx1 {
-            let off = row_off + sx * 4
-            sr = sr + (f[off].to_int() & 0xFF)
-            sg = sg + (f[off + 1].to_int() & 0xFF)
-            sb = sb + (f[off + 2].to_int() & 0xFF)
-            sa = sa + (f[off + 3].to_int() & 0xFF)
-            n = n + 1
-          }
-        }
-        let dst = ((oy + ty) * out_w + (ox + tx)) * 4
-        out[dst] = (sr / n).to_byte()
-        out[dst + 1] = (sg / n).to_byte()
-        out[dst + 2] = (sb / n).to_byte()
-        out[dst + 3] = (sa / n).to_byte()
-      }
-    }
+    write_filmstrip_slot(out, out_w, out_h, idx, frames[idx], src_w, src_h, thumb_w, gap)
   }
   (out_w, total_h, out)
 }

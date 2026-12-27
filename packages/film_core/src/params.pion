@@ -29,6 +29,7 @@ pub enum ParamValue {
 pub struct ParamEntry {
   pub key : String
   pub value : ParamValue
+  pub overridden : Bool
 }
 
 pub struct ParamValues {
@@ -59,6 +60,12 @@ pub fn string_param(key : String, label : String, default : String, max_len : In
   ParamSpec::{ key, label, kind: ParamKind::StringParam(default, max_len) }
 }
 
+fn hex_digit_char(n : Int) -> String {
+  let d = "0123456789abcdef"
+  let i = n & 15
+  d.slice(i, i + 1)
+}
+
 fn json_escape(s : String) -> String {
   let sb = StringBuilder::new()
   sb.write_string("\"")
@@ -68,12 +75,20 @@ fn json_escape(s : String) -> String {
       sb.write_string("\\\"")
     } else if b == 92 {
       sb.write_string("\\\\")
+    } else if b == 8 {
+      sb.write_string("\\b")
+    } else if b == 12 {
+      sb.write_string("\\f")
     } else if b == 10 {
       sb.write_string("\\n")
     } else if b == 13 {
       sb.write_string("\\r")
     } else if b == 9 {
       sb.write_string("\\t")
+    } else if b >= 0 && b < 32 {
+      sb.write_string("\\u00")
+      sb.write_string(hex_digit_char(b >> 4))
+      sb.write_string(hex_digit_char(b))
     } else {
       sb.write_string(s.slice(i, i + 1))
     }
@@ -133,7 +148,8 @@ pub fn schema_json(specs : Array[ParamSpec]) -> String {
   sb.to_string()
 }
 
-fn parse_i64_strict(s : String) -> Result[Int64, String] {
+/// Strict signed 64-bit integer parser with full overflow/underflow checks.
+pub fn parse_i64_strict(s : String) -> Result[Int64, String] {
   let t = s.trim()
   if t.length() == 0 {
     return Err("empty integer")
@@ -150,16 +166,27 @@ fn parse_i64_strict(s : String) -> Result[Int64, String] {
   if idx >= t.length() {
     return Err("invalid integer '" + s + "'")
   }
+  // Accumulate as negative value so Int64::MIN (-9223372036854775808) fits cleanly.
+  let limit = if neg { min_i64 } else { -max_i64 }
+  let mult_min = limit / 10L
   let mut acc = 0L
   while idx < t.length() {
     let b = t.code_unit_at(idx)
     if b < 48 || b > 57 {
       return Err("invalid integer '" + s + "'")
     }
-    acc = acc * 10L + (b - 48).to_int64()
+    let digit = (b - 48).to_int64()
+    if acc < mult_min {
+      return Err("integer overflow: '" + s + "'")
+    }
+    acc = acc * 10L
+    if acc < limit + digit {
+      return Err("integer overflow: '" + s + "'")
+    }
+    acc = acc - digit
     idx += 1
   }
-  Ok(if neg { -acc } else { acc })
+  Ok(if neg { acc } else { -acc })
 }
 
 fn parse_f64_strict(s : String) -> Result[Double, String] {
@@ -168,13 +195,19 @@ fn parse_f64_strict(s : String) -> Result[Double, String] {
     return Err("empty float")
   }
   match t.to_double() {
-    Some(v) => Ok(v)
+    Some(v) => {
+      if !is_finite(v) {
+        Err("float must be finite, got '" + s + "'")
+      } else {
+        Ok(v)
+      }
+    }
     None => Err("invalid float '" + s + "'")
   }
 }
 
 /// Parse a `TimeMsParam` string: supports relative offsets (`+350ms`, `-120ms`) relative to `default_ms`,
-/// absolute values (`1200ms`), or bare integer ms (`1200`).
+/// absolute values (`1200ms`), or bare integer ms (`1200`). Checks for signed Int64 overflow.
 pub fn parse_time_ms_value(raw : String, default_ms : Int64) -> Result[Int64, String] {
   let t = raw.trim()
   if t.length() == 0 {
@@ -187,18 +220,21 @@ pub fn parse_time_ms_value(raw : String, default_ms : Int64) -> Result[Int64, St
     t
   }
   let delta = parse_i64_strict(body)?
-  if is_rel {
-    Ok(default_ms + delta)
+  let result = if is_rel {
+    checked_add_i64(default_ms, delta)?
   } else {
-    Ok(delta)
+    delta
   }
+  // Ensure ns conversion also cannot overflow Int64.
+  let _ = checked_ns_of_ms_i64(result)?
+  Ok(result)
 }
 
 fn validate_spec_value(spec : ParamSpec, raw : String) -> Result[ParamValue, String] {
   match spec.kind {
     FloatParam(_, lo, hi) => {
       let v = parse_f64_strict(raw)?
-      if v != v || v < lo || v > hi {
+      if !is_finite(v) || v < lo || v > hi {
         Err("param '" + spec.key + "' value \{v} out of range [\{lo}, \{hi}]")
       } else {
         Ok(ParamValue::FloatVal(v))
@@ -251,15 +287,45 @@ fn validate_spec_value(spec : ParamSpec, raw : String) -> Result[ParamValue, Str
 
 fn default_value_for(spec : ParamSpec) -> Result[ParamValue, String] {
   match spec.kind {
-    FloatParam(def, _, _) => Ok(ParamValue::FloatVal(def))
-    IntParam(def, _, _) => Ok(ParamValue::IntVal(def))
-    TimeMsParam(def, _, _) => Ok(ParamValue::TimeMsVal(def))
-    ChoiceParam(def, _) => Ok(ParamValue::ChoiceVal(def))
+    FloatParam(def, lo, hi) => {
+      if !is_finite(def) || !is_finite(lo) || !is_finite(hi) || lo > hi || def < lo || def > hi {
+        return Err("param '" + spec.key + "' default \{def} invalid for range [\{lo}, \{hi}]")
+      }
+      Ok(ParamValue::FloatVal(def))
+    }
+    IntParam(def, lo, hi) => {
+      if lo > hi || def < lo || def > hi {
+        return Err("param '" + spec.key + "' default \{def} invalid for range [\{lo}, \{hi}]")
+      }
+      Ok(ParamValue::IntVal(def))
+    }
+    TimeMsParam(def, lo, hi) => {
+      if lo > hi || def < lo || def > hi {
+        return Err("param '" + spec.key + "' default \{def}ms invalid for range [\{lo}ms, \{hi}ms]")
+      }
+      let _ = checked_ns_of_ms_i64(def)?
+      Ok(ParamValue::TimeMsVal(def))
+    }
+    ChoiceParam(def, choices) => {
+      let mut found = false
+      for c in choices {
+        if c == def { found = true; break }
+      }
+      if !found {
+        return Err("param '" + spec.key + "' default choice '" + def + "' not in choices")
+      }
+      Ok(ParamValue::ChoiceVal(def))
+    }
     ColorParam(def) => {
       let rgba = parse_hex_rgba(def)?
       Ok(ParamValue::ColorVal(rgba, hex_of_rgba(rgba)))
     }
-    StringParam(def, _) => Ok(ParamValue::StringVal(def))
+    StringParam(def, max_len) => {
+      if max_len < 0 || def.length() > max_len {
+        return Err("param '" + spec.key + "' default string exceeds max_len \{max_len}")
+      }
+      Ok(ParamValue::StringVal(def))
+    }
   }
 }
 
@@ -283,17 +349,22 @@ fn json_value_to_raw(v : json::JsonValue) -> Result[String, String] {
 }
 
 /// Resolve defaults + optional JSON object string + `--set k=v` pairs strictly.
-/// Unknown keys, malformed values, and out-of-range values return `Err`.
+/// Set `json_provided=true` when the caller explicitly passed `--params-json` so an empty
+/// file is rejected instead of silently ignored.
 pub fn resolve_params(
   specs : Array[ParamSpec],
   overrides : Array[(String, String)],
   json_text : String = "",
+  json_provided : Bool = false,
 ) -> Result[ParamValues, String] {
   let entries : Array[ParamEntry] = []
   for sp in specs {
-    entries.push(ParamEntry::{ key: sp.key, value: default_value_for(sp)? })
+    entries.push(ParamEntry::{ key: sp.key, value: default_value_for(sp)?, overridden: false })
   }
   let trimmed = json_text.trim()
+  if json_provided && trimmed.length() == 0 {
+    return Err("params JSON file is empty")
+  }
   if trimmed.length() > 0 {
     let parsed = match json::parse(trimmed) {
       Ok(j) => j
@@ -309,7 +380,7 @@ pub fn resolve_params(
             None => return Err("unknown param key '" + k + "' in JSON")
           }
           let raw = json_value_to_raw(jv)?
-          entries[idx] = ParamEntry::{ key: k, value: validate_spec_value(specs[idx], raw)? }
+          entries[idx] = ParamEntry::{ key: k, value: validate_spec_value(specs[idx], raw)?, overridden: true }
         }
       }
       _ => return Err("params JSON must be a top-level object")
@@ -321,7 +392,7 @@ pub fn resolve_params(
       Some(i) => i
       None => return Err("unknown param key '" + k + "'")
     }
-    entries[idx] = ParamEntry::{ key: k, value: validate_spec_value(specs[idx], raw)? }
+    entries[idx] = ParamEntry::{ key: k, value: validate_spec_value(specs[idx], raw)?, overridden: true }
   }
   Ok(ParamValues::{ entries })
 }
@@ -340,6 +411,16 @@ pub fn parse_kv_override(arg : String) -> Result[(String, String), String] {
       Ok((key, raw_v))
     }
   }
+}
+
+/// True when `key` was explicitly supplied via `--set` or `--params-json`.
+pub fn ParamValues::is_overridden(self : ParamValues, key : String) -> Bool {
+  for e in self.entries {
+    if e.key == key {
+      return e.overridden
+    }
+  }
+  false
 }
 
 pub fn ParamValues::get_float(self : ParamValues, key : String, fallback : Double = 0.0) -> Double {

@@ -1,11 +1,55 @@
-// Exact integer-nanosecond timeline clock (zero floating-point drift).
+// Exact integer-nanosecond timeline clock (zero floating-point drift, overflow-safe).
 
 pub let ns_per_us : Int64 = 1000L
 pub let ns_per_ms : Int64 = 1000000L
 pub let ns_per_sec : Int64 = 1000000000L
+pub let max_i64 : Int64 = 9223372036854775807L
+pub let min_i64 : Int64 = -9223372036854775807L - 1L
+
+/// True when `x` is neither NaN nor infinite.
+pub fn is_finite(x : Double) -> Bool {
+  if x != x {
+    return false
+  }
+  let inf = 1.0 / 0.0
+  x != inf && x != -inf
+}
+
+/// Checked Int64 addition returning `Err` on signed overflow.
+pub fn checked_add_i64(a : Int64, b : Int64) -> Result[Int64, String] {
+  if b > 0L && a > max_i64 - b {
+    Err("Int64 overflow in addition")
+  } else if b < 0L && a < min_i64 - b {
+    Err("Int64 underflow in addition")
+  } else {
+    Ok(a + b)
+  }
+}
+
+/// Checked Int64 multiplication returning `Err` on signed overflow.
+pub fn checked_mul_i64(a : Int64, b : Int64) -> Result[Int64, String] {
+  if a == 0L || b == 0L {
+    return Ok(0L)
+  }
+  if a > 0L {
+    if b > 0L {
+      if a > max_i64 / b { return Err("Int64 overflow in multiplication") }
+    } else if b < min_i64 / a {
+      return Err("Int64 underflow in multiplication")
+    }
+  } else if b > 0L {
+    if a < min_i64 / b { return Err("Int64 underflow in multiplication") }
+  } else if a != 0L && b < max_i64 / a {
+    return Err("Int64 overflow in multiplication")
+  }
+  Ok(a * b)
+}
 
 /// Convert milliseconds (floating-point) to rounded integer nanoseconds.
 pub fn ns_of_ms(ms : Double) -> Int64 {
+  if !is_finite(ms) {
+    panic("ns_of_ms: value must be finite")
+  }
   let scaled = ms * 1000000.0
   if scaled >= 0.0 {
     (scaled + 0.5).to_int64()
@@ -14,13 +58,24 @@ pub fn ns_of_ms(ms : Double) -> Int64 {
   }
 }
 
-/// Convert integer milliseconds to nanoseconds.
+/// Convert integer milliseconds to nanoseconds (panics on overflow).
 pub fn ns_of_ms_i64(ms : Int64) -> Int64 {
-  ms * ns_per_ms
+  match checked_mul_i64(ms, ns_per_ms) {
+    Ok(v) => v
+    Err(e) => panic("ns_of_ms_i64: " + e)
+  }
+}
+
+/// Checked conversion of integer milliseconds to nanoseconds.
+pub fn checked_ns_of_ms_i64(ms : Int64) -> Result[Int64, String] {
+  checked_mul_i64(ms, ns_per_ms)
 }
 
 /// Convert seconds (floating-point) to rounded integer nanoseconds.
 pub fn ns_of_sec(sec : Double) -> Int64 {
+  if !is_finite(sec) {
+    panic("ns_of_sec: value must be finite")
+  }
   let scaled = sec * 1000000000.0
   if scaled >= 0.0 {
     (scaled + 0.5).to_int64()
@@ -48,8 +103,44 @@ pub fn time_us_of_ns(t_ns : Int64) -> Int64 {
   }
 }
 
+// Compute floor((a * b) / d) and remainder without overflowing Int64 when `a * b` exceeds 2^63-1.
+// Assumes a >= 0, b > 0, d > 0 and final quotient fits in Int64.
+fn mul_div_rem_pos(a : Int64, b : Int64, d : Int64) -> (Int64, Int64) {
+  let aq = a / d
+  let ar = a % d
+  let bq = b / d
+  let br = b % d
+  let mut q_acc = aq * b + ar * bq
+  let mut r_acc = 0L
+  let mut cur_q = 0L
+  let mut cur_r = ar
+  let mut k = br
+  while k > 0L {
+    if (k & 1L) != 0L {
+      q_acc = q_acc + cur_q
+      if r_acc >= d - cur_r {
+        q_acc = q_acc + 1L
+        r_acc = r_acc - (d - cur_r)
+      } else {
+        r_acc = r_acc + cur_r
+      }
+    }
+    k = k >> 1
+    if k > 0L {
+      cur_q = cur_q + cur_q
+      if cur_r >= d - cur_r {
+        cur_q = cur_q + 1L
+        cur_r = cur_r - (d - cur_r)
+      } else {
+        cur_r = cur_r + cur_r
+      }
+    }
+  }
+  (q_acc, r_acc)
+}
+
 /// Compute exact rounded presentation timestamp in nanoseconds for `frame` at `fps_num / fps_den`.
-/// Uses pure integer arithmetic: splits quotient/remainder to prevent Int64 overflow for long durations.
+/// Uses overflow-safe integer arithmetic so `frame_time_ns` stays exact even for very long timelines.
 pub fn frame_time_ns(frame : Int, fps_num : Int, fps_den : Int) -> Int64 {
   if fps_num <= 0 || fps_den <= 0 {
     panic("frame_time_ns: fps_num and fps_den must be positive")
@@ -62,46 +153,17 @@ pub fn frame_time_ns(frame : Int, fps_num : Int, fps_den : Int) -> Int64 {
   let den = fps_den.to_int64()
   let neg = f < 0L
   let af = if neg { -f } else { f }
-  let q0 = (af * den) / num
-  let r0 = (af * den) % num
-  let frac = if num <= 9000000000L {
-    (r0 * ns_per_sec + num / 2L) / num
-  } else {
-    let hi = (r0 * 1000000L) / num
-    let rem = (r0 * 1000000L) % num
-    hi * 1000L + (rem * 1000L + num / 2L) / num
-  }
-  let abs_ns = q0 * ns_per_sec + frac
+  let (q0, r0) = mul_div_rem_pos(af, den, num)
+  let (frac_q, frac_r) = mul_div_rem_pos(r0, ns_per_sec, num)
+  let half_up = if frac_r >= (num + 1L) / 2L { 1L } else { 0L }
+  let abs_ns = q0 * ns_per_sec + frac_q + half_up
   if neg { -abs_ns } else { abs_ns }
 }
 
-/// Exact count of frames whose start timestamp lies strictly inside `[0, duration_ns)`.
-pub fn total_frames(duration_ns : Int64, fps_num : Int, fps_den : Int) -> Int {
-  if fps_num <= 0 || fps_den <= 0 {
-    panic("total_frames: fps_num and fps_den must be positive")
-  }
-  if duration_ns <= 0L {
-    return 0
-  }
-  let num = fps_num.to_int64()
-  let den = fps_den.to_int64()
-  let sec = duration_ns / ns_per_sec
-  let rem_ns = duration_ns % ns_per_sec
-  let denom = den * ns_per_sec
-  let whole = (sec * num) / den
-  let rem_sec = (sec * num) % den
-  let total_rem = rem_sec * ns_per_sec + rem_ns * num
-  let extra = total_rem / denom
-  let exact_div_rem = total_rem % denom
-  let n = whole + extra
-  if exact_div_rem == 0L {
-    n.to_int()
-  } else {
-    (n + 1L).to_int()
-  }
-}
-
-/// Return the nearest frame index at or before `t_ns`.
+/// Return the frame index `f >= 0` whose rounded start timestamp satisfies
+/// `frame_time_ns(f) <= t_ns < frame_time_ns(f + 1)`.
+/// Guarantees exact roundtrip `frame_index_at(frame_time_ns(f)) == f` for all frame rates
+/// including 60fps remainders and NTSC 30000/1001.
 pub fn frame_index_at(t_ns : Int64, fps_num : Int, fps_den : Int) -> Int {
   if fps_num <= 0 || fps_den <= 0 {
     panic("frame_index_at: fps_num and fps_den must be positive")
@@ -111,12 +173,32 @@ pub fn frame_index_at(t_ns : Int64, fps_num : Int, fps_den : Int) -> Int {
   }
   let num = fps_num.to_int64()
   let den = fps_den.to_int64()
-  let sec = t_ns / ns_per_sec
-  let rem_ns = t_ns % ns_per_sec
-  let whole = (sec * num) / den
-  let rem_sec = (sec * num) % den
-  let extra = (rem_sec * ns_per_sec + rem_ns * num) / (den * ns_per_sec)
-  (whole + extra).to_int()
+  // floor((t_ns * num) / den) / 1e9 without overflowing Int64
+  let (scaled, _rem) = mul_div_rem_pos(t_ns, num, den)
+  let mut est = (scaled / ns_per_sec).to_int()
+  if est < 0 {
+    est = 0
+  }
+  while est > 0 && frame_time_ns(est, fps_num, fps_den) > t_ns {
+    est = est - 1
+  }
+  while frame_time_ns(est + 1, fps_num, fps_den) <= t_ns {
+    est = est + 1
+  }
+  est
+}
+
+/// Exact count of frames `f >= 0` whose rounded start timestamp `frame_time_ns(f)`
+/// lies strictly inside `[0, duration_ns)`.
+pub fn total_frames(duration_ns : Int64, fps_num : Int, fps_den : Int) -> Int {
+  if fps_num <= 0 || fps_den <= 0 {
+    panic("total_frames: fps_num and fps_den must be positive")
+  }
+  if duration_ns <= 0L {
+    return 0
+  }
+  let last_inside = frame_index_at(duration_ns - 1L, fps_num, fps_den)
+  last_inside + 1
 }
 
 /// Clamp `t_ns` into `[lo_ns, hi_ns]`.

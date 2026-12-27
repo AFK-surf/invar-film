@@ -10,12 +10,14 @@ import "view"
 
 let bpm : Double = 120.0
 let duration_sec : Double = 6.0
+let confirm_ms : Int64 = 4800L
+let hold_start_ms : Int64 = 5600L
 let pi : Double = 3.14159265358979323846
 
 pub fn param_specs() -> Array[film_core::ParamSpec] {
   [
     film_core::color_param("accent", "Primary accent color", "#E85D2A"),
-    film_core::float_param("zoom", "Hero deck zoom multiplier", 1.0, 0.85, 1.35),
+    film_core::float_param("zoom", "Hero deck zoom multiplier", 1.0, 0.85, 1.18),
     film_core::time_ms_param("hit_ms", "Primary relay fire cue (supports +350ms/-120ms)", 1500L, 600L, 4500L),
     film_core::string_param("title", "Headline title", "RELAY PULSE", 40),
   ]
@@ -70,14 +72,14 @@ fn beat_energy(t_ns : Int64, grid : film_core::BeatGrid) -> Double {
   (-sec * 7.5).exp()
 }
 
-fn stage_label(t_ns : Int64, hit_ns : Int64) -> (String, String) {
+fn stage_label(t_ns : Int64, hit_ns : Int64, lock_ns : Int64) -> (String, String) {
   if t_ns < film_core::ns_of_ms(500.0) {
     ("SYNC", "PHASE 01 · CLOCK LOCK")
   } else if t_ns < hit_ns {
     ("ARM", "PHASE 02 · CAPACITOR CHARGE")
   } else if t_ns < hit_ns + film_core::ns_of_ms(1200.0) {
     ("FIRE", "PHASE 03 · RELAY DISCHARGE")
-  } else if t_ns < film_core::ns_of_ms(4800.0) {
+  } else if t_ns < lock_ns {
     ("HOLD", "PHASE 04 · SIGNAL STABILIZE")
   } else {
     ("LOCK", "PHASE 05 · MASTER COMPLETE")
@@ -172,7 +174,7 @@ pub fn build_audio(params : film_core::ParamValues) -> film_audio::AudioBuffer {
   }
   triggers.mix_at(hit_ns, film_audio::soft_thud(base_hz=68.0), 0.72)
   triggers.mix_at(hit_ns + film_core::ns_of_ms(40.0), film_audio::chime_confirm(), 0.34)
-  triggers.mix_at(film_core::ns_of_ms(4800.0), film_audio::chime_confirm(), 0.22)
+  triggers.mix_at(film_core::ns_of_ms_i64(confirm_ms), film_audio::chime_confirm(), 0.22)
 
   // Sidechain-duck the riser bed under the hit triggers, then sum both buses.
   let ducked_bed = film_audio::duck_under(bed, triggers, threshold_db=-24.0, duck_db=-9.0, attack_ms=8.0, release_ms=180.0)
@@ -221,7 +223,7 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
   let enter = film_core::spring_smooth().sample_ns(t_ns)
   let card_scale = zoom * (0.94 + 0.06 * enter + 0.018 * energy + 0.032 * hit_flash)
 
-  let (phase_short, phase_long) = stage_label(t_ns, hit_ns)
+  let (phase_short, phase_long) = stage_label(t_ns, hit_ns, film_core::ns_of_ms_i64(confirm_ms))
 
   // Stage canvas with rich charcoal linear gradient
   let _ = root.w(960.0).h(540.0).bg(0x0B0E14FFL).gradient(
@@ -272,7 +274,7 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
       let _ = right.box(fn(t2) { let _ = t2.label("60 FPS · 1920×1080", size=11.0, color=0x94A3B8FFL, weight=500) })
       let _ = right.box(fn(pill) {
         let _ = pill.pad_xy(8.0, 3.0).r(999.0).bg(0xFFFFFF12L).border(0xFFFFFF22L, 1.0)
-        let _ = pill.box(fn(lbl) { let _ = lbl.label("BS.1770-4  -16 LUFS", size=9.5, color=0xE2E8F0FFL, weight=600) })
+        let _ = pill.box(fn(lbl) { let _ = lbl.label("TARGET -16 LUFS", size=9.5, color=0xE2E8F0FFL, weight=600) })
       })
     })
   })
@@ -470,6 +472,8 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
 pub fn film_spec() -> film_host::FilmSpec {
   let dur_ns = film_core::ns_of_sec(duration_sec)
   let grid = film_core::BeatGrid::new(bpm)
+    .with_cue("confirm", film_core::ns_of_ms_i64(confirm_ms))
+    .with_cue("hold", film_core::ns_of_ms_i64(hold_start_ms))
   film_host::FilmSpec::{
     id: "relay_pulse",
     title: "Relay Pulse",
@@ -485,7 +489,7 @@ pub fn film_spec() -> film_host::FilmSpec {
     clear_b: 20.0 / 255.0,
     grid,
     cuts: [],
-    holds: [film_core::hold_window(film_core::ns_of_ms(5600.0), dur_ns, "end_hold")],
+    holds: [film_core::hold_window(film_core::ns_of_ms_i64(hold_start_ms), dur_ns, "end_hold")],
     param_specs: param_specs(),
     build: build_scene,
     install_fonts: None,

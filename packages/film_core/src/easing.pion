@@ -170,7 +170,8 @@ pub fn SpringSpec::sample(self : SpringSpec, t_sec : Double) -> Double {
     1.0 - env * (1.0 + w0 * t_sec)
   } else {
     let sq = (zeta * zeta - 1.0).sqrt()
-    let r1 = -w0 * (zeta - sq)
+    // Numerically stable slow root: -w0 * (zeta - sqrt(zeta^2 - 1)) = -w0 / (zeta + sqrt(zeta^2 - 1)).
+    let r1 = -w0 / (zeta + sq)
     let r2 = -w0 * (zeta + sq)
     let c2 = r1 / (r2 - r1)
     let c1 = -1.0 - c2

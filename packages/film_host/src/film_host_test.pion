@@ -1,6 +1,8 @@
 // Unit & Metal offscreen integration tests for film_host.
 
 import "film_core"
+import "film_encode"
+import "fs"
 import "view"
 
 test "hann weights normalize to 1.0" {
@@ -11,18 +13,21 @@ test "hann weights normalize to 1.0" {
   assert((sum - 1.0).abs() < 0.000001)
 }
 
-test "shutter blur skips across hard cuts and holds" {
+test "shutter blur skips across hard cuts and holds including interval overlap" {
   let period = film_core::frame_time_ns(1, 60, 1)
+  let dur = film_core::ns_of_sec(4.0)
   let cut_t = film_core::ns_of_sec(1.0)
   let cuts = [film_core::cut_window(cut_t, cut_t)]
   let holds = [film_core::hold_window(film_core::ns_of_sec(2.0), film_core::ns_of_sec(3.0))]
-  assert(!should_blur_frame(cut_t, period, 5, cuts, holds))
-  assert(!should_blur_frame(film_core::ns_of_sec(2.5), period, 5, cuts, holds))
-  assert(should_blur_frame(film_core::ns_of_sec(0.5), period, 5, cuts, holds))
-  assert(!should_blur_frame(film_core::ns_of_sec(0.5), period, 1, cuts, holds))
+  assert(!should_blur_frame(cut_t, period, 5, dur, cuts, holds))
+  // Center is just before hold start, but shutter interval [t_first, t_last] overlaps hold!
+  assert(!should_blur_frame(film_core::ns_of_sec(2.0) - 1000000L, period, 5, dur, cuts, holds))
+  assert(!should_blur_frame(film_core::ns_of_sec(2.5), period, 5, dur, cuts, holds))
+  assert(should_blur_frame(film_core::ns_of_sec(0.5), period, 5, dur, cuts, holds))
+  assert(!should_blur_frame(film_core::ns_of_sec(0.5), period, 1, dur, cuts, holds))
 }
 
-test "linear-light shutter blend avoids sRGB darkening" {
+test "linear-light shutter blend avoids sRGB darkening and premultiplies alpha" {
   let black = Bytes::new(4)
   black[0] = (0).to_byte(); black[1] = (0).to_byte(); black[2] = (0).to_byte(); black[3] = (255).to_byte()
   let white = Bytes::new(4)
@@ -31,15 +36,33 @@ test "linear-light shutter blend avoids sRGB darkening" {
   let r = blended[0].to_int() & 0xFF
   // Linear 0.5 -> sRGB ~188 (whereas buggy gamma-space average would be 128).
   assert(r >= 184 && r <= 192, "expected linear-light midpoint ~188, got " + r.to_string())
+
+  // Transparent red + opaque white must remain pure white (no red bleed).
+  let transp_red = Bytes::new(4)
+  transp_red[0] = (255).to_byte(); transp_red[1] = (0).to_byte(); transp_red[2] = (0).to_byte(); transp_red[3] = (0).to_byte()
+  let pm = blend_linear_rgba_frames([transp_red, white], [0.5, 0.5])
+  assert((pm[0].to_int() & 0xFF) >= 253)
+  assert((pm[1].to_int() & 0xFF) >= 253)
+  assert((pm[2].to_int() & 0xFF) >= 253)
+  let pa = pm[3].to_int() & 0xFF
+  assert(pa >= 126 && pa <= 130)
 }
 
-test "chunk slicing partitions frames without gaps or overlaps" {
+test "chunk slicing rejects empty chunks and speed timeline covers full duration" {
   let (s1, e1) = match chunk_frame_range(360, 1, 2) { Ok(v) => v, Err(e) => { assert(false, e); return } }
   let (s2, e2) = match chunk_frame_range(360, 2, 2) { Ok(v) => v, Err(e) => { assert(false, e); return } }
   assert(s1 == 0 && e1 == 180)
   assert(s2 == 180 && e2 == 360)
+  // N > total_frames would create empty chunks and must error.
+  assert(chunk_frame_range(3, 1, 4).is_err())
   let s_slow = sample_time_for_output_frame_ns(60, 60, 1, 0.25)
   assert(s_slow == film_core::ns_of_ms(250.0))
+  let dur = film_core::ns_of_sec(1.0)
+  let n_slow = speed_output_frame_count(dur, 60, 1, 0.25)
+  assert(n_slow == 240)
+  // Fast speed on very short clip never returns 0 frames.
+  let n_fast = speed_output_frame_count(film_core::ns_of_ms(10.0), 30, 1, 10.0)
+  assert(n_fast >= 1)
 }
 
 test "frame hash dedup detects identical and changed frames" {
@@ -52,7 +75,7 @@ test "frame hash dedup detects identical and changed frames" {
   assert(!frames_equal(a, c))
 }
 
-test "Metal offscreen FilmSpec capture renders crisp colored card" {
+test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : World) {
   if !gpu_backend_available() {
     return
   }
@@ -85,15 +108,44 @@ test "Metal offscreen FilmSpec capture renders crisp colored card" {
     Ok(p) => p
     Err(e) => { assert(false, e); return }
   }
+  // Explicit transparent readback must fail loudly until upstream straight-alpha lands.
+  assert(render_still_rgba(spec, 0L, empty_params, transparent=true).is_err())
+
   let rgba = match render_still_rgba(spec, 0L, empty_params) {
     Ok(b) => b
     Err(e) => { assert(false, e); return }
   }
   assert(rgba.length() == 160 * 90 * 4)
-  // Center pixel should be #2563EB
   let mid = (45 * 160 + 80) * 4
   let r = rgba[mid].to_int() & 0xFF
   let g = rgba[mid + 1].to_int() & 0xFF
   let b = rgba[mid + 2].to_int() & 0xFF
   assert(r >= 30 && r <= 46 && g >= 92 && g <= 108 && b >= 225, "unexpected center RGB: " + r.to_string() + "," + g.to_string() + "," + b.to_string())
+
+  // AppSpec runs purely through Tester::tree + film::run_drive_script + VideoWriter (no system ffmpeg).
+  let app = app_spec(
+    "smoke_app",
+    160.0,
+    90.0,
+    fn(root : view::View) {
+      let _ = root.w(160.0).h(90.0).bg(0x111827FFL)
+      let _ = root.box(fn(bx : view::View) {
+        let _ = bx.over_xy(30.0, 20.0).size(100.0, 50.0).bg(0x10B981FFL).r(8.0)
+      })
+    },
+    scale=1.0,
+    dark=true,
+    font_scale=1.1,
+  )
+  let out_mp4 = "film_host_app_smoke.mp4"
+  match run_app_film(w, app, "wait 100", out_mp4, fps=30, max_frames=30, profile=film_encode::EncodeProfile::Draft) {
+    Ok(rep) => {
+      assert(rep.frames_encoded > 0)
+      let _ = fs::remove_file(w, out_mp4)
+    }
+    Err(e) => {
+      let _ = fs::remove_file(w, out_mp4)
+      assert(false, e)
+    }
+  }
 }
