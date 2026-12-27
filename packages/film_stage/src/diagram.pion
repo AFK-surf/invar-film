@@ -49,7 +49,7 @@ pub fn connector_spec(
   dashed : Bool = false,
   progress : Double = 1.0,
   label : String = "",
-  label_bg : Int64 = 0x111827EEFFL,
+  label_bg : Int64 = 0x111827EEL,
   label_ink : Int64 = 0xF8FAFCFFL,
   label_border : Int64 = 0xFFFFFF28L,
 ) -> ConnectorSpec {
@@ -296,6 +296,9 @@ pub fn connector_svg(spec : ConnectorSpec, canvas_w : Double, canvas_h : Double)
   if !is_safe_color(spec.color_hex) {
     return Err("connector color_hex is not a valid safe CSS color")
   }
+  if !film_core::is_finite(spec.progress) {
+    return Err("connector progress must be finite")
+  }
   let p = clamp01(spec.progress)
   let sw = spec.stroke_width
   let head_sz = if sw * 3.8 > 6.5 { sw * 3.8 } else { 6.5 }
@@ -514,12 +517,21 @@ pub fn spotlight_mask_svg(
   if !film_core::is_finite(canvas_w) || !film_core::is_finite(canvas_h) || canvas_w <= 0.0 || canvas_h <= 0.0 {
     return Err("spotlight canvas dimensions must be positive and finite")
   }
+  if !film_core::is_finite(x) || !film_core::is_finite(y) {
+    return Err("spotlight cutout origin must be finite")
+  }
   if !film_core::is_finite(w) || !film_core::is_finite(h) || w < 0.0 || h < 0.0 {
     return Err("spotlight cutout width and height must be non-negative and finite")
   }
+  if !film_core::is_finite(corner_r) || corner_r < 0.0 {
+    return Err("spotlight corner_r must be non-negative and finite")
+  }
+  if !film_core::is_finite(dim_opacity) {
+    return Err("spotlight dim_opacity must be finite")
+  }
   let op = clamp01(dim_opacity)
   let r_max = (if w < h { w } else { h }) * 0.5
-  let r = if corner_r < 0.0 { 0.0 } else if corner_r > r_max { r_max } else { corner_r }
+  let r = if corner_r > r_max { r_max } else { corner_r }
   let safe_b = if is_safe_color(border_hex) { border_hex } else { "#60A5FA" }
   let d = "M 0 0 H " + fmt2(canvas_w) + " V " + fmt2(canvas_h) + " H 0 Z " +
     "M " + fmt2(x + r) + " " + fmt2(y) +

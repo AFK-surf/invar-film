@@ -600,6 +600,73 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
     let _ = fs::remove_file(w, p_vid)
   }
 
+  // P1-1 regression: reject directory targets before writing any output, preserve existing MP4 & PNG bytes,
+  // and leave zero temp directories or files behind.
+  let p1_dir = dir + "/p1_dir_guard"
+  match fs::create_dir(w, p1_dir) {
+    Ok(true) => ()
+    _ => { let _ = fs::remove_dir(w, dir); assert(false, "failed to create p1_dir_guard"); return }
+  }
+  let p1_mp4 = p1_dir + "/demo.mp4"
+  let p1_png = p1_dir + "/last.png"
+  let p1_copied_dir = p1_dir + "/copied_is_dir"
+  match fs::create_dir(w, p1_copied_dir) {
+    Ok(true) => ()
+    _ => { assert(false, "failed to create copied_is_dir"); return }
+  }
+  let p1_app_ok = app_spec(
+    "p1_atomic_app",
+    160.0,
+    90.0,
+    fn(root : view::View) {
+      let _ = root.w(160.0).h(90.0).bg(0x2563EBFFL)
+    },
+    scale=1.0,
+    dark=true,
+    last_png=p1_png,
+  )
+  match run_app_film(w, p1_app_ok, "wait 60", p1_mp4, fps=30, max_frames=20, profile=film_encode::EncodeProfile::Draft) {
+    Ok(_) => ()
+    Err(e) => { assert(false, "seed p1_app_ok failed: " + e); return }
+  }
+  let orig_mp4 = match fs::read_file(w, p1_mp4) {
+    Ok(b) => b
+    Err(_) => { assert(false, "failed to read seed p1_mp4"); return }
+  }
+  let orig_png = match fs::read_file(w, p1_png) {
+    Ok(b) => b
+    Err(_) => { assert(false, "failed to read seed p1_png"); return }
+  }
+  assert(orig_mp4.length() > 0 && orig_png.length() > 0)
+  let p1_app_dir = AppSpec::{ ..p1_app_ok, copied: p1_copied_dir }
+  assert(
+    run_app_film(w, p1_app_dir, "wait 60", p1_mp4, fps=30, max_frames=20, profile=film_encode::EncodeProfile::Draft).is_err(),
+    "expected run_app_film to reject directory copied target",
+  )
+  assert(
+    run_app_stills(w, p1_app_dir, "wait 60", [0], p1_png, fps=30, max_frames=20, profile=film_encode::EncodeProfile::Png).is_err(),
+    "expected run_app_stills to reject directory copied target",
+  )
+  let after_mp4 = match fs::read_file(w, p1_mp4) {
+    Ok(b) => b
+    Err(_) => { assert(false, "p1_mp4 disappeared"); return }
+  }
+  let after_png = match fs::read_file(w, p1_png) {
+    Ok(b) => b
+    Err(_) => { assert(false, "p1_png disappeared"); return }
+  }
+  assert(after_mp4 == orig_mp4, "existing MP4 bytes changed when copied target was a directory!")
+  assert(after_png == orig_png, "existing PNG bytes changed when copied target was a directory!")
+  let entries = match fs::read_dir_names_unsorted(w, p1_dir) {
+    Ok(ns) => ns
+    Err(_) => { assert(false, "failed to list p1_dir_guard"); return }
+  }
+  assert(entries.length() == 3, "expected exactly 3 entries in p1_dir_guard (no leaked temps), got " + entries.length().to_string())
+  let _ = fs::remove_file(w, p1_mp4)
+  let _ = fs::remove_file(w, p1_png)
+  let _ = fs::remove_dir(w, p1_copied_dir)
+  let _ = fs::remove_dir(w, p1_dir)
+
   let _ = fs::remove_file(w, dir + "/stills_rev_f0.png")
   let _ = fs::remove_file(w, dir + "/stills_rev_f6.png")
   let _ = fs::remove_file(w, dir + "/stills_fwd_f0.png")

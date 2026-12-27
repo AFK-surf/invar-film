@@ -35,7 +35,20 @@ pub struct CameraState {
   pub rotation_deg : Double
 }
 
+fn checked_sub_i64(a : Int64, b : Int64) -> Result[Int64, String] {
+  if b < 0L && a > film_core::max_i64 + b {
+    Err("Int64 overflow in subtraction")
+  } else if b > 0L && a < film_core::min_i64 + b {
+    Err("Int64 underflow in subtraction")
+  } else {
+    Ok(a - b)
+  }
+}
+
 fn validate_keyframe(kf : CameraKeyframe) -> Result[Unit, String] {
+  if kf.at_ns < 0L {
+    return Err("camera keyframe at_ns must be non-negative")
+  }
   if !film_core::is_finite(kf.focus_x) || !film_core::is_finite(kf.focus_y) {
     return Err("camera keyframe focus coordinates must be finite")
   }
@@ -76,6 +89,9 @@ fn sort_keyframes(src : Array[CameraKeyframe]) -> Array[CameraKeyframe] {
 /// Pure stateless causal spring evaluation of camera keyframes at timestamp `t_ns`.
 /// Interpolates zoom in log-space so dolly pushes stay perceptually linear and strictly positive.
 pub fn try_evaluate_camera(t_ns : Int64, keyframes : Array[CameraKeyframe]) -> Result[CameraState, String] {
+  if t_ns < 0L {
+    return Err("camera evaluation timestamp must be non-negative")
+  }
   if keyframes.length() == 0 {
     return Err("evaluate_camera requires at least one keyframe")
   }
@@ -94,7 +110,7 @@ pub fn try_evaluate_camera(t_ns : Int64, keyframes : Array[CameraKeyframe]) -> R
     let prev = sorted[i - 1]
     let cur = sorted[i]
     if t_ns > cur.at_ns {
-      let dt_ns = t_ns - cur.at_ns
+      let dt_ns = checked_sub_i64(t_ns, cur.at_ns)?
       let p = cur.spring.sample_ns(dt_ns)
       fx = fx + (cur.focus_x - prev.focus_x) * p
       fy = fy + (cur.focus_y - prev.focus_y) * p
@@ -135,14 +151,20 @@ pub fn recommended_render_scale(
   if !film_core::is_finite(width) || !film_core::is_finite(height) || width <= 0.0 || height <= 0.0 {
     return Err("stage width and height must be finite and > 0")
   }
-  // Check base dimensions fit memory and Int32 limits first
+  // Check rounded base pixel dimensions fit memory and Int32 limits first
   let base_pw_d = width * base_scale + 0.5
   let base_ph_d = height * base_scale + 0.5
   if !film_core::is_finite(base_pw_d) || !film_core::is_finite(base_ph_d) ||
-     base_pw_d < 1.0 || base_ph_d < 1.0 || base_pw_d > max_render_side || base_ph_d > max_render_side {
+     base_pw_d < 1.0 || base_ph_d < 1.0 ||
+     base_pw_d >= max_render_side + 1.0 || base_ph_d >= max_render_side + 1.0 {
     return Err("base pixel dimensions exceed safe render side limit (16384 px)")
   }
-  let base_px = film_core::checked_mul_i64(base_pw_d.to_int64(), base_ph_d.to_int64())?
+  let base_pw = base_pw_d.to_int64()
+  let base_ph = base_ph_d.to_int64()
+  if base_pw < 1L || base_ph < 1L || base_pw.to_double() > max_render_side || base_ph.to_double() > max_render_side {
+    return Err("base pixel dimensions exceed safe render side limit (16384 px)")
+  }
+  let base_px = film_core::checked_mul_i64(base_pw, base_ph)?
   let base_bytes = film_core::checked_mul_i64(base_px, 4L)?
   if base_bytes > max_render_bytes || base_bytes > 2147483647L {
     return Err("base frame buffer exceeds 256 MiB safety limit")
@@ -193,7 +215,13 @@ pub fn camera_viewport_rect(
   }
   let vw = stage_w / state.zoom
   let vh = stage_h / state.zoom
-  Ok((state.focus_x - vw * 0.5, state.focus_y - vh * 0.5, vw, vh))
+  let left = state.focus_x - vw * 0.5
+  let top = state.focus_y - vh * 0.5
+  if !film_core::is_finite(vw) || !film_core::is_finite(vh) ||
+     !film_core::is_finite(left) || !film_core::is_finite(top) {
+    return Err("camera viewport dimensions overflowed for zoom")
+  }
+  Ok((left, top, vw, vh))
 }
 
 /// Apply camera zoom, focus offset, and rotation (converted degrees -> radians) to a clipped viewport container.

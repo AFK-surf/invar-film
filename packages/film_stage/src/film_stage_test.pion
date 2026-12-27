@@ -65,6 +65,13 @@ test "recommended_render_scale boosts close-ups and enforces 256 MiB cap" {
   assert(recommended_render_scale(1.0, 2.0, nan, 450.0).is_err())
   assert(recommended_render_scale(inf, 2.0, 800.0, 450.0).is_err())
   assert(recommended_render_scale(20.0, 1.0, 1920.0, 1080.0).is_err())
+
+  // Rounded base dimension at exact 16384x1 @ 1.0 must succeed
+  let s_edge = match recommended_render_scale(1.0, 1.0, 16384.0, 1.0) {
+    Ok(v) => v
+    Err(e) => { assert(false, "16384x1 @1 should succeed, got: " + e); return }
+  }
+  assert((s_edge - 1.0).abs() < 1.0e-6)
 }
 
 test "CameraRig causal spring evaluation is deterministic and validates inputs" {
@@ -116,6 +123,11 @@ test "CameraRig causal spring evaluation is deterministic and validates inputs" 
   assert(try_evaluate_camera(0L, [camera_keyframe(0L, nan, 0.0, zoom=1.0)]).is_err())
   assert(try_evaluate_camera(0L, [camera_keyframe(0L, 0.0, 0.0, zoom=0.0)]).is_err())
   assert(try_evaluate_camera(0L, [camera_keyframe(0L, 0.0, 0.0, zoom=-2.0)]).is_err())
+  // Negative time / negative keyframe and tiny zoom viewport overflow checks
+  assert(try_evaluate_camera(-1L, kfs).is_err())
+  assert(try_evaluate_camera(0L, [camera_keyframe(-5L, 0.0, 0.0, zoom=1.0)]).is_err())
+  assert(try_evaluate_camera(film_core::max_i64, kfs).is_ok())
+  assert(camera_viewport_rect(CameraState::{ focus_x: 0.0, focus_y: 0.0, zoom: 1.0e-308, rotation_deg: 0.0 }, 800.0, 450.0).is_err())
 }
 
 test "diagram connectors and spotlight masks emit valid SVG and reject bad input" {
@@ -151,6 +163,10 @@ test "diagram connectors and spotlight masks emit valid SVG and reject bad input
   assert(connector_svg(connector_spec(0.0, 0.0, 10.0, 10.0, color_hex="url(#x)"), 200.0, 100.0).is_err())
   assert(connector_svg(connector_spec(0.0, 0.0, 10.0, 10.0, stroke_width=0.0), 200.0, 100.0).is_err())
   assert(connector_svg(straight, 0.0, 100.0).is_err())
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  assert(connector_svg(connector_spec(0.0, 0.0, 10.0, 10.0, progress=nan), 200.0, 100.0).is_err())
+  assert(connector_svg(connector_spec(0.0, 0.0, 10.0, 10.0, progress=inf), 200.0, 100.0).is_err())
 
   let sp_xml = match spotlight_mask_svg(800.0, 450.0, 100.0, 80.0, 220.0, 140.0, corner_r=12.0, dim_opacity=0.45) {
     Ok(s) => s
@@ -158,6 +174,9 @@ test "diagram connectors and spotlight masks emit valid SVG and reject bad input
   }
   assert(sp_xml.contains("evenodd") && svg::SvgDoc::parse(sp_xml.to_bytes()).is_some())
   assert(spotlight_mask_svg(800.0, 450.0, 0.0, 0.0, -5.0, 10.0).is_err())
+  assert(spotlight_mask_svg(800.0, 450.0, nan, 0.0, 10.0, 10.0).is_err())
+  assert(spotlight_mask_svg(800.0, 450.0, 0.0, 0.0, 10.0, 10.0, corner_r=-1.0).is_err())
+  assert(spotlight_mask_svg(800.0, 450.0, 0.0, 0.0, 10.0, 10.0, dim_opacity=nan).is_err())
 }
 
 test "mermaid, texmath, highlight, and qrcode parse cleanly and fail on invalid input" {
@@ -263,6 +282,165 @@ test "VideoPlate extracts matching pixels in memory and rejects bad inputs" (w :
 
   let _ = fs::remove_file(w, mp4)
   let _ = fs::remove_dir(w, dir)
+}
+
+test "VideoPlate isolates concurrent plates at same timestamp and forgets previous keys" (w : World) {
+  let dir = match film_encode::make_temp_dir(w, "film-stage-plate-iso") {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
+  let mp4_blue = dir + "/blue.mp4"
+  let mp4_red = dir + "/red.mp4"
+  let pw = 80
+  let ph = 80
+  let write_solid = fn(path : String, r : Int, g : Int, b : Int) -> Result[Unit, String] {
+    let wr = film_encode::open_video_writer(path, pw, ph, 30, 1, film_encode::EncodeProfile::Draft, 0)?
+    let buf = Bytes::new(pw * ph * 4)
+    let mut i = 0
+    while i < buf.length() {
+      buf[i] = r.to_byte()
+      buf[i + 1] = g.to_byte()
+      buf[i + 2] = b.to_byte()
+      buf[i + 3] = (255).to_byte()
+      i = i + 4
+    }
+    for _ in 0..<15 {
+      match wr.write_frame(buf) {
+        Ok(()) => ()
+        Err(e) => { wr.close(); return Err(e) }
+      }
+    }
+    wr.finish()
+  }
+  match write_solid(mp4_blue, 24, 112, 232) {
+    Ok(()) => ()
+    Err(e) => { let _ = fs::remove_file(w, mp4_blue); let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  match write_solid(mp4_red, 232, 40, 48) {
+    Ok(()) => ()
+    Err(e) => { let _ = fs::remove_file(w, mp4_blue); let _ = fs::remove_file(w, mp4_red); let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  let plate_blue = match VideoPlate::open(mp4_blue, key_prefix="shared") {
+    Ok(p) => p
+    Err(e) => { assert(false, e); return }
+  }
+  let plate_red = match VideoPlate::open(mp4_red, key_prefix="shared") {
+    Ok(p) => p
+    Err(e) => { assert(false, e); return }
+  }
+  let t0 = film_core::ns_of_ms(100.0)
+  let t1 = film_core::ns_of_ms(300.0)
+
+  // Always check key isolation and old-key eviction on both CPU & GPU
+  let cpu_view_ok = signals::ref_new(true)
+  let cpu_err = signals::ref_new("")
+  let b_key0 = signals::ref_new("")
+  let r_key0 = signals::ref_new("")
+  let b_key1 = signals::ref_new("")
+  let t_cpu = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.size(160.0, 80.0).as_row()
+    match plate_blue.view(root, t0, 80.0, 80.0) {
+      Ok(_) => { b_key0.v = plate_blue.active_key() }
+      Err(e) => { cpu_view_ok.v = false; cpu_err.v = e }
+    }
+    match plate_red.view(root, t0, 80.0, 80.0) {
+      Ok(_) => { r_key0.v = plate_red.active_key() }
+      Err(e) => { cpu_view_ok.v = false; cpu_err.v = e }
+    }
+  }, w=160.0, h=80.0, keep_glyph_atlas=true)
+  assert(cpu_view_ok.v, cpu_err.v)
+  assert(!b_key0.v.is_empty() && !r_key0.v.is_empty() && b_key0.v != r_key0.v, "same-timestamp plates must use distinct keys")
+  assert(ui::has_image(b_key0.v) && ui::has_image(r_key0.v), "both plate keys must stay registered")
+  // Swapping plate_blue to a new timestamp must forget b_key0 while preserving r_key0
+  let t_swap = ui::Tester::tree(fn(root : view::View) {
+    match plate_blue.view(root, t1, 80.0, 80.0) {
+      Ok(_) => { b_key1.v = plate_blue.active_key() }
+      Err(e) => { cpu_view_ok.v = false; cpu_err.v = e }
+    }
+  }, w=80.0, h=80.0, keep_glyph_atlas=true)
+  assert(cpu_view_ok.v, cpu_err.v)
+  assert(b_key1.v != b_key0.v)
+  assert(!ui::has_image(b_key0.v), "previous frame key must be forgotten on frame swap")
+  assert(ui::has_image(b_key1.v), "new frame key must be registered")
+  assert(ui::has_image(r_key0.v), "other plate key must remain registered")
+  t_swap.dispose(keep_glyph_atlas=true)
+  t_cpu.dispose(keep_glyph_atlas=true)
+
+  // On GPU backend, verify rendered pixels from both same-timestamp plates remain distinct (blue vs red)
+  if film_host::gpu_backend_available() {
+    let spec = film_host::FilmSpec::{
+      id: "plate_iso",
+      title: "Plate Isolation",
+      width: 160.0,
+      height: 80.0,
+      scale: 1.0,
+      fps_num: 30,
+      fps_den: 1,
+      duration_ns: film_core::ns_of_sec(1.0),
+      dark: true,
+      clear_r: 0.0,
+      clear_g: 0.0,
+      clear_b: 0.0,
+      grid: film_core::BeatGrid::new(120.0),
+      cuts: [],
+      holds: [],
+      param_specs: [],
+      build: fn(root : view::View, t_ns : Int64, _p : film_core::ParamValues) {
+        let _ = root.size(160.0, 80.0).as_row()
+        let _ = plate_blue.view(root, t_ns, 80.0, 80.0)
+        let _ = plate_red.view(root, t_ns, 80.0, 80.0)
+      },
+      install_fonts: None,
+      required_glyphs: "",
+      audio: None,
+    }
+    let empty_p = match film_core::resolve_params([], [], "") {
+      Ok(p) => p
+      Err(e) => { assert(false, e); return }
+    }
+    let rgba = match film_host::render_still_rgba(spec, t0, empty_p) {
+      Ok(b) => b
+      Err(e) => { assert(false, e); return }
+    }
+    let lp = (40 * 160 + 40) * 4
+    let rp = (40 * 160 + 120) * 4
+    assert((rgba[lp + 2].to_int() & 0xFF) > 200 && (rgba[lp].to_int() & 0xFF) < 60, "left plate should render blue")
+    assert((rgba[rp].to_int() & 0xFF) > 200 && (rgba[rp + 2].to_int() & 0xFF) < 80, "right plate should render red")
+  }
+
+  let final_b = plate_blue.active_key()
+  let final_r = plate_red.active_key()
+  plate_blue.release()
+  plate_red.release()
+  assert(!ui::has_image(final_b) && !ui::has_image(final_r), "release() must forget active plate image keys")
+
+  let _ = fs::remove_file(w, mp4_blue)
+  let _ = fs::remove_file(w, mp4_red)
+  let _ = fs::remove_dir(w, dir)
+}
+
+test "Scene3DSlot preserves empty error and assets reject unsafe colors and invalid card size" {
+  let empty_err_slot = Scene3DSlot::{
+    id: "empty_err",
+    width: 100.0,
+    height: 100.0,
+    mount: fn(_v : view::View, _t : Int64) -> Result[Unit, String] { Err("") },
+  }
+  let mut slot_failed = false
+  let mut tex_failed = false
+  let mut card_w_failed = false
+  let mut card_fs_failed = false
+  let t = ui::Tester::tree(fn(root : view::View) {
+    slot_failed = mount_scene3d_slot(root, empty_err_slot, 0L).is_err()
+    tex_failed = tex_view(root, "x + 1", color_hex="javascript:bad").is_err()
+    card_w_failed = code_card_view(root, "t", "let x = 1", "pion", true, 0.0).is_err()
+    card_fs_failed = code_card_view(root, "t", "let x = 1", "pion", true, 200.0, font_size=0.0 / 0.0).is_err()
+  }, w=200.0, h=120.0, keep_glyph_atlas=true)
+  t.dispose(keep_glyph_atlas=true)
+  assert(slot_failed, "Scene3DSlot Err(\"\") must not be swallowed")
+  assert(tex_failed, "tex_view must reject unsafe color_hex")
+  assert(card_w_failed, "code_card_view must reject non-positive width")
+  assert(card_fs_failed, "code_card_view must reject NaN font_size")
 }
 
 test "PostPass vignette and cinema grade transform pixels and reject invalid buffers" {

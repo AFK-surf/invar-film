@@ -55,6 +55,17 @@ fn a_parse_color_or(hex : String, fallback : Int64) -> Int64 {
   }
 }
 
+fn a_hex_byte(v : Int) -> String {
+  let digits = "0123456789ABCDEF"
+  let b = v & 0xFF
+  digits.slice(b >> 4, (b >> 4) + 1) + digits.slice(b & 0xF, (b & 0xF) + 1)
+}
+
+fn a_hex_rgb_of_rgba(c : Int64) -> String {
+  let (r, g, b, _) = film_core::unpack_rgba8(c)
+  "#" + a_hex_byte(r) + a_hex_byte(g) + a_hex_byte(b)
+}
+
 fn a_is_safe_color(c : String) -> Bool {
   mermaid::is_safe_paint(c)
 }
@@ -677,7 +688,7 @@ fn tex_walk_view(
     }
     texmath::LayoutBox::ColorBox(c, inner, g) => {
       let next_ink = a_parse_color_or(c, ink)
-      let next_hex = if a_is_safe_color(c) { c } else { ink_hex }
+      let next_hex = a_hex_rgb_of_rgba(next_ink)
       tex_walk_view(parent, inner, ox + g.x, oy + g.y, base_y, font_px, next_ink, next_hex)
     }
     texmath::LayoutBox::ShiftBox(shift, inner, g) => {
@@ -700,11 +711,15 @@ pub fn tex_view(
   if !film_core::is_finite(font_px) || font_px <= 0.0 {
     return Err("tex_view: font_px must be positive and finite")
   }
+  if !a_is_safe_color(color_hex) {
+    return Err("tex_view: invalid color_hex")
+  }
   let root = match texmath::render_layout(latex, display_mode) {
     Ok(b) => b
     Err(e) => return Err(e.to_string())
   }
   let ink = a_parse_color_or(color_hex, 0xF8FAFCFFL)
+  let resolved_hex = a_hex_rgb_of_rgba(ink)
   let g = texmath::box_geom(root)
   let pad_em = 0.14
   let w_px = ((if g.width > 0.2 { g.width } else { 0.5 }) + pad_em * 2.0) * font_px
@@ -712,7 +727,7 @@ pub fn tex_view(
   let base_y = g.height + pad_em
   let node = parent.box(fn(box) {
     let _ = box.size(w_px, h_px)
-    tex_walk_view(box, root, pad_em, 0.0, base_y, font_px, ink, color_hex)
+    tex_walk_view(box, root, pad_em, 0.0, base_y, font_px, ink, resolved_hex)
   })
   Ok(node)
 }
@@ -787,6 +802,12 @@ pub fn code_card_view(
   font_size : Double = 8.4,
   show_line_numbers : Bool = true,
 ) -> Result[view::View, String] {
+  if !film_core::is_finite(width) || width <= 0.0 {
+    return Err("code_card_view: width must be positive and finite")
+  }
+  if !film_core::is_finite(font_size) || font_size <= 0.0 {
+    return Err("code_card_view: font_size must be positive and finite")
+  }
   let hl_lang = match highlight::resolve_language(lang) {
     Some(l) => l
     None => return Err("code_card_view: unsupported language '" + lang + "'")
@@ -959,14 +980,15 @@ fn asset_sig_matches(a : FixedArray[Double], b : FixedArray[Double]) -> Bool {
   asset_approx_eq(a[6], b[6])
 }
 
-fn verify_font_glyphs(face_id : Int, face_name : String, required : String) -> Result[Unit, String] {
+fn verify_font_glyphs(face_id : Int, face_name : String, required : String, weight : Int) -> Result[Unit, String] {
   if required.is_empty() {
     return Ok(())
   }
+  let probe_weight = if weight > 0 { weight } else { 400 }
   let ref1 = FixedArray::make(14, 0.0)
   let ref2 = FixedArray::make(14, 0.0)
-  let r1 = hostapi::glyph_ink_bbox("\u{FFFF}", 24.0, 400, face_id, ref1)
-  let r2 = hostapi::glyph_ink_bbox("\u{FFFE}", 24.0, 400, face_id, ref2)
+  let r1 = hostapi::glyph_ink_bbox("\u{FFFF}", 24.0, probe_weight, face_id, ref1)
+  let r2 = hostapi::glyph_ink_bbox("\u{FFFE}", 24.0, probe_weight, face_id, ref2)
   let has_tofu = r1 > 0 && r2 > 0 && (ref1[5] - ref1[3]) > 0.0 && (ref1[6] - ref1[4]) > 0.0 && asset_sig_matches(ref1, ref2)
   let out = FixedArray::make(14, 0.0)
   let len = required.length()
@@ -989,7 +1011,7 @@ fn verify_font_glyphs(face_id : Int, face_name : String, required : String) -> R
       continue
     }
     let ch = required.slice(i, i + step)
-    let n = hostapi::glyph_ink_bbox(ch, 24.0, 400, face_id, out)
+    let n = hostapi::glyph_ink_bbox(ch, 24.0, probe_weight, face_id, out)
     let is_tofu = has_tofu && n > 0 && asset_sig_matches(out, ref1)
     if n <= 0 || (out[5] - out[3]) <= 0.0 || (out[6] - out[4]) <= 0.0 || is_tofu {
       return Err("font '" + face_name + "' is missing required glyph '" + ch + "'")
@@ -1020,7 +1042,7 @@ pub fn install_font_decls(w : World, decls : Array[FontDecl]) -> Result[Unit, St
     if !ui::face_add(d.face_id, d.path, weight=d.weight) {
       return Err("font '" + d.face_name + "': host failed to register font file: " + d.path)
     }
-    verify_font_glyphs(d.face_id, d.face_name, d.required_glyphs)?
+    verify_font_glyphs(d.face_id, d.face_name, d.required_glyphs, d.weight)?
   }
   Ok(())
 }

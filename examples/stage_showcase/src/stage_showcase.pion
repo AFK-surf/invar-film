@@ -153,7 +153,19 @@ pub fn build_scene(root : view::View, _t_ns : Int64, params : film_core::ParamVa
             let _ = ml.label("k = 140 · c = 22 · m = 1.2", size=7.1, color=ink_muted, weight=600)
           })
           let _ = meta.box(fn(mr) {
-            let _ = mr.label("scale boost: 3.0× → capped 256 MiB", size=6.9, color=accent, weight=700)
+            let scale_meta = match film_stage::recommended_render_scale(3.0, 2.4, stage_w, stage_h) {
+              Ok(rs) => {
+                let pw = (stage_w * rs + 0.5).to_int64()
+                let ph = (stage_h * rs + 0.5).to_int64()
+                let mib = (pw * ph * 4L).to_double() / 1048576.0
+                let rs_t = (rs * 10.0 + 0.5).to_int()
+                let mib_t = (mib * 10.0 + 0.5).to_int()
+                "scale boost: " + (rs_t / 10).to_string() + "." + (rs_t % 10).to_string() + "× · " +
+                  (mib_t / 10).to_string() + "." + (mib_t % 10).to_string() + " MiB"
+              }
+              Err(e) => "scale error: " + e
+            }
+            let _ = mr.label(scale_meta, size=6.9, color=accent, weight=700)
           })
         })
       })
@@ -188,7 +200,7 @@ pub fn build_scene(root : view::View, _t_ns : Int64, params : film_core::ParamVa
     })
 
     // Gentle spotlight framing the Mermaid card to demonstrate even-odd SVG cutout
-    let _ = film_stage::spotlight_mask_view(
+    match film_stage::spotlight_mask_view(
       stage,
       stage_w,
       stage_h,
@@ -199,7 +211,10 @@ pub fn build_scene(root : view::View, _t_ns : Int64, params : film_core::ParamVa
       corner_r=10.0,
       dim_opacity=if is_dark { 0.14 } else { 0.05 },
       border_hex=accent_hex,
-    )
+    ) {
+      Ok(_) => ()
+      Err(e) => { let _ = stage.label("Spotlight error: " + e, size=7.5, color=0xEF4444FFL) }
+    }
 
     // Vector Bezier & Elbow Connectors between left window and right asset panels
     let c_top = film_stage::connector_spec(
@@ -214,7 +229,10 @@ pub fn build_scene(root : view::View, _t_ns : Int64, params : film_core::ParamVa
       progress=1.0,
       label="",
     )
-    let _ = film_stage::connector_view(stage, c_top, stage_w, stage_h)
+    match film_stage::connector_view(stage, c_top, stage_w, stage_h) {
+      Ok(_) => ()
+      Err(e) => { let _ = stage.label("Connector error: " + e, size=7.5, color=0xEF4444FFL) }
+    }
 
     let c_bot = film_stage::connector_spec(
       372.0,
@@ -232,7 +250,10 @@ pub fn build_scene(root : view::View, _t_ns : Int64, params : film_core::ParamVa
       label_ink=ink_primary,
       label_border=pill_edge,
     )
-    let _ = film_stage::connector_view(stage, c_bot, stage_w, stage_h)
+    match film_stage::connector_view(stage, c_bot, stage_w, stage_h) {
+      Ok(_) => ()
+      Err(e) => { let _ = stage.label("Connector error: " + e, size=7.5, color=0xEF4444FFL) }
+    }
 
     // Callout badges with dashed leader lines
     let _ = film_stage::callout_badge_view(
