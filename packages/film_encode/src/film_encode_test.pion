@@ -1,0 +1,312 @@
+// Tests for LGPL encoder probing, white=255 / black=0 color calibration roundtrip,
+// alpha-channel video & still roundtrip, and lossless Remuxer clip joining.
+
+import "ffmpeg"
+import "film_audio"
+import "film_core"
+import "fs"
+import "png"
+import "webp"
+
+fn fill_rect(rgba : Bytes, stride_w : Int, x0 : Int, y0 : Int, rw : Int, rh : Int, r : Int, g : Int, b : Int, a : Int) -> Unit {
+  for y in y0..<(y0 + rh) {
+    for x in x0..<(x0 + rw) {
+      let off = (y * stride_w + x) * 4
+      rgba[off] = r.to_byte()
+      rgba[off + 1] = g.to_byte()
+      rgba[off + 2] = b.to_byte()
+      rgba[off + 3] = a.to_byte()
+    }
+  }
+}
+
+fn avg_patch_rgb(rgba : Bytes, w : Int, cx : Int, cy : Int, half : Int) -> (Int, Int, Int, Int) {
+  let mut sr = 0
+  let mut sg = 0
+  let mut sb = 0
+  let mut sa = 0
+  let mut n = 0
+  for y in (cy - half)..=(cy + half) {
+    for x in (cx - half)..=(cx + half) {
+      let off = (y * w + x) * 4
+      sr = sr + (rgba[off].to_int() & 0xFF)
+      sg = sg + (rgba[off + 1].to_int() & 0xFF)
+      sb = sb + (rgba[off + 2].to_int() & 0xFF)
+      sa = sa + (rgba[off + 3].to_int() & 0xFF)
+      n = n + 1
+    }
+  }
+  (sr / n, sg / n, sb / n, sa / n)
+}
+
+fn read_first_video_frame(path : String) -> Result[ffmpeg::VideoFrame, String] {
+  let reader = match ffmpeg::Reader::open(path, ffmpeg::read_options()) {
+    Ok(r) => r
+    Err(e) => return Err("open failed: " + e.message())
+  }
+  let mut found : Option[ffmpeg::VideoFrame] = None
+  while true {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => {
+        found = Some(vf)
+        break
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => {
+        let _ = reader.close()
+        return Err("read_frame failed: " + e.message())
+      }
+    }
+  }
+  let _ = reader.close()
+  match found {
+    Some(vf) => Ok(vf)
+    None => Err("no video frame decoded")
+  }
+}
+
+fn make_calib_frame(w : Int, h : Int) -> Bytes {
+  let rgba = Bytes::new(w * h * 4)
+  let hw = w / 2
+  let hh = h / 2
+  // Top-left: #FFFFFF (pure white)
+  fill_rect(rgba, w, 0, 0, hw, hh, 255, 255, 255, 255)
+  // Top-right: #000000 (pure black)
+  fill_rect(rgba, w, hw, 0, hw, hh, 0, 0, 0, 255)
+  // Bottom-left: #808080 (mid gray)
+  fill_rect(rgba, w, 0, hh, hw, hh, 128, 128, 128, 255)
+  // Bottom-right: #007AFF (reference blue)
+  fill_rect(rgba, w, hw, hh, hw, hh, 0, 122, 255, 255)
+  rgba
+}
+
+test "probe reports LGPL FFmpeg and resolves safe encoders" {
+  let p = probe_encoders()
+  assert(!p.ffmpeg_version.is_empty())
+  assert(p.ffmpeg_license.contains("LGPL"))
+  assert(!p.h264_encoder.is_empty())
+  assert(p.audio_aac_available)
+  let j = p.to_json()
+  assert(j.contains("ffmpeg_version"))
+  assert(j.contains("LGPL"))
+}
+
+test "MP4 HD color calibration keeps white=255 and black=0" (w : World) {
+  let width = 1280
+  let height = 720
+  let path = "film_encode_calib_hd.mp4"
+  let frame = make_calib_frame(width, height)
+  let wr = match open_video_writer(path, width, height, 30, 1, EncodeProfile::High, 0) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, e)
+      return
+    }
+  }
+  for _i in 0..<8 {
+    match wr.write_frame(frame) {
+      Ok(()) => ()
+      Err(e) => {
+        wr.close()
+        assert(false, e)
+        return
+      }
+    }
+  }
+  match wr.finish() {
+    Ok(()) => ()
+    Err(e) => {
+      assert(false, e)
+      return
+    }
+  }
+  let vf = match read_first_video_frame(path) {
+    Ok(f) => f
+    Err(e) => {
+      let _ = fs::remove_file(w, path)
+      assert(false, e)
+      return
+    }
+  }
+  let (wr_r, wr_g, wr_b, _wa) = avg_patch_rgb(vf.rgba, vf.width, 320, 180, 16)
+  let (bk_r, bk_g, bk_b, _ba) = avg_patch_rgb(vf.rgba, vf.width, 960, 180, 16)
+  let (gy_r, gy_g, gy_b, _ga) = avg_patch_rgb(vf.rgba, vf.width, 320, 540, 16)
+  let (bl_r, bl_g, bl_b, _bla) = avg_patch_rgb(vf.rgba, vf.width, 960, 540, 16)
+  let _ = fs::remove_file(w, path)
+  assert(wr_r >= 253 && wr_g >= 253 && wr_b >= 253, "white patch drifted: R=" + wr_r.to_string() + " G=" + wr_g.to_string() + " B=" + wr_b.to_string())
+  assert(bk_r <= 2 && bk_g <= 2 && bk_b <= 2, "black patch drifted: R=" + bk_r.to_string() + " G=" + bk_g.to_string() + " B=" + bk_b.to_string())
+  assert(gy_r >= 122 && gy_r <= 134 && gy_g >= 122 && gy_g <= 134 && gy_b >= 122 && gy_b <= 134)
+  assert(bl_r <= 16 && bl_g >= 110 && bl_g <= 136 && bl_b >= 245)
+  let _ = "CALIB_OK white=(" + wr_r.to_string() + "," + wr_g.to_string() + "," + wr_b.to_string() + ") black=(" + bk_r.to_string() + "," + bk_g.to_string() + "," + bk_b.to_string() + ")"
+}
+
+test "PNG and WebP still export preserve exact RGBA alpha" {
+  let w = 16
+  let h = 16
+  let rgba = Bytes::new(w * h * 4)
+  // Left half fully transparent, right half semi-transparent blue
+  fill_rect(rgba, w, 0, 0, 8, 16, 0, 0, 0, 0)
+  fill_rect(rgba, w, 8, 0, 8, 16, 37, 99, 235, 160)
+
+  let png_bytes = match encode_png_bytes(w, h, rgba) {
+    Ok(b) => b
+    Err(e) => {
+      assert(false, e)
+      return
+    }
+  }
+  let webp_bytes = match encode_webp_bytes(w, h, rgba) {
+    Ok(b) => b
+    Err(e) => {
+      assert(false, e)
+      return
+    }
+  }
+  let dec_png = match png::decode(png_bytes) {
+    Ok(d) => d
+    Err(_) => {
+      assert(false, "png decode failed")
+      return
+    }
+  }
+  let dec_webp = match webp::decode(webp_bytes) {
+    Ok(d) => d
+    Err(_) => {
+      assert(false, "webp decode failed")
+      return
+    }
+  }
+  assert(dec_png.rgba[3].to_int() == 0)
+  assert(dec_png.rgba[(4 * 16 + 12) * 4 + 3].to_int() == 160)
+  assert(dec_webp.rgba[3].to_int() == 0)
+  assert(dec_webp.rgba[(4 * 16 + 12) * 4 + 3].to_int() == 160)
+}
+
+test "alpha video profile roundtrips transparency" (w : World) {
+  let p = probe_encoders()
+  let profile = if p.prores_alpha_encoder == "prores_ks" {
+    EncodeProfile::Prores4444
+  } else if !p.webm_alpha_encoder.is_empty() {
+    EncodeProfile::WebmAlpha
+  } else {
+    return
+  }
+  let path = "film_encode_alpha." + profile.default_ext()
+  let width = 128
+  let height = 128
+  let frame = Bytes::new(width * height * 4)
+  fill_rect(frame, width, 0, 0, 64, 128, 0, 0, 0, 0)
+  fill_rect(frame, width, 64, 0, 64, 128, 255, 80, 40, 255)
+  let wr = match open_video_writer(path, width, height, 30, 1, profile, 0) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, e)
+      return
+    }
+  }
+  for _i in 0..<4 {
+    match wr.write_frame(frame) {
+      Ok(()) => ()
+      Err(e) => {
+        wr.close()
+        assert(false, e)
+        return
+      }
+    }
+  }
+  match wr.finish() {
+    Ok(()) => ()
+    Err(e) => {
+      assert(false, e)
+      return
+    }
+  }
+  let vf = match read_first_video_frame(path) {
+    Ok(f) => f
+    Err(e) => {
+      let _ = fs::remove_file(w, path)
+      assert(false, e)
+      return
+    }
+  }
+  let (_lr, _lg, _lb, la) = avg_patch_rgb(vf.rgba, vf.width, 32, 64, 8)
+  let (_rr, _rg, _rb, ra) = avg_patch_rgb(vf.rgba, vf.width, 96, 64, 8)
+  let _ = fs::remove_file(w, path)
+  assert(la <= 10, "expected transparent left half, got alpha=" + la.to_string())
+  assert(ra >= 245, "expected opaque right half, got alpha=" + ra.to_string())
+}
+
+test "chunked clips join losslessly with Remuxer and mux WAV audio" (w : World) {
+  let width = 320
+  let height = 180
+  let c1 = "film_encode_chunk1.mp4"
+  let c2 = "film_encode_chunk2.mp4"
+  let wav = "film_encode_audio.wav"
+  let out = "film_encode_joined.mp4"
+
+  let f1 = Bytes::new(width * height * 4)
+  fill_rect(f1, width, 0, 0, width, height, 240, 240, 240, 255)
+  let f2 = Bytes::new(width * height * 4)
+  fill_rect(f2, width, 0, 0, width, height, 20, 80, 220, 255)
+
+  let wr1 = match open_video_writer(c1, width, height, 30, 1, EncodeProfile::High, 0) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  for _i in 0..<15 { let _ = wr1.write_frame(f1) }
+  match wr1.finish() { Ok(()) => (), Err(e) => { assert(false, e); return } }
+
+  let wr2 = match open_video_writer(c2, width, height, 30, 1, EncodeProfile::High, 0) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  for _i in 0..<15 { let _ = wr2.write_frame(f2) }
+  match wr2.finish() { Ok(()) => (), Err(e) => { assert(false, e); return } }
+
+  let mut abuf = film_audio::AudioBuffer::silence(film_core::ns_of_sec(1.0))
+  abuf.mix_at(film_core::ns_of_ms(100.0), film_audio::click_tactile(), 0.5)
+  abuf.mix_at(film_core::ns_of_ms(500.0), film_audio::chime_confirm(), 0.4)
+  match write_wav_file(w, wav, abuf) {
+    Ok(()) => ()
+    Err(e) => { assert(false, e); return }
+  }
+
+  match join_clips(w, [c1, c2], Some(wav), out, index_first=true) {
+    Ok(()) => ()
+    Err(e) => {
+      let _ = fs::remove_file(w, c1)
+      let _ = fs::remove_file(w, c2)
+      let _ = fs::remove_file(w, wav)
+      assert(false, e)
+      return
+    }
+  }
+  let info = match ffmpeg::probe(out) {
+    Ok(i) => i
+    Err(e) => {
+      let _ = fs::remove_file(w, c1)
+      let _ = fs::remove_file(w, c2)
+      let _ = fs::remove_file(w, wav)
+      let _ = fs::remove_file(w, out)
+      assert(false, e.message())
+      return
+    }
+  }
+  let _ = fs::remove_file(w, c1)
+  let _ = fs::remove_file(w, c2)
+  let _ = fs::remove_file(w, wav)
+  let _ = fs::remove_file(w, out)
+  let mut has_video = false
+  let mut has_audio = false
+  for st in info.streams {
+    if st.kind == ffmpeg::StreamKind::Video { has_video = true }
+    if st.kind == ffmpeg::StreamKind::Audio { has_audio = true }
+  }
+  assert(has_video, "missing video stream in joined file (streams=" + info.streams.length().to_string() + ")")
+  assert(has_audio, "missing audio stream in joined file (streams=" + info.streams.length().to_string() + ")")
+  match info.duration_us {
+    Some(d) => assert(d >= 900000L && d <= 1200000L, "unexpected joined duration_us=" + d.to_string())
+    None => assert(false, "missing joined duration")
+  }
+}

@@ -1,0 +1,176 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read PION_SHA
+        id: pion
+        run: echo "sha=$(tr -d '[:space:]' < PION_SHA)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Pion toolchain and git cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.local/pion-ci
+            ~/.cache/pion
+          key: pion-linux-x64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
+          restore-keys: |
+            pion-linux-x64-${{ steps.pion.outputs.sha }}-
+            pion-linux-x64-
+
+      - name: Install pinned pionc
+        run: |
+          t0=$(date +%s)
+          BIN="$HOME/.local/pion-ci/${{ steps.pion.outputs.sha }}/bin/pionc"
+          if [ ! -x "$BIN" ]; then
+            mkdir -p "$HOME/.local/pion-ci/${{ steps.pion.outputs.sha }}"
+            curl -fsSL "https://github.com/AFK-surf/pion-lang/releases/download/ci-toolchains-9/pion-linux-x86_64-${{ steps.pion.outputs.sha }}.tar.gz" \
+              | tar -xz -C "$HOME/.local/pion-ci/${{ steps.pion.outputs.sha }}"
+          fi
+          echo "$HOME/.local/pion-ci/${{ steps.pion.outputs.sha }}/bin" >> "$GITHUB_PATH"
+          "$BIN" --version
+          dt=$(( $(date +%s) - t0 ))
+          echo "Install pionc took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::Install pionc took ${dt}s (>60s)"; fi
+
+      - name: Repository hygiene checks
+        run: |
+          if find . -maxdepth 4 -name '*.py' -not -path './.git/*' | grep -q .; then
+            echo "error: Python files are forbidden in invar-film"
+            exit 1
+          fi
+          if grep -rn 'prebuilt *= *"gpl"' --include='pion.toml' .; then
+            echo "error: GPL FFmpeg prebuilt is forbidden"
+            exit 1
+          fi
+          if grep -rnE '/Users/|/home/[a-zA-Z0-9_-]+' --include='*.pion' --include='*.toml' --include='*.md' .; then
+            echo "error: local absolute paths are forbidden"
+            exit 1
+          fi
+
+      - name: Test film_core
+        run: |
+          t0=$(date +%s)
+          pionc test --json packages/film_core
+          dt=$(( $(date +%s) - t0 ))
+          echo "film_core tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::film_core tests took ${dt}s (>60s)"; fi
+
+      - name: Test film_audio
+        run: |
+          t0=$(date +%s)
+          pionc test --json packages/film_audio
+          dt=$(( $(date +%s) - t0 ))
+          echo "film_audio tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::film_audio tests took ${dt}s (>60s)"; fi
+
+      - name: Test film_encode (LGPL FFmpeg, white=255, alpha, Remuxer)
+        run: |
+          t0=$(date +%s)
+          pionc test --json packages/film_encode
+          dt=$(( $(date +%s) - t0 ))
+          echo "film_encode tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::film_encode tests took ${dt}s (>60s)"; fi
+
+      - name: Save cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.local/pion-ci
+            ~/.cache/pion
+          key: pion-linux-x64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
+
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read PION_SHA
+        id: pion
+        run: echo "sha=$(tr -d '[:space:]' < PION_SHA)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Pion toolchain and git cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.local/pion-ci
+            ~/.cache/pion
+          key: pion-macos-arm64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
+          restore-keys: |
+            pion-macos-arm64-${{ steps.pion.outputs.sha }}-
+            pion-macos-arm64-
+
+      - name: Install pinned pionc
+        run: |
+          t0=$(date +%s)
+          BIN="$HOME/.local/pion-ci/${{ steps.pion.outputs.sha }}/bin/pionc"
+          if [ ! -x "$BIN" ]; then
+            mkdir -p "$HOME/.local/pion-ci/${{ steps.pion.outputs.sha }}"
+            curl -fsSL "https://github.com/AFK-surf/pion-lang/releases/download/ci-toolchains-9/pion-darwin-arm64-${{ steps.pion.outputs.sha }}.tar.gz" \
+              | tar -xz -C "$HOME/.local/pion-ci/${{ steps.pion.outputs.sha }}"
+          fi
+          echo "$HOME/.local/pion-ci/${{ steps.pion.outputs.sha }}/bin" >> "$GITHUB_PATH"
+          "$BIN" --version
+          dt=$(( $(date +%s) - t0 ))
+          echo "Install pionc took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::Install pionc took ${dt}s (>60s)"; fi
+
+      - name: Test film_host (Metal offscreen)
+        run: |
+          t0=$(date +%s)
+          pionc test --json packages/film_host
+          dt=$(( $(date +%s) - t0 ))
+          echo "film_host tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::film_host tests took ${dt}s (>60s)"; fi
+
+      - name: Build invar-film CLI
+        run: |
+          t0=$(date +%s)
+          mkdir -p out
+          pionc build --release -o out/invar-film packages/invar_film_cli
+          if [ -x out/invar-film-arm64_apple ] && [ ! -e out/invar-film ]; then
+            ln -s invar-film-arm64_apple out/invar-film
+          fi
+          dt=$(( $(date +%s) - t0 ))
+          echo "CLI build took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::CLI build took ${dt}s (>60s)"; fi
+
+      - name: Smoke render flagship examples
+        run: |
+          t0=$(date +%s)
+          ./out/invar-film doctor --json
+          ./out/invar-film calib
+          ./out/invar-film render architecture_blueprint --profile png --out out/blueprint.png
+          ./out/invar-film render relay_pulse --at f0,f90 --out out/relay.png
+          ./out/invar-film render relay_pulse --strip --out out/strip.png
+          ./out/invar-film render relay_pulse --chunk 1/2 --out out/c1.mp4 --audio-wav out/mix.wav
+          ./out/invar-film render relay_pulse --chunk 2/2 --out out/c2.mp4
+          ./out/invar-film join --inputs out/c1.mp4,out/c2.mp4 --audio out/mix.wav --out out/joined.mp4
+          ls -lh out/
+          dt=$(( $(date +%s) - t0 ))
+          echo "Smoke renders took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::Smoke renders took ${dt}s (>60s)"; fi
+
+      - name: Save cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.local/pion-ci
+            ~/.cache/pion
+          key: pion-macos-arm64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}

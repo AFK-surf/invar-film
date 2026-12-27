@@ -1,0 +1,9 @@
+[package]
+name = "film_audio"
+version = "0.1.0"
+license = "MIT"
+description = "Sample-accurate 48kHz stereo synthesis, sidechain ducking, WAV I/O, and BS.1770-4 loudness mastering for invar-film"
+
+[dependencies]
+film_core = { path = "../film_core" }
+audio_dsp = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "audio_dsp-v0.1.0", subdir = "packages/audio_dsp" }

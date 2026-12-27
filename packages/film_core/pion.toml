@@ -1,0 +1,8 @@
+[package]
+name = "film_core"
+version = "0.1.0"
+license = "MIT"
+description = "Pure deterministic timing, beat grid, easing, springs, linear-light color, and typed live parameters for invar-film"
+
+[dependencies]
+json = { std = true }

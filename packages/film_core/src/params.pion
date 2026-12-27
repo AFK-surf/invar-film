@@ -1,0 +1,435 @@
+// Typed live-parameter declarations, JSON schema export, and strict --set / JSON override parsing.
+
+import "json"
+
+pub enum ParamKind {
+  FloatParam(Double, Double, Double)
+  IntParam(Int, Int, Int)
+  TimeMsParam(Int64, Int64, Int64)
+  ChoiceParam(String, Array[String])
+  ColorParam(String)
+  StringParam(String, Int)
+}
+
+pub struct ParamSpec {
+  pub key : String
+  pub label : String
+  pub kind : ParamKind
+}
+
+pub enum ParamValue {
+  FloatVal(Double)
+  IntVal(Int)
+  TimeMsVal(Int64)
+  ChoiceVal(String)
+  ColorVal(Int64, String)
+  StringVal(String)
+}
+
+pub struct ParamEntry {
+  pub key : String
+  pub value : ParamValue
+}
+
+pub struct ParamValues {
+  pub entries : Array[ParamEntry]
+}
+
+pub fn float_param(key : String, label : String, default : Double, min : Double, max : Double) -> ParamSpec {
+  ParamSpec::{ key, label, kind: ParamKind::FloatParam(default, min, max) }
+}
+
+pub fn int_param(key : String, label : String, default : Int, min : Int, max : Int) -> ParamSpec {
+  ParamSpec::{ key, label, kind: ParamKind::IntParam(default, min, max) }
+}
+
+pub fn time_ms_param(key : String, label : String, default_ms : Int64, min_ms : Int64, max_ms : Int64) -> ParamSpec {
+  ParamSpec::{ key, label, kind: ParamKind::TimeMsParam(default_ms, min_ms, max_ms) }
+}
+
+pub fn choice_param(key : String, label : String, default : String, choices : Array[String]) -> ParamSpec {
+  ParamSpec::{ key, label, kind: ParamKind::ChoiceParam(default, choices) }
+}
+
+pub fn color_param(key : String, label : String, default_hex : String) -> ParamSpec {
+  ParamSpec::{ key, label, kind: ParamKind::ColorParam(default_hex) }
+}
+
+pub fn string_param(key : String, label : String, default : String, max_len : Int = 256) -> ParamSpec {
+  ParamSpec::{ key, label, kind: ParamKind::StringParam(default, max_len) }
+}
+
+fn json_escape(s : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("\"")
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i)
+    if b == 34 {
+      sb.write_string("\\\"")
+    } else if b == 92 {
+      sb.write_string("\\\\")
+    } else if b == 10 {
+      sb.write_string("\\n")
+    } else if b == 13 {
+      sb.write_string("\\r")
+    } else if b == 9 {
+      sb.write_string("\\t")
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.write_string("\"")
+  sb.to_string()
+}
+
+/// Emit a machine-readable JSON schema describing all declared FilmParams.
+pub fn schema_json(specs : Array[ParamSpec]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"params\":[")
+  for i in 0..<specs.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    let sp = specs[i]
+    sb.write_string("{\"key\":")
+    sb.write_string(json_escape(sp.key))
+    sb.write_string(",\"label\":")
+    sb.write_string(json_escape(sp.label))
+    match sp.kind {
+      FloatParam(def, lo, hi) => {
+        sb.write_string(",\"type\":\"float\",\"default\":\{def},\"min\":\{lo},\"max\":\{hi}")
+      }
+      IntParam(def, lo, hi) => {
+        sb.write_string(",\"type\":\"int\",\"default\":\{def},\"min\":\{lo},\"max\":\{hi}")
+      }
+      TimeMsParam(def, lo, hi) => {
+        sb.write_string(",\"type\":\"time_ms\",\"default\":\{def},\"min\":\{lo},\"max\":\{hi}")
+      }
+      ChoiceParam(def, choices) => {
+        sb.write_string(",\"type\":\"choice\",\"default\":")
+        sb.write_string(json_escape(def))
+        sb.write_string(",\"choices\":[")
+        for j in 0..<choices.length() {
+          if j > 0 {
+            sb.write_string(",")
+          }
+          sb.write_string(json_escape(choices[j]))
+        }
+        sb.write_string("]")
+      }
+      ColorParam(def) => {
+        sb.write_string(",\"type\":\"color\",\"default\":")
+        sb.write_string(json_escape(def))
+      }
+      StringParam(def, max_len) => {
+        sb.write_string(",\"type\":\"string\",\"default\":")
+        sb.write_string(json_escape(def))
+        sb.write_string(",\"max_len\":\{max_len}")
+      }
+    }
+    sb.write_string("}")
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+fn parse_i64_strict(s : String) -> Result[Int64, String] {
+  let t = s.trim()
+  if t.length() == 0 {
+    return Err("empty integer")
+  }
+  let mut idx = 0
+  let mut neg = false
+  let first = t.code_unit_at(0)
+  if first == 45 {
+    neg = true
+    idx = 1
+  } else if first == 43 {
+    idx = 1
+  }
+  if idx >= t.length() {
+    return Err("invalid integer '" + s + "'")
+  }
+  let mut acc = 0L
+  while idx < t.length() {
+    let b = t.code_unit_at(idx)
+    if b < 48 || b > 57 {
+      return Err("invalid integer '" + s + "'")
+    }
+    acc = acc * 10L + (b - 48).to_int64()
+    idx += 1
+  }
+  Ok(if neg { -acc } else { acc })
+}
+
+fn parse_f64_strict(s : String) -> Result[Double, String] {
+  let t = s.trim()
+  if t.length() == 0 {
+    return Err("empty float")
+  }
+  match t.to_double() {
+    Some(v) => Ok(v)
+    None => Err("invalid float '" + s + "'")
+  }
+}
+
+/// Parse a `TimeMsParam` string: supports relative offsets (`+350ms`, `-120ms`) relative to `default_ms`,
+/// absolute values (`1200ms`), or bare integer ms (`1200`).
+pub fn parse_time_ms_value(raw : String, default_ms : Int64) -> Result[Int64, String] {
+  let t = raw.trim()
+  if t.length() == 0 {
+    return Err("empty time_ms value")
+  }
+  let is_rel = t.code_unit_at(0) == 43 || t.code_unit_at(0) == 45
+  let body = if t.length() >= 2 && t.slice(t.length() - 2, t.length()) == "ms" {
+    t.slice(0, t.length() - 2)
+  } else {
+    t
+  }
+  let delta = parse_i64_strict(body)?
+  if is_rel {
+    Ok(default_ms + delta)
+  } else {
+    Ok(delta)
+  }
+}
+
+fn validate_spec_value(spec : ParamSpec, raw : String) -> Result[ParamValue, String] {
+  match spec.kind {
+    FloatParam(_, lo, hi) => {
+      let v = parse_f64_strict(raw)?
+      if v != v || v < lo || v > hi {
+        Err("param '" + spec.key + "' value \{v} out of range [\{lo}, \{hi}]")
+      } else {
+        Ok(ParamValue::FloatVal(v))
+      }
+    }
+    IntParam(_, lo, hi) => {
+      let v64 = parse_i64_strict(raw)?
+      if v64 < lo.to_int64() || v64 > hi.to_int64() {
+        Err("param '" + spec.key + "' value \{v64} out of range [\{lo}, \{hi}]")
+      } else {
+        Ok(ParamValue::IntVal(v64.to_int()))
+      }
+    }
+    TimeMsParam(def, lo, hi) => {
+      let v = parse_time_ms_value(raw, def)?
+      if v < lo || v > hi {
+        Err("param '" + spec.key + "' time \{v}ms out of range [\{lo}ms, \{hi}ms]")
+      } else {
+        Ok(ParamValue::TimeMsVal(v))
+      }
+    }
+    ChoiceParam(_, choices) => {
+      let t = raw.trim()
+      let mut found = false
+      for c in choices {
+        if c == t {
+          found = true
+          break
+        }
+      }
+      if !found {
+        Err("param '" + spec.key + "' choice '" + t + "' is not allowed")
+      } else {
+        Ok(ParamValue::ChoiceVal(t))
+      }
+    }
+    ColorParam(_) => {
+      let rgba = parse_hex_rgba(raw)?
+      Ok(ParamValue::ColorVal(rgba, hex_of_rgba(rgba)))
+    }
+    StringParam(_, max_len) => {
+      if raw.length() > max_len {
+        Err("param '" + spec.key + "' length \{raw.length()} exceeds max \{max_len}")
+      } else {
+        Ok(ParamValue::StringVal(raw))
+      }
+    }
+  }
+}
+
+fn default_value_for(spec : ParamSpec) -> Result[ParamValue, String] {
+  match spec.kind {
+    FloatParam(def, _, _) => Ok(ParamValue::FloatVal(def))
+    IntParam(def, _, _) => Ok(ParamValue::IntVal(def))
+    TimeMsParam(def, _, _) => Ok(ParamValue::TimeMsVal(def))
+    ChoiceParam(def, _) => Ok(ParamValue::ChoiceVal(def))
+    ColorParam(def) => {
+      let rgba = parse_hex_rgba(def)?
+      Ok(ParamValue::ColorVal(rgba, hex_of_rgba(rgba)))
+    }
+    StringParam(def, _) => Ok(ParamValue::StringVal(def))
+  }
+}
+
+fn find_spec(specs : Array[ParamSpec], key : String) -> Option[Int] {
+  for i in 0..<specs.length() {
+    if specs[i].key == key {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn json_value_to_raw(v : json::JsonValue) -> Result[String, String] {
+  match v {
+    JStr(s) => Ok(s)
+    JInt(n) => Ok("\{n}")
+    JFloat(n) => Ok("\{n}")
+    JBool(b) => Ok(if b { "true" } else { "false" })
+    _ => Err("JSON param value must be a string or number")
+  }
+}
+
+/// Resolve defaults + optional JSON object string + `--set k=v` pairs strictly.
+/// Unknown keys, malformed values, and out-of-range values return `Err`.
+pub fn resolve_params(
+  specs : Array[ParamSpec],
+  overrides : Array[(String, String)],
+  json_text : String = "",
+) -> Result[ParamValues, String] {
+  let entries : Array[ParamEntry] = []
+  for sp in specs {
+    entries.push(ParamEntry::{ key: sp.key, value: default_value_for(sp)? })
+  }
+  let trimmed = json_text.trim()
+  if trimmed.length() > 0 {
+    let parsed = match json::parse(trimmed) {
+      Ok(j) => j
+      Err(e) => return Err("invalid params JSON: " + e)
+    }
+    match parsed {
+      JObj(fields) => {
+        for f in fields {
+          let k = f.key
+          let jv = f.value
+          let idx = match find_spec(specs, k) {
+            Some(i) => i
+            None => return Err("unknown param key '" + k + "' in JSON")
+          }
+          let raw = json_value_to_raw(jv)?
+          entries[idx] = ParamEntry::{ key: k, value: validate_spec_value(specs[idx], raw)? }
+        }
+      }
+      _ => return Err("params JSON must be a top-level object")
+    }
+  }
+  for kv in overrides {
+    let (k, raw) = kv
+    let idx = match find_spec(specs, k) {
+      Some(i) => i
+      None => return Err("unknown param key '" + k + "'")
+    }
+    entries[idx] = ParamEntry::{ key: k, value: validate_spec_value(specs[idx], raw)? }
+  }
+  Ok(ParamValues::{ entries })
+}
+
+/// Parse a `k=v` CLI override string.
+pub fn parse_kv_override(arg : String) -> Result[(String, String), String] {
+  let pos = arg.index_of("=")
+  if pos < 0 {
+    Err("expected k=v for --set, got '" + arg + "'")
+  } else {
+    let key = arg.slice(0, pos).trim()
+    let raw_v = arg.slice(pos + 1, arg.length())
+    if key.length() == 0 {
+      Err("empty param key in '--set " + arg + "'")
+    } else {
+      Ok((key, raw_v))
+    }
+  }
+}
+
+pub fn ParamValues::get_float(self : ParamValues, key : String, fallback : Double = 0.0) -> Double {
+  for e in self.entries {
+    if e.key == key {
+      return match e.value {
+        FloatVal(v) => v
+        IntVal(i) => i.to_double()
+        _ => fallback
+      }
+    }
+  }
+  fallback
+}
+
+pub fn ParamValues::get_int(self : ParamValues, key : String, fallback : Int = 0) -> Int {
+  for e in self.entries {
+    if e.key == key {
+      return match e.value {
+        IntVal(i) => i
+        FloatVal(v) => v.to_int()
+        _ => fallback
+      }
+    }
+  }
+  fallback
+}
+
+pub fn ParamValues::get_time_ms(self : ParamValues, key : String, fallback : Int64 = 0L) -> Int64 {
+  for e in self.entries {
+    if e.key == key {
+      return match e.value {
+        TimeMsVal(ms) => ms
+        _ => fallback
+      }
+    }
+  }
+  fallback
+}
+
+pub fn ParamValues::get_time_ns(self : ParamValues, key : String, fallback_ms : Int64 = 0L) -> Int64 {
+  ns_of_ms_i64(self.get_time_ms(key, fallback_ms))
+}
+
+pub fn ParamValues::get_choice(self : ParamValues, key : String, fallback : String = "") -> String {
+  for e in self.entries {
+    if e.key == key {
+      return match e.value {
+        ChoiceVal(s) => s
+        StringVal(s) => s
+        _ => fallback
+      }
+    }
+  }
+  fallback
+}
+
+pub fn ParamValues::get_color(self : ParamValues, key : String, fallback : Int64 = 0xFFFFFFFFL) -> Int64 {
+  for e in self.entries {
+    if e.key == key {
+      return match e.value {
+        ColorVal(rgba, _) => rgba
+        _ => fallback
+      }
+    }
+  }
+  fallback
+}
+
+pub fn ParamValues::get_color_hex(self : ParamValues, key : String, fallback : String = "#FFFFFF") -> String {
+  for e in self.entries {
+    if e.key == key {
+      return match e.value {
+        ColorVal(_, h) => h
+        _ => fallback
+      }
+    }
+  }
+  fallback
+}
+
+pub fn ParamValues::get_string(self : ParamValues, key : String, fallback : String = "") -> String {
+  for e in self.entries {
+    if e.key == key {
+      return match e.value {
+        StringVal(s) => s
+        ChoiceVal(s) => s
+        _ => fallback
+      }
+    }
+  }
+  fallback
+}

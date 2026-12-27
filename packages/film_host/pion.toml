@@ -1,0 +1,24 @@
+[package]
+name = "film_host"
+version = "0.1.0"
+license = "MIT"
+description = "Offscreen GPU capture engine (FilmSpec stateless motion/diagrams + AppSpec interactive scripts) with 180-degree linear-light shutter blur, frame dedup, slow-mo sampling, and chunked Remuxer pipelines"
+
+[dependencies]
+film_core = { path = "../film_core" }
+film_audio = { path = "../film_audio" }
+film_encode = { path = "../film_encode" }
+color = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/color" }
+film = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/film" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/host" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/hostapi" }
+paint = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/paint" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/signals" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/ui" }
+ui_svg = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/ui_svg" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/view" }
+fs = { std = true }
+
+[link.macos]
+flags = ["-Wl,-objc_stubs_small"]
+frameworks = ["Foundation", "Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit"]

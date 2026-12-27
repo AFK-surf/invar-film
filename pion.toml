@@ -1,0 +1,13 @@
+[workspace]
+members = [
+  "packages/film_core",
+  "packages/film_audio",
+  "packages/film_encode",
+  "packages/film_host",
+  "examples/relay_pulse",
+  "examples/architecture_blueprint",
+  "packages/invar_film_cli",
+]
+
+[native]
+allow_deps = ["film", "halt", "host", "hostapi", "ffmpeg"]

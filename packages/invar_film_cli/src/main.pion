@@ -1,0 +1,444 @@
+// Native pure-Pion CLI entrypoint (`invar-film`).
+// Commands:
+//   invar-film doctor [--json]
+//   invar-film calib
+//   invar-film init <dir> --template <motion|concept|diagram|promo|ui-demo>
+//   invar-film params <example> [--json]
+//   invar-film render <example> [--set k=v ...] [--params-json path]
+//              [--profile draft|high|lossless|prores4444|webm-alpha|gif|png|webp]
+//              [--stills] [--at f0,f30,f90] [--beats] [--strip]
+//              [--shutter N] [--speed S] [--chunk k/N] [--audio-wav path] [--no-audio] [--out path]
+//   invar-film join --inputs a.mp4,b.mp4 [--audio mix.wav] --out final.mp4
+
+import "architecture_blueprint"
+import "ffmpeg"
+import "film_core"
+import "film_encode"
+import "film_host"
+import "fs"
+import "relay_pulse"
+
+fn println_out(w : World, s : String) -> Unit {
+  io_println(w, s)
+}
+
+fn print_usage(w : World) -> Unit {
+  println_out(w, "invar-film - deterministic pure-Pion motion & diagram studio")
+  println_out(w, "")
+  println_out(w, "Usage:")
+  println_out(w, "  invar-film doctor [--json]")
+  println_out(w, "  invar-film calib")
+  println_out(w, "  invar-film init <dir> --template <motion|concept|diagram|promo|ui-demo>")
+  println_out(w, "  invar-film params <relay_pulse|architecture_blueprint> [--json]")
+  println_out(w, "  invar-film render <example> [--set k=v ...] [--params-json path]")
+  println_out(w, "                    [--profile draft|high|lossless|prores4444|webm-alpha|gif|png|webp]")
+  println_out(w, "                    [--stills] [--at f0,f30,f90] [--beats] [--strip]")
+  println_out(w, "                    [--shutter N] [--speed S] [--chunk k/N]")
+  println_out(w, "                    [--audio-wav path] [--no-audio] [--out path]")
+  println_out(w, "  invar-film join --inputs a.mp4,b.mp4 [--audio mix.wav] --out final.mp4")
+}
+
+fn find_example(name : String) -> Result[film_host::FilmSpec, String] {
+  if name == "relay_pulse" {
+    Ok(relay_pulse::film_spec())
+  } else if name == "architecture_blueprint" {
+    Ok(architecture_blueprint::film_spec())
+  } else {
+    Err("unknown example '" + name + "' (available: relay_pulse, architecture_blueprint)")
+  }
+}
+
+fn split_csv(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let len = raw.length()
+  while start <= len {
+    let mut comma = start
+    while comma < len && raw.code_unit_at(comma) != 44 {
+      comma = comma + 1
+    }
+    let tok = raw.slice(start, comma).trim()
+    if !tok.is_empty() {
+      out.push(tok)
+    }
+    start = comma + 1
+  }
+  out
+}
+
+fn fmt_2dp(v : Double) -> String {
+  let neg = v < 0.0
+  let mag = if neg { -v } else { v }
+  let cents = (mag * 100.0 + 0.5).to_int()
+  let whole = cents / 100
+  let frac = cents % 100
+  let fs = if frac < 10 { "0" + frac.to_string() } else { frac.to_string() }
+  (if neg { "-" } else { "" }) + whole.to_string() + "." + fs
+}
+
+fn cmd_doctor(w : World, args : Array[String]) -> Int {
+  let mut as_json = false
+  for i in 2..<args.length() {
+    if args[i] == "--json" {
+      as_json = true
+    } else {
+      println_out(w, "error: unknown doctor flag '" + args[i] + "'")
+      return 1
+    }
+  }
+  let probe = film_encode::probe_encoders()
+  let gpu_ok = film_host::gpu_backend_available()
+  if as_json {
+    let raw = probe.to_json()
+    let injected = "{\"gpu_backend_ok\":" + (if gpu_ok { "true" } else { "false" }) + "," + raw.slice(1, raw.length())
+    println_out(w, injected)
+  } else {
+    println_out(w, "GPU offscreen backend: " + (if gpu_ok { "ready" } else { "unavailable" }))
+    println_out(w, probe.format_text())
+  }
+  0
+}
+
+fn avg_patch_rgb(rgba : Bytes, w : Int, cx : Int, cy : Int, half : Int) -> (Int, Int, Int) {
+  let mut sr = 0
+  let mut sg = 0
+  let mut sb = 0
+  let mut n = 0
+  for y in (cy - half)..=(cy + half) {
+    for x in (cx - half)..=(cx + half) {
+      let off = (y * w + x) * 4
+      sr = sr + (rgba[off].to_int() & 0xFF)
+      sg = sg + (rgba[off + 1].to_int() & 0xFF)
+      sb = sb + (rgba[off + 2].to_int() & 0xFF)
+      n = n + 1
+    }
+  }
+  (sr / n, sg / n, sb / n)
+}
+
+fn fill_patch(rgba : Bytes, w : Int, x0 : Int, y0 : Int, rw : Int, rh : Int, r : Int, g : Int, b : Int) -> Unit {
+  for y in y0..<(y0 + rh) {
+    for x in x0..<(x0 + rw) {
+      let off = (y * w + x) * 4
+      rgba[off] = r.to_byte()
+      rgba[off + 1] = g.to_byte()
+      rgba[off + 2] = b.to_byte()
+      rgba[off + 3] = (255).to_byte()
+    }
+  }
+}
+
+fn cmd_calib(w : World) -> Int {
+  let width = 1280
+  let height = 720
+  let path = ".invar_film_calib_tmp.mp4"
+  let frame = Bytes::new(width * height * 4)
+  fill_patch(frame, width, 0, 0, 640, 360, 255, 255, 255)
+  fill_patch(frame, width, 640, 0, 640, 360, 0, 0, 0)
+  fill_patch(frame, width, 0, 360, 640, 360, 128, 128, 128)
+  fill_patch(frame, width, 640, 360, 640, 360, 0, 122, 255)
+  let wr = match film_encode::open_video_writer(path, width, height, 30, 1, film_encode::EncodeProfile::High, 0) {
+    Ok(v) => v
+    Err(e) => { println_out(w, "error: " + e); return 1 }
+  }
+  let enc = wr.choice.encoder
+  for _i in 0..<8 {
+    match wr.write_frame(frame) {
+      Ok(()) => ()
+      Err(e) => { wr.close(); println_out(w, "error: " + e); return 1 }
+    }
+  }
+  match wr.finish() {
+    Ok(()) => ()
+    Err(e) => { println_out(w, "error: " + e); return 1 }
+  }
+  let reader = match ffmpeg::Reader::open(path, ffmpeg::read_options()) {
+    Ok(r) => r
+    Err(e) => { let _ = fs::remove_file(w, path); println_out(w, "error: " + e.message()); return 1 }
+  }
+  let mut vf_opt : Option[ffmpeg::VideoFrame] = None
+  while true {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => { vf_opt = Some(vf); break }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => { let _ = reader.close(); let _ = fs::remove_file(w, path); println_out(w, "error: " + e.message()); return 1 }
+    }
+  }
+  let _ = reader.close()
+  let _ = fs::remove_file(w, path)
+  match vf_opt {
+    None => { println_out(w, "error: no frame decoded"); 1 }
+    Some(vf) => {
+      let (wr_r, wr_g, wr_b) = avg_patch_rgb(vf.rgba, vf.width, 320, 180, 16)
+      let (bk_r, bk_g, bk_b) = avg_patch_rgb(vf.rgba, vf.width, 960, 180, 16)
+      let (gy_r, gy_g, gy_b) = avg_patch_rgb(vf.rgba, vf.width, 320, 540, 16)
+      let (bl_r, bl_g, bl_b) = avg_patch_rgb(vf.rgba, vf.width, 960, 540, 16)
+      println_out(w, "encoder=" + enc + " size=1280x720")
+      println_out(w, "white_target=(255,255,255) decoded=(" + wr_r.to_string() + "," + wr_g.to_string() + "," + wr_b.to_string() + ")")
+      println_out(w, "black_target=(0,0,0) decoded=(" + bk_r.to_string() + "," + bk_g.to_string() + "," + bk_b.to_string() + ")")
+      println_out(w, "gray_target=(128,128,128) decoded=(" + gy_r.to_string() + "," + gy_g.to_string() + "," + gy_b.to_string() + ")")
+      println_out(w, "blue_target=(0,122,255) decoded=(" + bl_r.to_string() + "," + bl_g.to_string() + "," + bl_b.to_string() + ")")
+      if wr_r >= 253 && wr_g >= 253 && wr_b >= 253 && bk_r <= 2 && bk_g <= 2 && bk_b <= 2 { 0 } else { 1 }
+    }
+  }
+}
+
+fn cmd_init(w : World, args : Array[String]) -> Int {
+  if args.length() < 3 {
+    println_out(w, "error: init requires <dir> --template <motion|concept|diagram|promo|ui-demo>")
+    return 1
+  }
+  let dir = args[2]
+  let mut template = "motion"
+  let mut i = 3
+  while i < args.length() {
+    if args[i] == "--template" && i + 1 < args.length() {
+      template = args[i + 1]
+      i = i + 2
+    } else {
+      println_out(w, "error: unknown init option '" + args[i] + "'")
+      return 1
+    }
+  }
+  let valid = template == "motion" || template == "concept" || template == "diagram" || template == "promo" || template == "ui-demo"
+  if !valid {
+    println_out(w, "error: unknown template '" + template + "' (expected motion|concept|diagram|promo|ui-demo)")
+    return 1
+  }
+  let _ = fs::create_dir_all(w, dir + "/src")
+  let toml = "[package]\nname = \"my_film\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\ndescription = \"Pure-Pion invar-film project (" + template + ")\"\n\n[dependencies]\nfilm_core = { git = \"https://github.com/AFK-surf/invar-film.git\", subdir = \"packages/film_core\" }\nfilm_audio = { git = \"https://github.com/AFK-surf/invar-film.git\", subdir = \"packages/film_audio\" }\nfilm_host = { git = \"https://github.com/AFK-surf/invar-film.git\", subdir = \"packages/film_host\" }\n"
+  let src = "// Starter " + template + " film generated by `invar-film init`.\n\nimport \"film_core\"\nimport \"film_host\"\n\npub fn param_specs() -> Array[film_core::ParamSpec] {\n  [\n    film_core::color_param(\"accent\", \"Accent color\", \"#2563EB\"),\n    film_core::float_param(\"zoom\", \"Zoom factor\", 1.0, 0.8, 1.4),\n  ]\n}\n\npub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamValues) -> Unit {\n  let accent = params.get_color(\"accent\", 0x2563EBFFL)\n  let t = film_core::sec_of_ns(t_ns)\n  let pulse = 0.92 + 0.08 * (t * 6.28318).sin()\n  let _ = root.w(960.0).h(540.0).bg(0x0B0E14FFL)\n  let _ = root.box(fn(b) {\n    let _ = b.over_xy(330.0, 170.0).size(300.0 * pulse, 200.0 * pulse).r(24.0).bg(accent)\n  })\n}\n"
+  let readme = "# My invar-film Project (" + template + ")\n\nGenerated with `invar-film init --template " + template + "`.\n"
+  let _ = fs::write_file(w, dir + "/pion.toml", toml.to_bytes())
+  let _ = fs::write_file(w, dir + "/src/main.pion", src.to_bytes())
+  let _ = fs::write_file(w, dir + "/README.md", readme.to_bytes())
+  println_out(w, "Initialized " + template + " project in " + dir)
+  0
+}
+
+fn cmd_params(w : World, args : Array[String]) -> Int {
+  if args.length() < 3 {
+    println_out(w, "error: params requires <example>")
+    return 1
+  }
+  let name = args[2]
+  let spec = match find_example(name) {
+    Ok(s) => s
+    Err(e) => { println_out(w, "error: " + e); return 1 }
+  }
+  println_out(w, film_core::schema_json(spec.param_specs))
+  0
+}
+
+fn cmd_render(w : World, args : Array[String]) -> Int {
+  if args.length() < 3 {
+    println_out(w, "error: render requires <example>")
+    return 1
+  }
+  let name = args[2]
+  let spec = match find_example(name) {
+    Ok(s) => s
+    Err(e) => { println_out(w, "error: " + e); return 1 }
+  }
+
+  let mut profile = film_encode::EncodeProfile::High
+  let mut out_path = ""
+  let mut params_json_path = ""
+  let kv_overrides : Array[(String, String)] = []
+  let mut stills_flag = false
+  let mut at_raw = ""
+  let mut beats_mode = false
+  let mut strip_mode = false
+  let mut shutter_samples = 1
+  let mut speed = 1.0
+  let mut chunk_spec = ""
+  let mut audio_out_wav = ""
+  let mut include_audio = true
+
+  let mut i = 3
+  while i < args.length() {
+    let a = args[i]
+    if a == "--set" && i + 1 < args.length() {
+      match film_core::parse_kv_override(args[i + 1]) {
+        Ok(pair) => kv_overrides.push(pair)
+        Err(e) => { println_out(w, "error: " + e); return 1 }
+      }
+      i = i + 2
+    } else if a == "--params-json" && i + 1 < args.length() {
+      params_json_path = args[i + 1]
+      i = i + 2
+    } else if a == "--profile" && i + 1 < args.length() {
+      match film_encode::parse_profile(args[i + 1]) {
+        Ok(p) => profile = p
+        Err(e) => { println_out(w, "error: " + e); return 1 }
+      }
+      i = i + 2
+    } else if a == "--out" && i + 1 < args.length() {
+      out_path = args[i + 1]
+      i = i + 2
+    } else if a == "--stills" {
+      stills_flag = true
+      i = i + 1
+    } else if a == "--at" && i + 1 < args.length() {
+      at_raw = args[i + 1]
+      i = i + 2
+    } else if a == "--beats" {
+      beats_mode = true
+      i = i + 1
+    } else if a == "--strip" {
+      strip_mode = true
+      i = i + 1
+    } else if a == "--shutter" && i + 1 < args.length() {
+      match args[i + 1].to_int() {
+        Some(n) if n >= 1 => shutter_samples = n
+        _ => { println_out(w, "error: invalid --shutter value"); return 1 }
+      }
+      i = i + 2
+    } else if a == "--speed" && i + 1 < args.length() {
+      match args[i + 1].to_double() {
+        Some(s) if s > 0.0 => speed = s
+        _ => { println_out(w, "error: invalid --speed value"); return 1 }
+      }
+      i = i + 2
+    } else if a == "--chunk" && i + 1 < args.length() {
+      chunk_spec = args[i + 1]
+      i = i + 2
+    } else if a == "--audio-wav" && i + 1 < args.length() {
+      audio_out_wav = args[i + 1]
+      i = i + 2
+    } else if a == "--no-audio" {
+      include_audio = false
+      i = i + 1
+    } else {
+      println_out(w, "error: unknown render flag '" + a + "'")
+      return 1
+    }
+  }
+
+  let json_text = if params_json_path.is_empty() {
+    ""
+  } else {
+    match fs::read_to_string(w, params_json_path) {
+      Ok(txt) => txt
+      Err(_) => { println_out(w, "error: failed to read --params-json " + params_json_path); return 1 }
+    }
+  }
+  let params = match film_core::resolve_params(spec.param_specs, kv_overrides, json_text) {
+    Ok(p) => p
+    Err(e) => { println_out(w, "error: " + e); return 1 }
+  }
+
+  let mut stills_frames : Array[Int] = []
+  if !at_raw.is_empty() {
+    match film_host::parse_frame_list(at_raw) {
+      Ok(fs_list) => stills_frames = fs_list
+      Err(e) => { println_out(w, "error: " + e); return 1 }
+    }
+  } else if stills_flag || profile.is_image() {
+    stills_frames = [0]
+  }
+
+  if out_path.is_empty() {
+    let ext = if strip_mode || beats_mode || stills_frames.length() > 0 {
+      if profile.is_image() { profile.default_ext() } else { "png" }
+    } else {
+      profile.default_ext()
+    }
+    out_path = name + "." + ext
+  }
+
+  let opts = film_host::RenderOptions::{
+    ..film_host::default_render_options(profile, out_path, params),
+    shutter_samples,
+    speed,
+    stills_frames,
+    beats_mode,
+    strip_mode,
+    chunk_spec,
+    include_audio,
+    audio_out_wav,
+  }
+  match film_host::render_film(w, spec, opts) {
+    Ok(rep) => {
+      println_out(w, "rendered: " + rep.out_path)
+      println_out(w, "size: " + rep.width.to_string() + "x" + rep.height.to_string() + " encoder=" + rep.encoder)
+      println_out(w, "frames: encoded=" + rep.frames_encoded.to_string() + " deduped=" + rep.frames_deduped.to_string() + " shutter_skips=" + rep.shutter_skips.to_string() + " files=" + rep.written_files.length().to_string())
+      if rep.audio_lufs > -100.0 {
+        println_out(w, "audio: integrated=" + fmt_2dp(rep.audio_lufs) + " LUFS true_peak=" + fmt_2dp(rep.audio_true_peak_dbtp) + " dBTP")
+      }
+      0
+    }
+    Err(e) => {
+      println_out(w, "error: " + e)
+      1
+    }
+  }
+}
+
+fn cmd_join(w : World, args : Array[String]) -> Int {
+  let mut inputs_raw = ""
+  let mut audio_path = ""
+  let mut out_path = ""
+  let mut i = 2
+  while i < args.length() {
+    if args[i] == "--inputs" && i + 1 < args.length() {
+      inputs_raw = args[i + 1]
+      i = i + 2
+    } else if args[i] == "--audio" && i + 1 < args.length() {
+      audio_path = args[i + 1]
+      i = i + 2
+    } else if args[i] == "--out" && i + 1 < args.length() {
+      out_path = args[i + 1]
+      i = i + 2
+    } else {
+      println_out(w, "error: unknown join flag '" + args[i] + "'")
+      return 1
+    }
+  }
+  let inputs = split_csv(inputs_raw)
+  if inputs.length() == 0 || out_path.is_empty() {
+    println_out(w, "error: join requires --inputs a.mp4,b.mp4 --out final.mp4")
+    return 1
+  }
+  let audio_opt = if audio_path.is_empty() { None } else { Some(audio_path) }
+  match film_encode::join_clips(w, inputs, audio_opt, out_path, index_first=true) {
+    Ok(()) => {
+      println_out(w, "joined: " + out_path + " (clips=" + inputs.length().to_string() + ")")
+      0
+    }
+    Err(e) => {
+      println_out(w, "error: " + e)
+      1
+    }
+  }
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  if args.length() < 2 {
+    print_usage(w)
+    return 1
+  }
+  let cmd = args[1]
+  if cmd == "doctor" {
+    cmd_doctor(w, args)
+  } else if cmd == "calib" {
+    cmd_calib(w)
+  } else if cmd == "init" {
+    cmd_init(w, args)
+  } else if cmd == "params" {
+    cmd_params(w, args)
+  } else if cmd == "render" {
+    cmd_render(w, args)
+  } else if cmd == "join" {
+    cmd_join(w, args)
+  } else if cmd == "--help" || cmd == "-h" || cmd == "help" {
+    print_usage(w)
+    0
+  } else {
+    println_out(w, "error: unknown command '" + cmd + "'")
+    print_usage(w)
+    1
+  }
+}

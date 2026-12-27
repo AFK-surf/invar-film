@@ -1,0 +1,494 @@
+// Flagship 6s 60fps 1920x1080 motion graphics & same-clock audio demo (`relay_pulse`).
+// Logical canvas: 960x540 at 2x Retina scale = 1920x1080 physical pixels.
+
+import "film_audio"
+import "film_core"
+import "film_host"
+import "paint"
+import "ui_svg"
+import "view"
+
+let bpm : Double = 120.0
+let duration_sec : Double = 6.0
+let pi : Double = 3.14159265358979323846
+
+pub fn param_specs() -> Array[film_core::ParamSpec] {
+  [
+    film_core::color_param("accent", "Primary accent color", "#E85D2A"),
+    film_core::float_param("zoom", "Hero deck zoom multiplier", 1.0, 0.85, 1.35),
+    film_core::time_ms_param("hit_ms", "Primary relay fire cue (supports +350ms/-120ms)", 1500L, 600L, 4500L),
+    film_core::string_param("title", "Headline title", "RELAY PULSE", 40),
+  ]
+}
+
+fn with_alpha(rgb_rgba : Int64, alpha_u8 : Int) -> Int64 {
+  let a = if alpha_u8 < 0 { 0 } else if alpha_u8 > 255 { 255 } else { alpha_u8 }
+  (rgb_rgba & 0xFFFFFF00L) | a.to_int64()
+}
+
+fn fmt_2d(v : Int) -> String {
+  if v < 10 { "0" + v.to_string() } else { v.to_string() }
+}
+
+fn fmt_3d(v : Int) -> String {
+  if v < 10 {
+    "00" + v.to_string()
+  } else if v < 100 {
+    "0" + v.to_string()
+  } else {
+    v.to_string()
+  }
+}
+
+fn fmt_timecode(t_ns : Int64) -> String {
+  let total_ms = (t_ns / 1000000L).to_int()
+  let sec = total_ms / 1000
+  let ms = total_ms % 1000
+  "00:" + fmt_2d(sec) + "." + fmt_3d(ms)
+}
+
+fn fmt_1dp(v : Double) -> String {
+  let tenths = (v * 10.0 + 0.5).to_int()
+  (tenths / 10).to_string() + "." + (tenths % 10).to_string()
+}
+
+fn fmt_2dp(v : Double) -> String {
+  let cents = (v * 100.0 + 0.5).to_int()
+  let frac = cents % 100
+  let fs = if frac < 10 { "0" + frac.to_string() } else { frac.to_string() }
+  (cents / 100).to_string() + "." + fs
+}
+
+// Compute crisp pulse energy [0, 1] peaking on each 120 BPM beat with spring decay.
+fn beat_energy(t_ns : Int64, grid : film_core::BeatGrid) -> Double {
+  let beat_len = grid.beat_len_ns()
+  if beat_len <= 0L { return 0.0 }
+  let rel = t_ns - grid.offset_ns
+  if rel < 0L { return 0.0 }
+  let local = rel % beat_len
+  let sec = local.to_double() / 1000000000.0
+  (-sec * 7.5).exp()
+}
+
+fn stage_label(t_ns : Int64, hit_ns : Int64) -> (String, String) {
+  if t_ns < film_core::ns_of_ms(500.0) {
+    ("SYNC", "PHASE 01 · CLOCK LOCK")
+  } else if t_ns < hit_ns {
+    ("ARM", "PHASE 02 · CAPACITOR CHARGE")
+  } else if t_ns < hit_ns + film_core::ns_of_ms(1200.0) {
+    ("FIRE", "PHASE 03 · RELAY DISCHARGE")
+  } else if t_ns < film_core::ns_of_ms(4800.0) {
+    ("HOLD", "PHASE 04 · SIGNAL STABILIZE")
+  } else {
+    ("LOCK", "PHASE 05 · MASTER COMPLETE")
+  }
+}
+
+// Build a crisp geometric SVG grid + reticle + radar arc backdrop.
+fn backdrop_svg(accent_hex : String, hit_ring_r : Double, hit_ring_op : Double, beat_ring_r : Double, beat_ring_op : Double) -> String {
+  let mut s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 960 540\" width=\"960\" height=\"540\">"
+  // Subtle blueprint crosshair grid
+  s = s + "<g stroke=\"#FFFFFF\" stroke-opacity=\"0.045\" stroke-width=\"1\">"
+  let mut x = 80
+  while x < 960 {
+    s = s + "<line x1=\"" + x.to_string() + "\" y1=\"60\" x2=\"" + x.to_string() + "\" y2=\"455\"/>"
+    x = x + 80
+  }
+  let mut y = 80
+  while y < 460 {
+    s = s + "<line x1=\"48\" y1=\"" + y.to_string() + "\" x2=\"912\" y2=\"" + y.to_string() + "\"/>"
+    y = y + 80
+  }
+  s = s + "</g>"
+  // Faint static orbital guides centered at (480, 260)
+  s = s + "<circle cx=\"480\" cy=\"260\" r=\"165\" fill=\"none\" stroke=\"#FFFFFF\" stroke-opacity=\"0.06\" stroke-width=\"1\"/>"
+  s = s + "<circle cx=\"480\" cy=\"260\" r=\"235\" fill=\"none\" stroke=\"#FFFFFF\" stroke-opacity=\"0.04\" stroke-width=\"1\" stroke-dasharray=\"4 8\"/>"
+  // Beat-synced pulse ring
+  if beat_ring_op > 0.01 {
+    s = s + "<circle cx=\"480\" cy=\"260\" r=\"" + fmt_1dp(beat_ring_r) + "\" fill=\"none\" stroke=\"" + accent_hex + "\" stroke-opacity=\"" + fmt_1dp(beat_ring_op) + "\" stroke-width=\"2\"/>"
+  }
+  // Dramatic hero fire shockwave ring
+  if hit_ring_op > 0.01 {
+    s = s + "<circle cx=\"480\" cy=\"260\" r=\"" + fmt_1dp(hit_ring_r) + "\" fill=\"none\" stroke=\"" + accent_hex + "\" stroke-opacity=\"" + fmt_1dp(hit_ring_op) + "\" stroke-width=\"3.5\"/>"
+    s = s + "<circle cx=\"480\" cy=\"260\" r=\"" + fmt_1dp(hit_ring_r * 0.78) + "\" fill=\"none\" stroke=\"#FFFFFF\" stroke-opacity=\"" + fmt_1dp(hit_ring_op * 0.45) + "\" stroke-width=\"1\"/>"
+  }
+  s = s + "</svg>"
+  s
+}
+
+// Crisp animated SVG waveform gauge inside the hero frosted glass card.
+fn gauge_svg(accent_hex : String, t_sec : Double, energy : Double, hit_flash : Double) -> String {
+  let mut s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 180 120\" width=\"180\" height=\"120\">"
+  // Subtle rounded inner dial frame
+  s = s + "<rect x=\"1\" y=\"1\" width=\"178\" height=\"118\" rx=\"12\" fill=\"#070A10\" fill-opacity=\"0.6\" stroke=\"#FFFFFF\" stroke-opacity=\"0.10\" stroke-width=\"1\"/>"
+  // Horizontal center axis
+  s = s + "<line x1=\"14\" y1=\"60\" x2=\"166\" y2=\"60\" stroke=\"#FFFFFF\" stroke-opacity=\"0.10\" stroke-width=\"1\" stroke-dasharray=\"2 4\"/>"
+  // Waveform polyline
+  let mut path = ""
+  let amp = 14.0 + energy * 20.0 + hit_flash * 16.0
+  for i in 0..<37 {
+    let u = i.to_double() / 36.0
+    let px = 14.0 + u * 152.0
+    let env = (pi * u).sin()
+    let wave = (u * 16.0 - t_sec * 18.0).sin() * 0.65 + (u * 32.0 + t_sec * 11.0).sin() * 0.35
+    let py = 60.0 - wave * amp * env
+    if i == 0 {
+      path = "M" + fmt_1dp(px) + "," + fmt_1dp(py)
+    } else {
+      path = path + " L" + fmt_1dp(px) + "," + fmt_1dp(py)
+    }
+  }
+  s = s + "<path d=\"" + path + "\" fill=\"none\" stroke=\"" + accent_hex + "\" stroke-width=\"2.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+  // Outer faint echo line
+  s = s + "<path d=\"" + path + "\" fill=\"none\" stroke=\"#FFFFFF\" stroke-opacity=\"0.28\" stroke-width=\"0.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+  s = s + "</svg>"
+  s
+}
+
+// Synchronized procedural soundtrack built on the exact same `BeatGrid` and `hit_ms`.
+pub fn build_audio(params : film_core::ParamValues) -> film_audio::AudioBuffer {
+  let dur_ns = film_core::ns_of_sec(duration_sec)
+  let grid = film_core::BeatGrid::new(bpm)
+  let hit_ns = params.get_time_ns("hit_ms", 1500L)
+
+  // Warm harmonic bed (zero outside fade-in/out window, clean sine fifth).
+  let mut bed = film_audio::AudioBuffer::silence(dur_ns)
+  let riser_start = if hit_ns > film_core::ns_of_ms(950.0) {
+    hit_ns - film_core::ns_of_ms(950.0)
+  } else {
+    0L
+  }
+  bed.mix_at(riser_start, film_audio::whoosh_riser(duration_ms=950.0, start_hz=200.0, end_hz=1200.0), 0.24)
+
+  // Trigger bus: tactile clicks, harmonic ticks, and hero hit impact + confirm chime.
+  let mut triggers = film_audio::AudioBuffer::silence(dur_ns)
+  let tick_freqs = [523.25, 659.25, 783.99, 659.25]
+  for b in 0..<12 {
+    let bt = grid.beat_ns(b.to_double())
+    if bt < dur_ns - film_core::ns_of_ms(120.0) {
+      triggers.mix_at(bt, film_audio::click_tactile(), if b % 4 == 0 { 0.42 } else { 0.26 })
+      triggers.mix_at(bt, film_audio::tick_harmonic(freq_hz=tick_freqs[b % 4]), 0.14)
+    }
+  }
+  triggers.mix_at(hit_ns, film_audio::soft_thud(base_hz=68.0), 0.72)
+  triggers.mix_at(hit_ns + film_core::ns_of_ms(40.0), film_audio::chime_confirm(), 0.34)
+  triggers.mix_at(film_core::ns_of_ms(4800.0), film_audio::chime_confirm(), 0.22)
+
+  // Sidechain-duck the riser bed under the hit triggers, then sum both buses.
+  let ducked_bed = film_audio::duck_under(bed, triggers, threshold_db=-24.0, duck_db=-9.0, attack_ms=8.0, release_ms=180.0)
+  let mut mix = film_audio::AudioBuffer::silence(dur_ns)
+  mix.mix_at(0L, ducked_bed, 1.0)
+  mix.mix_at(0L, triggers, 1.0)
+  mix
+}
+
+// Pure stateless scene graph builder at timestamp `t_ns`.
+pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamValues) -> Unit {
+  let accent = params.get_color("accent", 0xE85D2AFFL)
+  let accent_hex = params.get_color_hex("accent", "#E85D2A")
+  let zoom = params.get_float("zoom", 1.0)
+  let hit_ns = params.get_time_ns("hit_ms", 1500L)
+  let title = params.get_string("title", "RELAY PULSE")
+
+  let grid = film_core::BeatGrid::new(bpm)
+  let dur_ns = film_core::ns_of_sec(duration_sec)
+  let t_sec = film_core::sec_of_ns(t_ns)
+  let progress = film_core::clamp01(t_sec / duration_sec)
+  let energy = beat_energy(t_ns, grid)
+  let beat_num = ((t_ns / grid.beat_len_ns()).to_int()) + 1
+  let clamped_beat = if beat_num > 12 { 12 } else if beat_num < 1 { 1 } else { beat_num }
+
+  // Hero shockwave right at `hit_ns`
+  let hit_dt_sec = (t_ns - hit_ns).to_double() / 1000000000.0
+  let hit_flash = if hit_dt_sec >= 0.0 && hit_dt_sec < 1.2 {
+    (-hit_dt_sec * 4.2).exp()
+  } else {
+    0.0
+  }
+  let hit_ring_r = if hit_dt_sec >= 0.0 && hit_dt_sec < 1.2 {
+    120.0 + film_core::ease_out_expo(hit_dt_sec / 1.2) * 240.0
+  } else {
+    0.0
+  }
+  let hit_ring_op = hit_flash * 0.85
+
+  // Per-beat subtle expanding ring
+  let beat_phase = ((t_ns % grid.beat_len_ns()).to_double()) / grid.beat_len_ns().to_double()
+  let beat_ring_r = 128.0 + film_core::ease_out_circ(beat_phase) * 95.0
+  let beat_ring_op = (1.0 - beat_phase) * 0.38
+
+  // Smooth spring entrance for the main deck
+  let enter = film_core::spring_smooth().sample_ns(t_ns)
+  let card_scale = zoom * (0.94 + 0.06 * enter + 0.018 * energy + 0.032 * hit_flash)
+
+  let (phase_short, phase_long) = stage_label(t_ns, hit_ns)
+
+  // Stage canvas with rich charcoal linear gradient
+  let _ = root.w(960.0).h(540.0).bg(0x0B0E14FFL).gradient(
+    view::live(Some(paint::linear_gradient(from=0x131A26FFL, to=0x07090EFFL, angle=155.0))),
+  ).clip()
+
+  // Warm ambient color bloom behind the frosted glass deck (shows true Metal blur/refraction!)
+  let bloom_size = 380.0 + 70.0 * energy + 90.0 * hit_flash
+  let _ = root.box(fn(b) {
+    let _ = b.over_xy(480.0 - bloom_size * 0.5, 255.0 - bloom_size * 0.5)
+      .size(bloom_size, bloom_size)
+      .r(bloom_size * 0.5)
+      .bg(with_alpha(accent, (68.0 + 62.0 * energy + 70.0 * hit_flash).to_int()))
+      .blur_is(72.0)
+  })
+  // Secondary cool slate rim glow opposite the accent bloom for depth contrast
+  let _ = root.box(fn(b) {
+    let _ = b.over_xy(540.0, 95.0)
+      .size(280.0, 280.0)
+      .r(140.0)
+      .bg(0x3B82F626L)
+      .blur_is(64.0)
+  })
+
+  // Crisp SVG grid + pulse shockwaves layer
+  let _ = ui_svg::Svg(
+    root,
+    xml=view::live(backdrop_svg(accent_hex, hit_ring_r, hit_ring_op, beat_ring_r, beat_ring_op)),
+    width=960.0,
+    height=540.0,
+  ).over_xy(0.0, 0.0)
+
+  // Top chrome bar (clean hairline separator, aligned baseline)
+  let _ = root.box(fn(bar) {
+    let _ = bar.over_xy(48.0, 22.0).size(864.0, 32.0).as_row().align_items(view::Along::Middle).justify(view::Lies::Between)
+    let _ = bar.box(fn(left) {
+      let _ = left.as_row().align_items(view::Along::Middle).gap_px(10.0)
+      let _ = left.box(fn(dot) {
+        let _ = dot.size(8.0, 8.0).r(4.0).bg(accent)
+      })
+      let _ = left.box(fn(t) { let _ = t.label("INVAR FILM", size=12.0, color=0xF3F5F8FFL, weight=700) })
+      let _ = left.box(fn(sep) { let _ = sep.label("·", size=12.0, color=0x64748BFFL, weight=600) })
+      let _ = left.box(fn(sub) { let _ = sub.label("01 / " + title, size=11.0, color=0x94A3B8FFL, weight=500) })
+    })
+    let _ = bar.box(fn(right) {
+      let _ = right.as_row().align_items(view::Along::Middle).gap_px(14.0)
+      let _ = right.box(fn(t1) { let _ = t1.label("120 BPM", size=11.0, color=0xCBD5E1FFL, weight=600) })
+      let _ = right.box(fn(t2) { let _ = t2.label("60 FPS · 1920×1080", size=11.0, color=0x94A3B8FFL, weight=500) })
+      let _ = right.box(fn(pill) {
+        let _ = pill.pad_xy(8.0, 3.0).r(999.0).bg(0xFFFFFF12L).border(0xFFFFFF22L, 1.0)
+        let _ = pill.box(fn(lbl) { let _ = lbl.label("BS.1770-4  -16 LUFS", size=9.5, color=0xE2E8F0FFL, weight=600) })
+      })
+    })
+  })
+  // Hairline rule below top bar
+  let _ = root.box(fn(rule) {
+    let _ = rule.over_xy(48.0, 62.0).size(864.0, 1.0).bg(0xFFFFFF14L)
+  })
+
+  // Scaled hero deck container centered around (480, 244)
+  let deck_w = 560.0
+  let deck_h = 296.0
+  let _ = root.box(fn(deck) {
+    let _ = deck.over_xy(480.0 - deck_w * 0.5, 244.0 - deck_h * 0.5)
+      .size(deck_w, deck_h)
+      .scale(view::live(card_scale))
+
+    // Main frosted glass stage card (real Metal backdrop capture + rim lighting)
+    let _ = deck.box(fn(card) {
+      let _ = card.over_xy(20.0, 18.0)
+        .size(520.0, 236.0)
+        .r(24.0)
+        .glass(view::live(Some(paint::Glass::frosted(
+          blur=28.0,
+          tint=0x11182766L,
+          solid=0x121824D8L,
+          saturation=1.25,
+          rim_edge=0.22,
+          rim_lit=0.32,
+          rim_back=0.14,
+        ))))
+        .border(with_alpha(0xFFFFFF00L, 48), 1.0)
+        .shadows(view::live([
+          paint::drop_shadow(color=0x00000088L, dy=20.0, blur=44.0),
+          paint::drop_shadow(color=with_alpha(accent, (36.0 + 48.0 * hit_flash).to_int()), dy=0.0, blur=32.0),
+        ]))
+        .pad_all(26.0)
+        .as_row()
+        .gap_px(26.0)
+        .align_items(view::Along::Middle)
+
+      // Left column: SVG oscilloscope + beat counter + exact timecode
+      let _ = card.box(fn(col_l) {
+        let _ = col_l.w(180.0).as_col().gap_px(12.0)
+        let _ = ui_svg::Svg(
+          col_l,
+          xml=view::live(gauge_svg(accent_hex, t_sec, energy, hit_flash)),
+          width=180.0,
+          height=120.0,
+        )
+        let _ = col_l.box(fn(row_tc) {
+          let _ = row_tc.w(180.0).as_row().justify(view::Lies::Between).align_items(view::Along::End)
+          let _ = row_tc.box(fn(bc) {
+            let _ = bc.as_row().align_items(view::Along::End).gap_px(4.0)
+            let _ = bc.box(fn(n) { let _ = n.label(fmt_2d(clamped_beat), size=34.0, color=0xFFFFFFFFL, weight=700) })
+            let _ = bc.box(fn(d) { let _ = d.label("/ 12", size=12.0, color=0x64748BFFL, weight=600) })
+          })
+          let _ = row_tc.box(fn(tc) { let _ = tc.label(fmt_timecode(t_ns), size=12.0, color=accent, weight=600) })
+        })
+      })
+
+      // Vertical hairline divider inside card
+      let _ = card.box(fn(div) { let _ = div.size(1.0, 176.0).bg(0xFFFFFF16L) })
+
+      // Right column: phase readout, headline, spring bar, staggered capability pills
+      let _ = card.box(fn(col_r) {
+        let _ = col_r.grow_by(1.0).as_col().gap_px(12.0)
+        let _ = col_r.box(fn(ey) { let _ = ey.label(phase_long, size=10.5, color=accent, weight=700) })
+        let _ = col_r.box(fn(h1) { let _ = h1.label(title, size=32.0, color=0xFFFFFFFFL, weight=700) })
+        let _ = col_r.box(fn(desc) {
+          let _ = desc.label("Same-clock BeatGrid motion & audio mastered through pure Pion.", size=12.5, color=0xCBD5E1FFL, weight=400)
+        })
+
+        // Animated progress track with accent fill
+        let _ = col_r.box(fn(track) {
+          let _ = track.w(234.0).h(8.0).r(4.0).bg(0xFFFFFF18L).clip()
+          let fill_w = 12.0 + 222.0 * progress
+          let _ = track.box(fn(fill) {
+            let _ = fill.over_xy(0.0, 0.0).size(fill_w, 8.0).r(4.0).bg(accent)
+          })
+        })
+
+        // Three staggered capability badges
+        let _ = col_r.box(fn(pills) {
+          let _ = pills.as_row().gap_px(8.0)
+          let names = ["SYNC", "GLASS", "LOUDNESS"]
+          for i in 0..<3 {
+            let p_on = film_core::stagger_window(t_ns, i, film_core::ns_of_ms(200.0), film_core::ns_of_ms(320.0), film_core::ns_of_ms(280.0))
+            let bg_c = if p_on > 0.5 { with_alpha(accent, 52) } else { 0xFFFFFF0CL }
+            let bd_c = if p_on > 0.5 { with_alpha(accent, 145) } else { 0xFFFFFF1AL }
+            let fg_c = if p_on > 0.5 { 0xFFFFFFFFL } else { 0x94A3B8FFL }
+            let _ = pills.box(fn(pl) {
+              let _ = pl.pad_xy(10.0, 5.0).r(8.0).bg(bg_c).border(bd_c, 1.0)
+              let _ = pl.box(fn(lbl) { let _ = lbl.label(names[i], size=9.5, color=fg_c, weight=700) })
+            })
+          }
+        })
+      })
+    })
+
+    // Floating top-left frosted status chip overlapping hero card corner
+    let _ = deck.box(fn(chip) {
+      let _ = chip.over_xy(0.0, 0.0)
+        .pad_xy(12.0, 7.0)
+        .r(999.0)
+        .glass(view::live(Some(paint::Glass::frosted(
+          blur=20.0,
+          tint=0x0F172A77L,
+          solid=0x0F172AE0L,
+          saturation=1.2,
+          rim_edge=0.25,
+          rim_lit=0.40,
+        ))))
+        .border(0xFFFFFF2CL, 1.0)
+        .shadows(view::live([paint::drop_shadow(color=0x00000066L, dy=8.0, blur=20.0)]))
+        .as_row()
+        .align_items(view::Along::Middle)
+        .gap_px(7.0)
+      let _ = chip.box(fn(dot) { let _ = dot.size(7.0, 7.0).r(3.5).bg(accent) })
+      let _ = chip.box(fn(lbl) { let _ = lbl.label("STATE · " + phase_short, size=10.0, color=0xFFFFFFFFL, weight=700) })
+    })
+
+    // Floating bottom-right frosted telemetry badge overlapping main card's bottom rim cleanly
+    let _ = deck.box(fn(badge) {
+      let _ = badge.over_xy(348.0, 238.0)
+        .size(214.0, 56.0)
+        .r(16.0)
+        .glass(view::live(Some(paint::Glass::frosted(
+          blur=24.0,
+          tint=with_alpha(accent, 34),
+          solid=0x161B26E6L,
+          saturation=1.3,
+          rim_edge=0.26,
+          rim_lit=0.38,
+        ))))
+        .border(with_alpha(accent, 110), 1.0)
+        .shadows(view::live([paint::drop_shadow(color=0x00000077L, dy=12.0, blur=28.0)]))
+        .pad_xy(14.0, 10.0)
+        .as_col()
+        .justify(view::Lies::Middle)
+        .gap_px(3.0)
+      let _ = badge.box(fn(top) { let _ = top.label("PARAM · ZOOM " + fmt_2dp(zoom) + "×", size=9.5, color=0xE2E8F0FFL, weight=700) })
+      let hit_ms_val = (hit_ns / 1000000L).to_int()
+      let _ = badge.box(fn(bot) { let _ = bot.label("HIT CUE  " + hit_ms_val.to_string() + " MS  ·  " + accent_hex, size=10.0, color=0xFFFFFFFFL, weight=600) })
+    })
+  })
+
+  // Bottom timeline bar & procedural beat waveform strip
+  let tl_x = 48.0
+  let tl_y = 446.0
+  let tl_w = 864.0
+  let _ = root.box(fn(rule) {
+    let _ = rule.over_xy(tl_x, tl_y).size(tl_w, 1.0).bg(0xFFFFFF18L)
+  })
+  // 48 visual amplitude bars representing the exact same beat/hit schedule
+  for i in 0..<48 {
+    let bar_t = film_core::ns_of_sec(duration_sec * (i.to_double() / 48.0))
+    let bx = tl_x + (i.to_double() / 48.0) * tl_w
+    let b_e = beat_energy(bar_t, grid)
+    let h_dist = (bar_t - hit_ns).to_double().abs() / 1000000000.0
+    let h_boost = if h_dist < 0.25 { (1.0 - h_dist / 0.25) * 20.0 } else { 0.0 }
+    let bh = 6.0 + b_e * 18.0 + h_boost
+    let active = bar_t <= t_ns
+    let c = if active { with_alpha(accent, 230) } else { 0xFFFFFF22L }
+    let _ = root.box(fn(bar) {
+      let _ = bar.over_xy(bx, tl_y + 42.0 - bh).size(10.0, bh).r(3.0).bg(c)
+    })
+  }
+  // 12 Beat ticks
+  for b in 0..<13 {
+    let tx = tl_x + (b.to_double() / 12.0) * tl_w
+    let major = b % 4 == 0
+    let th = if major { 10.0 } else { 5.0 }
+    let _ = root.box(fn(tk) {
+      let _ = tk.over_xy(tx, tl_y + 48.0).size(1.0, th).bg(if major { 0xFFFFFF66L } else { 0xFFFFFF28L })
+    })
+  }
+  // Hit marker pill on timeline (tracks `--set hit_ms=...`)
+  let hit_u = film_core::clamp01(hit_ns.to_double() / dur_ns.to_double())
+  let hit_px = tl_x + hit_u * tl_w
+  let _ = root.box(fn(hm) {
+    let _ = hm.over_xy(hit_px - 22.0, tl_y + 58.0).size(44.0, 16.0).r(8.0).bg(with_alpha(accent, 48)).border(accent, 1.0)
+      .as_row().align_items(view::Along::Middle).justify(view::Lies::Middle)
+    let _ = hm.box(fn(lbl) { let _ = lbl.label("HIT", size=8.5, color=0xFFFFFFFFL, weight=700) })
+  })
+  // Moving playhead cursor
+  let head_px = tl_x + progress * tl_w
+  let _ = root.box(fn(ph) {
+    let _ = ph.over_xy(head_px - 1.0, tl_y - 4.0).size(2.0, 56.0).bg(0xFFFFFFFFL)
+  })
+  let _ = root.box(fn(phd) {
+    let _ = phd.over_xy(head_px - 5.0, tl_y - 8.0).size(10.0, 10.0).r(5.0).bg(accent).border(0xFFFFFFFFL, 1.5)
+  })
+}
+
+pub fn film_spec() -> film_host::FilmSpec {
+  let dur_ns = film_core::ns_of_sec(duration_sec)
+  let grid = film_core::BeatGrid::new(bpm)
+  film_host::FilmSpec::{
+    id: "relay_pulse",
+    title: "Relay Pulse",
+    width: 960.0,
+    height: 540.0,
+    scale: 2.0,
+    fps_num: 60,
+    fps_den: 1,
+    duration_ns: dur_ns,
+    dark: true,
+    clear_r: 11.0 / 255.0,
+    clear_g: 14.0 / 255.0,
+    clear_b: 20.0 / 255.0,
+    grid,
+    cuts: [],
+    holds: [film_core::hold_window(film_core::ns_of_ms(5600.0), dur_ns, "end_hold")],
+    param_specs: param_specs(),
+    build: build_scene,
+    install_fonts: None,
+    audio: Some(build_audio),
+  }
+}

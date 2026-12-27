@@ -1,0 +1,283 @@
+// ITU-R BS.1770-4 K-weighting, gated integrated LUFS measurement, 4x oversampled true peak, and loudness mastering.
+
+let LN10 : Double = 2.30258509299404568402
+
+fn log10_d(x : Double) -> Double {
+  x.ln() / LN10
+}
+
+fn db_lin(db : Double) -> Double {
+  (10.0).pow(db / 20.0)
+}
+
+fn lin_to_db(x : Double) -> Double {
+  if x <= 1.0e-12 {
+    -120.0
+  } else {
+    20.0 * log10_d(x)
+  }
+}
+
+struct Biquad {
+  b0 : Double
+  b1 : Double
+  b2 : Double
+  a1 : Double
+  a2 : Double
+  mut z1 : Double
+  mut z2 : Double
+}
+
+fn Biquad::new(b0 : Double, b1 : Double, b2 : Double, a1 : Double, a2 : Double) -> Biquad {
+  Biquad::{ b0, b1, b2, a1, a2, z1: 0.0, z2: 0.0 }
+}
+
+fn Biquad::process(self : Biquad, x : Double) -> Double {
+  let y = self.b0 * x + self.z1
+  self.z1 = self.b1 * x - self.a1 * y + self.z2
+  self.z2 = self.b2 * x - self.a2 * y
+  y
+}
+
+// BS.1770-4 K-weighting stage 1 (high-shelf) and stage 2 (RLB high-pass) exact coefficients at 48 kHz.
+// For other sample rates, recompute bilinear transform from the analog spec.
+fn k_stage1_shelf(sample_rate : Int) -> Biquad {
+  if sample_rate == 48000 {
+    Biquad::new(
+      1.53512485958697,
+      -2.69169618940638,
+      1.19839281085285,
+      -1.69065929318241,
+      0.73248077421585,
+    )
+  } else {
+    let f0 = 1681.974450955533
+    let g_db = 3.999843853973347
+    let q = 0.7071752369554196
+    let k = (3.1415926535897932 * f0 / sample_rate.to_double()).tan()
+    let vh = (10.0).pow(g_db / 20.0)
+    let vb = vh.pow(0.4996667741545416)
+    let a0 = 1.0 + k / q + k * k
+    Biquad::new(
+      (vh + vb * k / q + k * k) / a0,
+      2.0 * (k * k - vh) / a0,
+      (vh - vb * k / q + k * k) / a0,
+      2.0 * (k * k - 1.0) / a0,
+      (1.0 - k / q + k * k) / a0,
+    )
+  }
+}
+
+fn k_stage2_highpass(sample_rate : Int) -> Biquad {
+  if sample_rate == 48000 {
+    Biquad::new(
+      1.0,
+      -2.0,
+      1.0,
+      -1.99004745483398,
+      0.99007225036621,
+    )
+  } else {
+    let f0 = 38.13547087602444
+    let q = 0.5003270373238773
+    let k = (3.1415926535897932 * f0 / sample_rate.to_double()).tan()
+    let a0 = 1.0 + k / q + k * k
+    Biquad::new(
+      1.0,
+      -2.0,
+      1.0,
+      2.0 * (k * k - 1.0) / a0,
+      (1.0 - k / q + k * k) / a0,
+    )
+  }
+}
+
+/// Measure integrated loudness in LUFS per ITU-R BS.1770-4 (400 ms blocks, 75% overlap, -70/-10 LU gates).
+/// Returns `-120.0` for strict digital silence.
+pub fn measure_lufs(buf : AudioBuffer) -> Double {
+  let n = buf.frames()
+  if n == 0 || buf.sample_rate <= 0 {
+    return -120.0
+  }
+  let s1_l = k_stage1_shelf(buf.sample_rate)
+  let s2_l = k_stage2_highpass(buf.sample_rate)
+  let s1_r = k_stage1_shelf(buf.sample_rate)
+  let s2_r = k_stage2_highpass(buf.sample_rate)
+  let sq : Array[Double] = []
+  for i in 0..<n {
+    let yl = s2_l.process(s1_l.process(buf.left[i]))
+    let yr = s2_r.process(s1_r.process(buf.right[i]))
+    sq.push(yl * yl + yr * yr)
+  }
+  let block_len = (buf.sample_rate * 4) / 10 // 400 ms
+  let step_len = buf.sample_rate / 10 // 100 ms (75% overlap)
+  let blocks : Array[Double] = []
+  if n < block_len {
+    let mut sum = 0.0
+    for i in 0..<n {
+      sum = sum + sq[i]
+    }
+    let ms = sum / n.to_double()
+    if ms <= 1.0e-12 {
+      return -120.0
+    }
+    return -0.691 + 10.0 * log10_d(ms)
+  }
+  let mut pos = 0
+  while pos + block_len <= n {
+    let mut sum = 0.0
+    for i in pos..<(pos + block_len) {
+      sum = sum + sq[i]
+    }
+    blocks.push(sum / block_len.to_double())
+    pos += step_len
+  }
+  let abs_gate = (10.0).pow((-70.0 + 0.691) / 10.0)
+  let mut abs_sum = 0.0
+  let mut abs_cnt = 0
+  for z in blocks {
+    if z > abs_gate {
+      abs_sum = abs_sum + z
+      abs_cnt += 1
+    }
+  }
+  if abs_cnt == 0 {
+    return -120.0
+  }
+  let l_abs = -0.691 + 10.0 * log10_d(abs_sum / abs_cnt.to_double())
+  let rel_gate = (10.0).pow((l_abs - 10.0 + 0.691) / 10.0)
+  let mut rel_sum = 0.0
+  let mut rel_cnt = 0
+  for z in blocks {
+    if z > abs_gate && z > rel_gate {
+      rel_sum = rel_sum + z
+      rel_cnt += 1
+    }
+  }
+  if rel_cnt == 0 {
+    return -120.0
+  }
+  -0.691 + 10.0 * log10_d(rel_sum / rel_cnt.to_double())
+}
+
+// 4-point Catmull-Rom 4x oversampled inter-sample peak estimate for a channel.
+fn channel_true_peak(samples : Array[Double]) -> Double {
+  let n = samples.length()
+  let mut peak = 0.0
+  for i in 0..<n {
+    let a = if samples[i] < 0.0 { -samples[i] } else { samples[i] }
+    if a > peak {
+      peak = a
+    }
+    if i >= 1 && i + 2 < n {
+      let y0 = samples[i - 1]
+      let y1 = samples[i]
+      let y2 = samples[i + 1]
+      let y3 = samples[i + 2]
+      for sub in 1..<4 {
+        let t = sub.to_double() * 0.25
+        let t2 = t * t
+        let t3 = t2 * t
+        let v = 0.5 * (
+          (2.0 * y1) +
+          (-y0 + y2) * t +
+          (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2 +
+          (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3
+        )
+        let av = if v < 0.0 { -v } else { v }
+        if av > peak {
+          peak = av
+        }
+      }
+    }
+  }
+  peak
+}
+
+/// Measure 4x oversampled true peak in dBTP (`-120.0` for silence).
+pub fn true_peak_dbtp(buf : AudioBuffer) -> Double {
+  let pl = channel_true_peak(buf.left)
+  let pr = channel_true_peak(buf.right)
+  let p = if pl > pr { pl } else { pr }
+  lin_to_db(p)
+}
+
+pub struct MasterResult {
+  pub buffer : AudioBuffer
+  pub input_lufs : Double
+  pub output_lufs : Double
+  pub true_peak_dbtp : Double
+  pub applied_gain_db : Double
+}
+
+/// Soft-knee lookahead-style envelope limiter keeping true peaks at or below `ceiling`.
+fn apply_smooth_limiter(buf : AudioBuffer, ceiling : Double) -> Unit {
+  let n = buf.frames()
+  let sr = buf.sample_rate.to_double()
+  let rel = (-1.0 / (0.045 * sr)).exp()
+  let mut g = 1.0
+  for i in 0..<n {
+    let al = if buf.left[i] < 0.0 { -buf.left[i] } else { buf.left[i] }
+    let ar = if buf.right[i] < 0.0 { -buf.right[i] } else { buf.right[i] }
+    let p = if al > ar { al } else { ar }
+    let target = if p > ceiling { ceiling / p } else { 1.0 }
+    if target < g {
+      g = target
+    } else {
+      g = rel * g + (1.0 - rel) * target
+    }
+    buf.left[i] = buf.left[i] * g
+    buf.right[i] = buf.right[i] * g
+  }
+  // Guarantee no inter-sample excursion exceeds ceiling after gentle limiting.
+  let tp = true_peak_dbtp(buf)
+  let tp_lin = db_lin(tp)
+  if tp_lin > ceiling && tp_lin > 0.0 {
+    let trim = ceiling / tp_lin
+    for i in 0..<n {
+      buf.left[i] = buf.left[i] * trim
+      buf.right[i] = buf.right[i] * trim
+    }
+  }
+}
+
+/// Master `buf` toward `target_lufs` (default `-16.0`) with smooth true-peak limiting at `ceiling_dbtp`
+/// (default `-1.5` dBTP, leaving headroom for AAC encoding).
+/// Strict silence stays strictly zero (never boosted or given noise floor).
+pub fn master_loudness(
+  buf : AudioBuffer,
+  target_lufs : Double = -16.0,
+  ceiling_dbtp : Double = -1.5,
+) -> MasterResult {
+  let out = buf.clone()
+  let in_lufs = measure_lufs(out)
+  if in_lufs <= -100.0 || out.peak_abs() == 0.0 {
+    return MasterResult::{
+      buffer: out,
+      input_lufs: -120.0,
+      output_lufs: -120.0,
+      true_peak_dbtp: -120.0,
+      applied_gain_db: 0.0,
+    }
+  }
+  let ceiling_lin = db_lin(ceiling_dbtp)
+  let desired_db = target_lufs - in_lufs
+  // Bound extreme boost on very sparse SFX beds to avoid amplifying tiny artifacts.
+  let gain_db = if desired_db > 24.0 { 24.0 } else if desired_db < -24.0 { -24.0 } else { desired_db }
+  let gain_lin = db_lin(gain_db)
+  let n = out.frames()
+  for i in 0..<n {
+    out.left[i] = out.left[i] * gain_lin
+    out.right[i] = out.right[i] * gain_lin
+  }
+  apply_smooth_limiter(out, ceiling_lin)
+  let out_lufs = measure_lufs(out)
+  let out_tp = true_peak_dbtp(out)
+  MasterResult::{
+    buffer: out,
+    input_lufs: in_lufs,
+    output_lufs: out_lufs,
+    true_peak_dbtp: out_tp,
+    applied_gain_db: gain_db,
+  }
+}

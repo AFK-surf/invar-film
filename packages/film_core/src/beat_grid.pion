@@ -1,0 +1,84 @@
+// Shared BPM + offset + named cue marker beat grid used by both animation and audio synthesis.
+
+pub struct CueMarker {
+  pub name : String
+  pub time_ns : Int64
+}
+
+pub struct BeatGrid {
+  pub bpm : Double
+  pub offset_ns : Int64
+  pub beats_per_bar : Int
+  pub cues : Array[CueMarker]
+}
+
+pub fn BeatGrid::new(
+  bpm : Double,
+  offset_ns : Int64 = 0L,
+  beats_per_bar : Int = 4,
+  cues : Array[CueMarker] = [],
+) -> BeatGrid {
+  if bpm <= 0.0 {
+    panic("BeatGrid::new: bpm must be positive")
+  }
+  let bpb = if beats_per_bar > 0 { beats_per_bar } else { 4 }
+  BeatGrid::{ bpm, offset_ns, beats_per_bar: bpb, cues }
+}
+
+/// Return a new BeatGrid with an added or replaced named cue marker.
+pub fn BeatGrid::with_cue(self : BeatGrid, name : String, time_ns : Int64) -> BeatGrid {
+  let next : Array[CueMarker] = []
+  let mut replaced = false
+  for c in self.cues {
+    if c.name == name {
+      next.push(CueMarker::{ name, time_ns })
+      replaced = true
+    } else {
+      next.push(c)
+    }
+  }
+  if !replaced {
+    next.push(CueMarker::{ name, time_ns })
+  }
+  BeatGrid::{ bpm: self.bpm, offset_ns: self.offset_ns, beats_per_bar: self.beats_per_bar, cues: next }
+}
+
+/// Duration of one beat in nanoseconds.
+pub fn BeatGrid::beat_len_ns(self : BeatGrid) -> Int64 {
+  ns_of_sec(60.0 / self.bpm)
+}
+
+/// Timestamp in nanoseconds of beat `b` (0-based, fractional allowed).
+pub fn BeatGrid::beat_ns(self : BeatGrid, b : Double) -> Int64 {
+  let delta = ns_of_sec(b * 60.0 / self.bpm)
+  self.offset_ns + delta
+}
+
+/// Timestamp in nanoseconds of bar `bar` (0-based).
+pub fn BeatGrid::bar_ns(self : BeatGrid, bar : Int) -> Int64 {
+  self.beat_ns((bar * self.beats_per_bar).to_double())
+}
+
+/// Look up a named cue marker timestamp.
+pub fn BeatGrid::cue_ns(self : BeatGrid, name : String) -> Option[Int64] {
+  for c in self.cues {
+    if c.name == name {
+      return Some(c.time_ns)
+    }
+  }
+  None
+}
+
+/// Normalized linear progress of `t_ns` inside `[a_ns, b_ns]`, clamped to `[0.0, 1.0]`.
+pub fn phase_between(t_ns : Int64, a_ns : Int64, b_ns : Int64) -> Double {
+  if b_ns <= a_ns {
+    return if t_ns >= b_ns { 1.0 } else { 0.0 }
+  }
+  if t_ns <= a_ns {
+    return 0.0
+  }
+  if t_ns >= b_ns {
+    return 1.0
+  }
+  (t_ns - a_ns).to_double() / (b_ns - a_ns).to_double()
+}

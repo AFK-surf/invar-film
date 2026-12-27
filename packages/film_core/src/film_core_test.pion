@@ -1,0 +1,135 @@
+test "clock exact integer frame timestamps without drift" {
+  assert(frame_time_ns(0, 60, 1) == 0L)
+  assert(frame_time_ns(60, 60, 1) == 1000000000L)
+  assert(frame_time_ns(360, 60, 1) == 6000000000L)
+  // NTSC 29.97 (30000/1001): 30000 frames = exact 1001 seconds.
+  assert(frame_time_ns(30000, 30000, 1001) == 1001000000000L)
+  assert(total_frames(ns_of_sec(6.0), 60, 1) == 360)
+  assert(total_frames(ns_of_sec(1.0) + 1L, 60, 1) == 61)
+  assert(frame_index_at(frame_time_ns(123, 60, 1), 60, 1) == 123)
+  assert(time_us_of_ns(1234567L) == 1235L)
+}
+
+test "beat grid bpm, bars, and named cues" {
+  let g = BeatGrid::new(120.0, offset_ns=ns_of_ms_i64(250L), beats_per_bar=4)
+    .with_cue("impact", ns_of_ms_i64(1800L))
+  assert(g.beat_len_ns() == 500000000L)
+  assert(g.beat_ns(0.0) == 250000000L)
+  assert(g.beat_ns(2.0) == 1250000000L)
+  assert(g.bar_ns(1) == 2250000000L)
+  match g.cue_ns("impact") {
+    Some(t) => assert(t == 1800000000L)
+    None => panic("expected impact cue")
+  }
+  assert(g.cue_ns("missing").is_none())
+  assert(phase_between(500L, 0L, 1000L) == 0.5)
+  assert(phase_between(-10L, 0L, 1000L) == 0.0)
+  assert(phase_between(2000L, 0L, 1000L) == 1.0)
+}
+
+test "seq window stagger and cut/hold blur gating" {
+  assert(stagger(3, 50000000L) == 150000000L)
+  let cuts = [cut_window(1000L, 1020L, label="scene_cut")]
+  let holds = [hold_window(2000L, 2500L, label="freeze")]
+  assert(in_cut_window(1010L, cuts))
+  assert(!in_cut_window(1020L, cuts))
+  assert(in_hold_window(2250L, holds))
+  assert(shutter_overlaps_cut_or_hold(995L, 1005L, cuts, holds))
+  assert(!shutter_overlaps_cut_or_hold(500L, 600L, cuts, holds))
+}
+
+test "easings and deterministic springs" {
+  assert(ease_linear(0.25) == 0.25)
+  assert(ease_in_out_cubic(0.0) == 0.0)
+  assert(ease_in_out_cubic(0.5) == 0.5)
+  assert(ease_in_out_cubic(1.0) == 1.0)
+  assert(ease_out_expo(1.0) == 1.0)
+  assert(ease_out_circ(0.0) == 0.0)
+  let snap_mid = ease_snap(0.25)
+  assert(snap_mid > 0.6 && snap_mid <= 1.0)
+  let whip_mid = ease_whip(0.5)
+  assert(whip_mid > 0.05 && whip_mid < 0.95)
+  let sp = spring_snappy()
+  assert(sp.sample(0.0) == 0.0)
+  let settled = sp.sample(2.0)
+  assert(settled > 0.999 && settled < 1.001)
+  let s1 = spring_tactile().sample(0.12)
+  let s2 = spring_tactile().sample_ns(ns_of_ms_i64(120L))
+  let diff = if s1 > s2 { s1 - s2 } else { s2 - s1 }
+  assert(diff < 1.0e-9)
+}
+
+test "linear light color conversion and hex parsing" {
+  assert(srgb_to_linear(0.0) == 0.0)
+  assert(srgb_to_linear(1.0) == 1.0)
+  let lin = srgb_to_linear(0.5)
+  assert(lin > 0.21 && lin < 0.22)
+  let rt = linear_to_srgb(lin)
+  let err = if rt > 0.5 { rt - 0.5 } else { 0.5 - rt }
+  assert(err < 1.0e-6)
+  match parse_hex_rgba("#2563EB") {
+    Ok(c) => {
+      assert(hex_of_rgba(c) == "#2563EB")
+      let (r, g, b, a) = unpack_rgba8(c)
+      assert(r == 0x25 && g == 0x63 && b == 0xEB && a == 255)
+    }
+    Err(e) => panic(e)
+  }
+  match parse_hex_rgba("#FFF") {
+    Ok(c) => assert(c == 0xFFFFFFFFL)
+    Err(e) => panic(e)
+  }
+  assert(parse_hex_rgba("#12").is_err())
+  // Linear midpoint between black and white is ~188 in sRGB (brighter than gamma-naive 128).
+  let mid = lerp_linear_rgba(0x000000FFL, 0xFFFFFFFFL, 0.5)
+  let (mr, _, _, _) = unpack_rgba8(mid)
+  assert(mr >= 186 && mr <= 190)
+}
+
+test "params schema, relative time offsets, JSON, and strict errors" {
+  let specs = [
+    float_param("zoom", "Camera Zoom", 1.0, 0.5, 2.0),
+    int_param("bars", "Bar Count", 16, 4, 64),
+    time_ms_param("hit_ms", "Hit Offset", 1200L, 0L, 5000L),
+    choice_param("theme", "Theme", "dark", ["dark", "light"]),
+    color_param("accent", "Accent", "#FF6B35"),
+    string_param("title", "Title", "Pulse", max_len=32),
+  ]
+  let schema = schema_json(specs)
+  assert(schema.contains("\"key\":\"hit_ms\""))
+  assert(schema.contains("\"type\":\"time_ms\""))
+  let resolved = resolve_params(
+    specs,
+    [("accent", "#2563EB"), ("hit_ms", "+350ms"), ("zoom", "1.18")],
+    json_text="{\"bars\":24,\"theme\":\"light\"}",
+  )
+  match resolved {
+    Ok(v) => {
+      assert(v.get_color_hex("accent") == "#2563EB")
+      assert(v.get_time_ms("hit_ms") == 1550L)
+      assert(v.get_int("bars") == 24)
+      assert(v.get_choice("theme") == "light")
+      let z = v.get_float("zoom")
+      assert(z > 1.179 && z < 1.181)
+    }
+    Err(e) => panic(e)
+  }
+  // Relative negative offset
+  match resolve_params(specs, [("hit_ms", "-200ms")]) {
+    Ok(v) => assert(v.get_time_ms("hit_ms") == 1000L)
+    Err(e) => panic(e)
+  }
+  // Absolute time override
+  match resolve_params(specs, [("hit_ms", "2500ms")]) {
+    Ok(v) => assert(v.get_time_ms("hit_ms") == 2500L)
+    Err(e) => panic(e)
+  }
+  // Unknown key must error
+  assert(resolve_params(specs, [("nope", "1")]).is_err())
+  // Out-of-range float must error
+  assert(resolve_params(specs, [("zoom", "5.0")]).is_err())
+  // Invalid choice must error
+  assert(resolve_params(specs, [("theme", "neon")]).is_err())
+  // Out-of-range time offset must error
+  assert(resolve_params(specs, [("hit_ms", "-2000ms")]).is_err())
+}
