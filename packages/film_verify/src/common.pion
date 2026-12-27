@@ -2,6 +2,7 @@
 // pure-Pion SHA-256, linear-light LUTs, drawing primitives, and crisp 5x7 bitmap text.
 
 import "ffmpeg"
+import "film_audio"
 import "film_core"
 import "film_encode"
 import "film_host"
@@ -12,6 +13,16 @@ import "webp"
 
 pub let max_canvas_bytes_i64 : Int64 = 268435456L // 256 MiB
 pub let max_i32_i64 : Int64 = 2147483647L
+pub let mono_lufs_corr_db : Double = 3.010299956639812 // 10 * log10(2) when mono is duplicated to L/R
+
+pub fn measure_lufs_mono_aware(buf : film_audio::AudioBuffer, is_mono : Bool) -> Result[Double, String] {
+  let raw_lufs = film_audio::try_measure_lufs(buf)?
+  if is_mono && raw_lufs > -100.0 {
+    Ok(raw_lufs - mono_lufs_corr_db)
+  } else {
+    Ok(raw_lufs)
+  }
+}
 
 pub fn fps_exact_eq(n1 : Int, d1 : Int, n2 : Int, d2 : Int) -> Bool {
   if n1 <= 0 || d1 <= 0 || n2 <= 0 || d2 <= 0 {
@@ -37,6 +48,38 @@ pub fn check_cfr_interval_ok(prev_pts_us : Int64, cur_pts_us : Int64, fps_num : 
   }
   let delta = (cur_pts_us - prev_pts_us).to_double()
   (delta - expected).abs() <= 1500.0
+}
+
+/// Verify both adjacent inter-frame spacing (<= 1.5 ms) and cumulative drift relative to the
+/// rational timeline `first_pts_us + frame_idx * 1e6 * fps_den / fps_num` (<= 2.5 ms).
+pub fn check_cfr_pts_ok(
+  first_pts_us : Int64,
+  frame_idx : Int,
+  cur_pts_us : Int64,
+  prev_pts_us : Int64,
+  fps_num : Int,
+  fps_den : Int,
+) -> Bool {
+  if fps_num <= 0 || fps_den <= 0 || frame_idx < 0 {
+    return false
+  }
+  if frame_idx > 0 && !check_cfr_interval_ok(prev_pts_us, cur_pts_us, fps_num, fps_den) {
+    return false
+  }
+  let expected_off_us = (frame_idx.to_double() * 1000000.0 * fps_den.to_double()) / fps_num.to_double()
+  let actual_off_us = (cur_pts_us - first_pts_us).to_double()
+  (actual_off_us - expected_off_us).abs() <= 2500.0
+}
+
+pub fn check_cfr_last_dur_ok(dur_us : Int64, fps_num : Int, fps_den : Int) -> Bool {
+  if dur_us <= 0L {
+    return true
+  }
+  let expected = frame_interval_us(fps_num, fps_den)
+  if expected <= 0.0 {
+    return false
+  }
+  (dur_us.to_double() - expected).abs() <= 2500.0
 }
 
 pub fn check_canvas_budget_i64(w_i64 : Int64, h_i64 : Int64, label : String) -> Result[(Int, Int), String] {

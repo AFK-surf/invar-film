@@ -27,6 +27,8 @@ pub struct QaReport {
   pub video_ms : Double
   pub audio_ms : Double
   pub av_offset_ms : Double
+  pub av_start_offset_ms : Double
+  pub av_end_offset_ms : Double
   pub min_luma : Double
   pub max_luma : Double
   pub max_flashes_per_sec : Int
@@ -70,6 +72,8 @@ pub fn QaReport::to_json(self : QaReport) -> String {
   "\"video_ms\":" + fmt_fixed(self.video_ms, 2) + "," +
   "\"audio_ms\":" + fmt_fixed(self.audio_ms, 2) + "," +
   "\"av_offset_ms\":" + fmt_fixed(self.av_offset_ms, 2) + "," +
+  "\"av_start_offset_ms\":" + fmt_fixed(self.av_start_offset_ms, 2) + "," +
+  "\"av_end_offset_ms\":" + fmt_fixed(self.av_end_offset_ms, 2) + "," +
   "\"min_luma\":" + fmt_fixed(self.min_luma, 4) + "," +
   "\"max_luma\":" + fmt_fixed(self.max_luma, 4) + "," +
   "\"max_flashes_per_sec\":" + self.max_flashes_per_sec.to_string() + "," +
@@ -102,6 +106,8 @@ pub fn QaReport::format_text(self : QaReport) -> String {
     sb.write_string(
       "audio(" + self.audio_source + "): dur=" + fmt_fixed(self.audio_ms, 1) + "ms" +
       " av_offset=" + fmt_fixed(self.av_offset_ms, 1) + "ms" +
+      " start_offset=" + fmt_fixed(self.av_start_offset_ms, 1) + "ms" +
+      " end_offset=" + fmt_fixed(self.av_end_offset_ms, 1) + "ms" +
       " lufs=" + fmt_fixed(self.lufs, 2) +
       " tp=" + fmt_fixed(self.true_peak_dbtp, 2) + "dBTP" +
       " clicks=" + self.click_count.to_string() + "\n",
@@ -116,8 +122,6 @@ pub fn QaReport::format_text(self : QaReport) -> String {
 fn amp_to_dbfs(a : Double) -> Double {
   if a <= 1.0e-6 { -120.0 } else { 20.0 * (a.ln() / 2.30258509299404568402) }
 }
-
-let mono_lufs_corr_db : Double = 3.010299956639812 // 10 * log10(2) when mono is duplicated to L/R
 
 struct EmbeddedAudioInfo {
   buf : film_audio::AudioBuffer
@@ -272,19 +276,6 @@ fn frame_mad(a : Bytes, b : Bytes) -> Double {
   sum.to_double() / (px.to_int64() * 3L).to_double()
 }
 
-fn hist_max_over_quarter(hist : FixedArray[Int], n_px : Int) -> Int {
-  let mut acc = 0
-  let mut k = 32
-  while k >= 1 {
-    acc = acc + hist[k]
-    if acc * 4 > n_px {
-      return k
-    }
-    k = k - 1
-  }
-  0
-}
-
 fn bump_flash_hist(cnt : FixedArray[Int], hist : FixedArray[Int], p : Int, delta : Int) -> Unit {
   let old_c = cnt[p]
   let old_b = if old_c > 32 { 32 } else { old_c }
@@ -294,6 +285,312 @@ fn bump_flash_hist(cnt : FixedArray[Int], hist : FixedArray[Int], p : Int, delta
   if old_b != new_b {
     hist[old_b] = hist[old_b] - 1
     hist[new_b] = hist[new_b] + 1
+  }
+}
+
+/// Streaming WCAG 2.3.1 flicker detector using per-pixel monotonic local-extremum tracking,
+/// a 10° visual-field 2D prefix-sum window (`ceil(gw*341/1024) x ceil(gh*256/768)`),
+/// and eager slot clearing + compaction for bounded 1-second memory usage.
+pub struct FlickerTracker {
+  pub gw : Int
+  pub gh : Int
+  pub win_w : Int
+  pub win_h : Int
+  pub win_area : Int
+  pub n_px : Int
+  lum_prev : FixedArray[Double]
+  lum_lo : FixedArray[Double]
+  lum_hi : FixedArray[Double]
+  lum_dir : FixedArray[Int]
+  red_prev : FixedArray[Double]
+  red_prev_sat : FixedArray[Bool]
+  red_lo : FixedArray[Double]
+  red_hi : FixedArray[Double]
+  red_lo_sat : FixedArray[Bool]
+  red_hi_sat : FixedArray[Bool]
+  red_dir : FixedArray[Int]
+  lum_cnt : FixedArray[Int]
+  red_cnt : FixedArray[Int]
+  lum_hist : FixedArray[Int]
+  red_hist : FixedArray[Int]
+  ps : FixedArray[Int]
+  mut win_pts : Array[Int64]
+  mut win_lum_idx : Array[Array[Int]]
+  mut win_red_idx : Array[Array[Int]]
+  mut win_head : Int
+  mut has_first : Bool
+  mut max_lum_flashes : Int
+  mut max_red_flashes : Int
+}
+
+pub fn FlickerTracker::new(gw : Int, gh : Int) -> FlickerTracker {
+  let n_px = gw * gh
+  let ww_raw = (gw * 341 + 1023) / 1024
+  let wh_raw = (gh * 256 + 767) / 768
+  let win_w = if ww_raw < 1 { 1 } else if ww_raw > gw { gw } else { ww_raw }
+  let win_h = if wh_raw < 1 { 1 } else if wh_raw > gh { gh } else { wh_raw }
+  let lum_hist = FixedArray::make(33, 0)
+  let red_hist = FixedArray::make(33, 0)
+  lum_hist[0] = n_px
+  red_hist[0] = n_px
+  FlickerTracker::{
+    gw,
+    gh,
+    win_w,
+    win_h,
+    win_area: win_w * win_h,
+    n_px,
+    lum_prev: FixedArray::make(n_px, 0.0),
+    lum_lo: FixedArray::make(n_px, 0.0),
+    lum_hi: FixedArray::make(n_px, 0.0),
+    lum_dir: FixedArray::make(n_px, 0),
+    red_prev: FixedArray::make(n_px, 0.0),
+    red_prev_sat: FixedArray::make(n_px, false),
+    red_lo: FixedArray::make(n_px, 0.0),
+    red_hi: FixedArray::make(n_px, 0.0),
+    red_lo_sat: FixedArray::make(n_px, false),
+    red_hi_sat: FixedArray::make(n_px, false),
+    red_dir: FixedArray::make(n_px, 0),
+    lum_cnt: FixedArray::make(n_px, 0),
+    red_cnt: FixedArray::make(n_px, 0),
+    lum_hist,
+    red_hist,
+    ps: FixedArray::make((gw + 1) * (gh + 1), 0),
+    win_pts: [],
+    win_lum_idx: [],
+    win_red_idx: [],
+    win_head: 0,
+    has_first: false,
+    max_lum_flashes: 0,
+    max_red_flashes: 0,
+  }
+}
+
+pub fn FlickerTracker::queue_len(self : FlickerTracker) -> Int {
+  self.win_pts.length()
+}
+
+pub fn FlickerTracker::max_lum(self : FlickerTracker) -> Int {
+  self.max_lum_flashes
+}
+
+pub fn FlickerTracker::max_red(self : FlickerTracker) -> Int {
+  self.max_red_flashes
+}
+
+pub fn FlickerTracker::max_flashes(self : FlickerTracker) -> Int {
+  if self.max_lum_flashes >= self.max_red_flashes { self.max_lum_flashes } else { self.max_red_flashes }
+}
+
+fn FlickerTracker::has_window_at_least(self : FlickerTracker, cnt : FixedArray[Int], k : Int) -> Bool {
+  let gw = self.gw
+  let gh = self.gh
+  let stride = gw + 1
+  let ps = self.ps
+  for y in 0..<gh {
+    let mut row_acc = 0
+    let src_row = y * gw
+    let dst_row = (y + 1) * stride
+    let prev_row = y * stride
+    ps[dst_row] = 0
+    for x in 0..<gw {
+      if cnt[src_row + x] >= k {
+        row_acc = row_acc + 1
+      }
+      ps[dst_row + x + 1] = ps[prev_row + x + 1] + row_acc
+    }
+  }
+  let ww = self.win_w
+  let wh = self.win_h
+  let limit = self.win_area
+  let max_y = gh - wh
+  let max_x = gw - ww
+  for y0 in 0..=max_y {
+    let r0 = y0 * stride
+    let r1 = (y0 + wh) * stride
+    for x0 in 0..=max_x {
+      let x1 = x0 + ww
+      let s = ps[r1 + x1] - ps[r0 + x1] - ps[r1 + x0] + ps[r0 + x0]
+      if s * 4 > limit {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn FlickerTracker::window_max(
+  self : FlickerTracker,
+  cnt : FixedArray[Int],
+  hist : FixedArray[Int],
+  cur_best : Int,
+) -> Int {
+  let mut ge_cnt = 0
+  let mut k = 32
+  while k > cur_best {
+    ge_cnt = ge_cnt + hist[k]
+    if ge_cnt * 4 > self.win_area && self.has_window_at_least(cnt, k) {
+      return k
+    }
+    k = k - 1
+  }
+  cur_best
+}
+
+fn FlickerTracker::evict_and_compact(self : FlickerTracker, cur_pts_us : Int64) -> Unit {
+  while self.win_head < self.win_pts.length() && cur_pts_us - self.win_pts[self.win_head] >= 1000000L {
+    let hi = self.win_head
+    for p in self.win_lum_idx[hi] { bump_flash_hist(self.lum_cnt, self.lum_hist, p, -1) }
+    for p in self.win_red_idx[hi] { bump_flash_hist(self.red_cnt, self.red_hist, p, -1) }
+    self.win_lum_idx[hi] = []
+    self.win_red_idx[hi] = []
+    self.win_head = hi + 1
+  }
+  if self.win_head >= 64 {
+    let n_pts : Array[Int64] = []
+    let n_lum : Array[Array[Int]] = []
+    let n_red : Array[Array[Int]] = []
+    for k in self.win_head..<self.win_pts.length() {
+      n_pts.push(self.win_pts[k])
+      n_lum.push(self.win_lum_idx[k])
+      n_red.push(self.win_red_idx[k])
+    }
+    self.win_pts = n_pts
+    self.win_lum_idx = n_lum
+    self.win_red_idx = n_red
+    self.win_head = 0
+  }
+}
+
+pub fn FlickerTracker::push_frame(
+  self : FlickerTracker,
+  grid_rgba : Bytes,
+  lut : FixedArray[Double],
+  cur_pts_us : Int64,
+) -> Unit {
+  let frame_lum_flashes : Array[Int] = []
+  let frame_red_flashes : Array[Int] = []
+  for p in 0..<self.n_px {
+    let off = p * 4
+    let rl = lut[grid_rgba[off].to_int() & 0xFF]
+    let gl = lut[grid_rgba[off + 1].to_int() & 0xFF]
+    let bl = lut[grid_rgba[off + 2].to_int() & 0xFF]
+    let l = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
+    let rgb_sum = rl + gl + bl
+    let is_sat_red = rgb_sum > 1.0e-6 && (rl / rgb_sum) >= 0.8
+    let rv_raw = (rl - gl - bl) * 320.0
+    let red_val = if rv_raw > 0.0 { rv_raw } else { 0.0 }
+    if !self.has_first {
+      self.lum_prev[p] = l
+      self.lum_lo[p] = l
+      self.lum_hi[p] = l
+      self.lum_dir[p] = 0
+      self.red_prev[p] = red_val
+      self.red_prev_sat[p] = is_sat_red
+      self.red_lo[p] = red_val
+      self.red_hi[p] = red_val
+      self.red_lo_sat[p] = is_sat_red
+      self.red_hi_sat[p] = is_sat_red
+      self.red_dir[p] = 0
+    } else {
+      // Luminance monotonic local-extremum tracking (fixes sub-threshold drifts like 0.20->0.13<->0.27).
+      let ld = self.lum_dir[p]
+      if ld == 0 {
+        if l < self.lum_lo[p] { self.lum_lo[p] = l }
+        if l > self.lum_hi[p] { self.lum_hi[p] = l }
+        if l - self.lum_lo[p] >= 0.10 && self.lum_lo[p] < 0.80 {
+          self.lum_dir[p] = 1
+          self.lum_prev[p] = l
+        } else if self.lum_hi[p] - l >= 0.10 && l < 0.80 {
+          self.lum_dir[p] = -1
+          self.lum_prev[p] = l
+        }
+      } else if ld > 0 {
+        if l >= self.lum_prev[p] {
+          self.lum_prev[p] = l
+        } else if self.lum_prev[p] - l >= 0.10 && l < 0.80 {
+          frame_lum_flashes.push(p)
+          self.lum_dir[p] = 0
+          self.lum_lo[p] = l
+          self.lum_hi[p] = l
+          self.lum_prev[p] = l
+        }
+      } else {
+        if l <= self.lum_prev[p] {
+          self.lum_prev[p] = l
+        } else if l - self.lum_prev[p] >= 0.10 && self.lum_prev[p] < 0.80 {
+          frame_lum_flashes.push(p)
+          self.lum_dir[p] = 0
+          self.lum_lo[p] = l
+          self.lum_hi[p] = l
+          self.lum_prev[p] = l
+        }
+      }
+
+      // Saturated red monotonic local-extremum tracking.
+      let rd = self.red_dir[p]
+      if rd == 0 {
+        if red_val < self.red_lo[p] {
+          self.red_lo[p] = red_val
+          self.red_lo_sat[p] = is_sat_red
+        }
+        if red_val > self.red_hi[p] {
+          self.red_hi[p] = red_val
+          self.red_hi_sat[p] = is_sat_red
+        }
+        if (self.red_lo_sat[p] || is_sat_red) && red_val - self.red_lo[p] >= 20.0 {
+          self.red_dir[p] = 1
+          self.red_prev[p] = red_val
+          self.red_prev_sat[p] = is_sat_red
+        } else if (self.red_hi_sat[p] || is_sat_red) && self.red_hi[p] - red_val >= 20.0 {
+          self.red_dir[p] = -1
+          self.red_prev[p] = red_val
+          self.red_prev_sat[p] = is_sat_red
+        }
+      } else if rd > 0 {
+        if red_val >= self.red_prev[p] {
+          self.red_prev[p] = red_val
+          self.red_prev_sat[p] = is_sat_red
+        } else if (self.red_prev_sat[p] || is_sat_red) && self.red_prev[p] - red_val >= 20.0 {
+          frame_red_flashes.push(p)
+          self.red_dir[p] = 0
+          self.red_lo[p] = red_val
+          self.red_hi[p] = red_val
+          self.red_lo_sat[p] = is_sat_red
+          self.red_hi_sat[p] = is_sat_red
+          self.red_prev[p] = red_val
+          self.red_prev_sat[p] = is_sat_red
+        }
+      } else {
+        if red_val <= self.red_prev[p] {
+          self.red_prev[p] = red_val
+          self.red_prev_sat[p] = is_sat_red
+        } else if (self.red_prev_sat[p] || is_sat_red) && red_val - self.red_prev[p] >= 20.0 {
+          frame_red_flashes.push(p)
+          self.red_dir[p] = 0
+          self.red_lo[p] = red_val
+          self.red_hi[p] = red_val
+          self.red_lo_sat[p] = is_sat_red
+          self.red_hi_sat[p] = is_sat_red
+          self.red_prev[p] = red_val
+          self.red_prev_sat[p] = is_sat_red
+        }
+      }
+    }
+  }
+  if !self.has_first {
+    self.has_first = true
+    return
+  }
+  self.evict_and_compact(cur_pts_us)
+  if frame_lum_flashes.length() > 0 || frame_red_flashes.length() > 0 {
+    self.win_pts.push(cur_pts_us)
+    self.win_lum_idx.push(frame_lum_flashes)
+    self.win_red_idx.push(frame_red_flashes)
+    for p in frame_lum_flashes { bump_flash_hist(self.lum_cnt, self.lum_hist, p, 1) }
+    for p in frame_red_flashes { bump_flash_hist(self.red_cnt, self.red_hist, p, 1) }
+    self.max_lum_flashes = self.window_max(self.lum_cnt, self.lum_hist, self.max_lum_flashes)
+    self.max_red_flashes = self.window_max(self.red_cnt, self.red_hist, self.max_red_flashes)
   }
 }
 
@@ -340,22 +637,7 @@ pub fn run_video_qa(
   let mut analysis_h = vs.height
   let mut gw = 0
   let mut gh = 0
-  let mut n_px = 0
-  let mut lum_prev = FixedArray::make(0, 0.0)
-  let mut lum_dir = FixedArray::make(0, 0)
-  let mut red_prev = FixedArray::make(0, 0.0)
-  let mut red_prev_sat = FixedArray::make(0, false)
-  let mut red_dir = FixedArray::make(0, 0)
-  let mut lum_cnt = FixedArray::make(0, 0)
-  let mut red_cnt = FixedArray::make(0, 0)
-  let lum_hist = FixedArray::make(33, 0)
-  let red_hist = FixedArray::make(33, 0)
-  let win_pts : Array[Int64] = []
-  let win_lum_idx : Array[Array[Int]] = []
-  let win_red_idx : Array[Array[Int]] = []
-  let mut win_head = 0
-  let mut max_lum_flashes = 0
-  let mut max_red_flashes = 0
+  let mut tracker_opt : Option[FlickerTracker] = None
 
   let mut prev_rgba = Bytes::new(0)
   let mut prev2_rgba = Bytes::new(0)
@@ -368,7 +650,9 @@ pub fn run_video_qa(
   let mut v_last_pts_us = 0L
   let mut v_prev_pts_us = 0L
   let mut v_last_dur_us = (expected_frame_us + 0.5).to_int64()
+  let mut v_has_last_dur = false
   let mut v_gap_detected = false
+  let mut v_cfr_drift = false
 
   while true {
     match reader.read_frame() {
@@ -385,6 +669,8 @@ pub fn run_video_qa(
         } else {
           if (vf.pts_us - v_prev_pts_us).to_double() > expected_frame_us * 1.5 + 2000.0 {
             v_gap_detected = true
+          } else if !check_cfr_pts_ok(v_start_pts_us, frame_count, vf.pts_us, v_prev_pts_us, fps_num, fps_den) {
+            v_cfr_drift = true
           }
           vf.pts_us
         }
@@ -392,6 +678,7 @@ pub fn run_video_qa(
         v_last_pts_us = cur_pts
         if vf.duration_us > 0L {
           v_last_dur_us = vf.duration_us
+          v_has_last_dur = true
         }
 
         // Compute luma range and RGB max-channel variance (avoids flagging isoluminant color art).
@@ -422,96 +709,25 @@ pub fn run_video_qa(
           solid_frames.push(frame_count)
         }
 
-        // Per-pixel WCAG 2.3.1 luminance + saturated red flash detection on <= 160x90 grid.
-        if frame_count == 0 {
-          gw = if vf.width > 160 { 160 } else { vf.width }
-          gh = if vf.height > 90 { 90 } else { vf.height }
-          n_px = gw * gh
-          lum_prev = FixedArray::make(n_px, 0.0)
-          lum_dir = FixedArray::make(n_px, 0)
-          red_prev = FixedArray::make(n_px, 0.0)
-          red_prev_sat = FixedArray::make(n_px, false)
-          red_dir = FixedArray::make(n_px, 0)
-          lum_cnt = FixedArray::make(n_px, 0)
-          red_cnt = FixedArray::make(n_px, 0)
-          lum_hist[0] = n_px
-          red_hist[0] = n_px
+        // Per-pixel WCAG 2.3.1 luminance + saturated red flash detection on <= 160x90 grid (10° field window).
+        let tracker = match tracker_opt {
+          Some(t) => t
+          None => {
+            gw = if vf.width > 160 { 160 } else { vf.width }
+            gh = if vf.height > 90 { 90 } else { vf.height }
+            let t = FlickerTracker::new(gw, gh)
+            tracker_opt = Some(t)
+            t
+          }
         }
         let grid_rgba = if vf.width == gw && vf.height == gh {
           vf.rgba
         } else {
-          let tmp = Bytes::new(n_px * 4)
+          let tmp = Bytes::new(gw * gh * 4)
           blit_scaled_rgba(tmp, gw, gh, 0, 0, gw, gh, vf.rgba, vf.width, vf.height)
           tmp
         }
-        let frame_lum_flashes : Array[Int] = []
-        let frame_red_flashes : Array[Int] = []
-        for p in 0..<n_px {
-          let off = p * 4
-          let rl = lut[grid_rgba[off].to_int() & 0xFF]
-          let gl = lut[grid_rgba[off + 1].to_int() & 0xFF]
-          let bl = lut[grid_rgba[off + 2].to_int() & 0xFF]
-          let l = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
-          let rgb_sum = rl + gl + bl
-          let is_sat_red = rgb_sum > 1.0e-6 && (rl / rgb_sum) >= 0.8
-          let rv_raw = (rl - gl - bl) * 320.0
-          let red_val = if rv_raw > 0.0 { rv_raw } else { 0.0 }
-          if frame_count == 0 {
-            lum_prev[p] = l
-            red_prev[p] = red_val
-            red_prev_sat[p] = is_sat_red
-          } else {
-            let ldiff = l - lum_prev[p]
-            let aldiff = if ldiff < 0.0 { -ldiff } else { ldiff }
-            let darker = if l < lum_prev[p] { l } else { lum_prev[p] }
-            if aldiff >= 0.10 && darker < 0.80 {
-              let dir = if ldiff > 0.0 { 1 } else { -1 }
-              if lum_dir[p] == -dir {
-                frame_lum_flashes.push(p)
-                lum_dir[p] = 0
-              } else {
-                lum_dir[p] = dir
-              }
-              lum_prev[p] = l
-            } else if (lum_dir[p] > 0 && l > lum_prev[p]) || (lum_dir[p] < 0 && l < lum_prev[p]) {
-              lum_prev[p] = l
-            }
-
-            let rdiff = red_val - red_prev[p]
-            let ardiff = if rdiff < 0.0 { -rdiff } else { rdiff }
-            if (red_prev_sat[p] || is_sat_red) && ardiff >= 20.0 {
-              let rdir = if rdiff > 0.0 { 1 } else { -1 }
-              if red_dir[p] == -rdir {
-                frame_red_flashes.push(p)
-                red_dir[p] = 0
-              } else {
-                red_dir[p] = rdir
-              }
-              red_prev[p] = red_val
-              red_prev_sat[p] = is_sat_red
-            } else if (red_dir[p] > 0 && red_val > red_prev[p]) || (red_dir[p] < 0 && red_val < red_prev[p]) {
-              red_prev[p] = red_val
-              red_prev_sat[p] = is_sat_red
-            }
-          }
-        }
-
-        if frame_count > 0 && (frame_lum_flashes.length() > 0 || frame_red_flashes.length() > 0) {
-          win_pts.push(cur_pts)
-          win_lum_idx.push(frame_lum_flashes)
-          win_red_idx.push(frame_red_flashes)
-          for p in frame_lum_flashes { bump_flash_hist(lum_cnt, lum_hist, p, 1) }
-          for p in frame_red_flashes { bump_flash_hist(red_cnt, red_hist, p, 1) }
-          while win_head < win_pts.length() && cur_pts - win_pts[win_head] >= 1000000L {
-            for p in win_lum_idx[win_head] { bump_flash_hist(lum_cnt, lum_hist, p, -1) }
-            for p in win_red_idx[win_head] { bump_flash_hist(red_cnt, red_hist, p, -1) }
-            win_head = win_head + 1
-          }
-          let lf = hist_max_over_quarter(lum_hist, n_px)
-          let rf = hist_max_over_quarter(red_hist, n_px)
-          if lf > max_lum_flashes { max_lum_flashes = lf }
-          if rf > max_red_flashes { max_red_flashes = rf }
-        }
+        tracker.push_frame(grid_rgba, lut, cur_pts)
 
         // Freeze run & 3-frame isolated spike detection (`mad(i-1,i)` & `mad(i,i+1)` large, `mad(i-1,i+1)` small).
         if frame_count == 0 {
@@ -553,7 +769,13 @@ pub fn run_video_qa(
     return Err("video contains zero frames: " + video_path)
   }
 
-  let max_flashes = if max_lum_flashes >= max_red_flashes { max_lum_flashes } else { max_red_flashes }
+  if v_has_last_dur && !check_cfr_last_dur_ok(v_last_dur_us, fps_num, fps_den) {
+    v_cfr_drift = true
+  }
+  let (max_lum_flashes, max_red_flashes, max_flashes, win_w_out, win_h_out) = match tracker_opt {
+    Some(t) => (t.max_lum(), t.max_red(), t.max_flashes(), t.win_w, t.win_h)
+    None => (0, 0, 0, 0, 0)
+  }
   let v_end_pts_us = v_last_pts_us + v_last_dur_us
   let video_ms = if v_end_pts_us > v_start_pts_us && !v_gap_detected {
     (v_end_pts_us - v_start_pts_us).to_double() / 1000.0
@@ -572,7 +794,8 @@ pub fn run_video_qa(
     max_flashes <= 3,
     "max_flashes_per_sec=" + max_flashes.to_string() +
     " (lum=" + max_lum_flashes.to_string() + ", red=" + max_red_flashes.to_string() +
-    ", grid=" + gw.to_string() + "x" + gh.to_string() + ", limit <= 3)",
+    ", grid=" + gw.to_string() + "x" + gh.to_string() +
+    ", field10=" + win_w_out.to_string() + "x" + win_h_out.to_string() + ", limit <= 3)",
   )
   add_check(
     "solid_dead_frames",
@@ -637,6 +860,8 @@ pub fn run_video_qa(
 
   let mut audio_ms = 0.0
   let mut av_offset_ms = 0.0
+  let mut av_start_offset_ms = 0.0
+  let mut av_end_offset_ms = 0.0
   let mut lufs = -120.0
   let mut tp_dbtp = -120.0
   let mut clicks = 0
@@ -647,30 +872,18 @@ pub fn run_video_qa(
     Some(ea) => {
       let buf = ea.buf
       audio_ms = film_core::ms_of_ns(buf.duration_ns())
-      let dur_offset_ms = audio_ms - video_ms
-      let start_offset_ms = if ea.has_pts {
+      av_offset_ms = audio_ms - video_ms
+      av_start_offset_ms = if ea.has_pts {
         (ea.start_pts_us - v_start_pts_us).to_double() / 1000.0
       } else {
         0.0
       }
-      let end_offset_ms = if ea.has_pts {
+      av_end_offset_ms = if ea.has_pts {
         (ea.end_pts_us - v_end_pts_us).to_double() / 1000.0
       } else {
-        dur_offset_ms
+        av_offset_ms
       }
-      av_offset_ms = dur_offset_ms
-      if start_offset_ms.abs() > av_offset_ms.abs() {
-        av_offset_ms = start_offset_ms
-      }
-      if end_offset_ms.abs() > av_offset_ms.abs() {
-        av_offset_ms = end_offset_ms
-      }
-      let raw_lufs = film_audio::try_measure_lufs(buf)?
-      lufs = if ea.is_mono && raw_lufs > -100.0 {
-        raw_lufs - mono_lufs_corr_db
-      } else {
-        raw_lufs
-      }
+      lufs = measure_lufs_mono_aware(buf, ea.is_mono)?
       tp_dbtp = film_audio::try_true_peak_dbtp(buf)?
       clicks = count_audio_clicks(buf)
       let n = buf.frames()
@@ -719,20 +932,31 @@ pub fn run_video_qa(
           "head=" + fmt_fixed(head_dbfs, 2) + "dBFS tail=" + fmt_fixed(tail_dbfs, 2) + "dBFS (limit <= -40.0 dBFS)",
         )
       }
-      let sync_ok = av_offset_ms.abs() <= 50.0 && !ea.gap_detected && !v_gap_detected
+      let sync_ok = av_offset_ms.abs() <= 50.0 &&
+        av_start_offset_ms.abs() <= 50.0 &&
+        av_end_offset_ms.abs() <= 50.0 &&
+        !ea.gap_detected && !v_gap_detected && !v_cfr_drift
       add_check(
         "av_sync",
         sync_ok,
         "audio_ms=" + fmt_fixed(audio_ms, 2) + " video_ms=" + fmt_fixed(video_ms, 2) +
-        " start_offset_ms=" + fmt_fixed(start_offset_ms, 2) +
-        " end_offset_ms=" + fmt_fixed(end_offset_ms, 2) +
         " offset_ms=" + fmt_fixed(av_offset_ms, 2) +
+        " start_offset_ms=" + fmt_fixed(av_start_offset_ms, 2) +
+        " end_offset_ms=" + fmt_fixed(av_end_offset_ms, 2) +
         (if ea.gap_detected { " audio_gap=true" } else { "" }) +
         (if v_gap_detected { " video_gap=true" } else { "" }) +
+        (if v_cfr_drift { " video_cfr_drift=true" } else { "" }) +
         " (limit +-50ms)",
       )
     }
     None => ()
+  }
+  if v_cfr_drift && abuf_opt.is_none() {
+    add_check(
+      "video_cfr_timeline",
+      false,
+      "cumulative PTS drift or final frame duration exceeded CFR tolerance (2.5 ms)",
+    )
   }
 
   Ok(QaReport::{
@@ -749,6 +973,8 @@ pub fn run_video_qa(
     video_ms,
     audio_ms,
     av_offset_ms,
+    av_start_offset_ms,
+    av_end_offset_ms,
     min_luma,
     max_luma,
     max_flashes_per_sec: max_flashes,
