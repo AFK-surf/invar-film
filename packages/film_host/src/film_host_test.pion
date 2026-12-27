@@ -927,5 +927,82 @@ test "AppSpec parity: settle_ms, capture_last, and post_capture_check" (w : Worl
   let _ = fs::remove_file(w, g_last)
   let _ = fs::remove_file(w, g_mp4)
   let _ = fs::remove_dir(w, gate_dir)
+
+  // 5. P2-1: empty out_path, unreachable frame guards before post_capture_check, and frames_total accuracy.
+  let guard_calls = signals::ref_new(0)
+  let guard_app = AppSpec::{
+    ..base_app,
+    last_png: dir + "/p2_last.png",
+    copied: dir + "/p2_copied.txt",
+    post_capture_check: Some(fn() {
+      guard_calls.v = guard_calls.v + 1
+      Ok(())
+    }),
+  }
+  assert(run_app_stills(w, guard_app, "", [0], "", fps=30, max_frames=20).is_err(), "empty out_path must fail")
+  assert(run_app_stills(w, guard_app, "", [1], dir + "/p2_u1.png", fps=30, max_frames=20, settle_ms=150.0).is_err(), "script='' with frame 1 must fail")
+  assert(guard_calls.v == 0, "unreachable empty-script frame must not call post_capture_check")
+  assert(run_app_stills(w, guard_app, "wait 10", [50], dir + "/p2_u2.png", fps=30, max_frames=100).is_err(), "unreachable scripted frame must fail")
+  assert(guard_calls.v == 0, "missing frame must not call post_capture_check")
+  let p2_png = dir + "/p2_single.png"
+  match run_app_stills(w, guard_app, "wait 60", [], p2_png, fps=30, max_frames=20, capture_last=true) {
+    Ok(rep) => {
+      assert(rep.frames_total == 1, "expected frames_total=1, got " + rep.frames_total.to_string())
+      assert(rep.frames_encoded == 1, "expected frames_encoded=1, got " + rep.frames_encoded.to_string())
+      assert(rep.written_files.length() == 3, "expected 3 written files (png + last_png + copied)")
+    }
+    Err(e) => { assert(false, "p2 single capture_last failed: " + e); return }
+  }
+  let _ = fs::remove_file(w, p2_png)
+  let _ = fs::remove_file(w, dir + "/p2_last.png")
+  let _ = fs::remove_file(w, dir + "/p2_copied.txt")
+
+  // 6. P1-1: newly created alias collisions detected via (dev, ino) rollback cleanly.
+  let sym_real = dir + "/sym_real"
+  let sym_link = dir + "/sym_link"
+  match fs::create_dir(w, sym_real) {
+    Ok(true) => ()
+    _ => { assert(false, "failed to create sym_real"); return }
+  }
+  match fs::symlink_dir(w, sym_real, sym_link) {
+    Ok(()) => ()
+    Err(_) => { assert(false, "failed to create symlink_dir"); return }
+  }
+  let sym_app = AppSpec::{ ..base_app, last_png: sym_link + "/alias.png", copied: "" }
+  match run_app_stills(w, sym_app, "", [0], sym_real + "/alias.png", fps=30, max_frames=20) {
+    Ok(_) => assert(false, "expected symlink-dir alias collision to fail")
+    Err(e) => assert(e.contains("collision") || e.contains("conflicting output paths"), "expected collision error for symlink alias, got: " + e)
+  }
+  let sym_entries = match fs::read_dir_names_unsorted(w, sym_real) { Ok(ns) => ns, Err(_) => { assert(false, "list sym_real failed"); return } }
+  assert(sym_entries.length() == 0, "expected sym_real empty after rollback, got " + sym_entries.length().to_string())
+  let _ = fs::remove_file(w, sym_link)
+  let _ = fs::remove_dir(w, sym_real)
+
+  // Case-insensitive volume check (e.g. macOS APFS): new targets differing only in case must fail & roll back.
+  let case_dir = dir + "/case_alias"
+  match fs::create_dir(w, case_dir) {
+    Ok(true) => ()
+    _ => { assert(false, "failed to create case_dir"); return }
+  }
+  let probe_lo = case_dir + "/probe_a"
+  let probe_hi = case_dir + "/probe_A"
+  let _ = fs::write_file(w, probe_lo, "x".to_bytes())
+  let is_case_insensitive = match fs::try_stat(w, probe_hi) { Ok(Some(_)) => true, _ => false }
+  let _ = fs::remove_file(w, probe_lo)
+  if is_case_insensitive {
+    let ci_app1 = AppSpec::{ ..base_app, last_png: case_dir + "/Final.png", copied: "" }
+    match run_app_stills(w, ci_app1, "", [0], case_dir + "/final.png", fps=30, max_frames=20) {
+      Ok(_) => assert(false, "expected final.png vs Final.png collision on case-insensitive volume")
+      Err(e) => assert(e.contains("collision"), "expected collision error, got: " + e)
+    }
+    let ci_app2 = AppSpec::{ ..base_app, last_png: case_dir + "/Side.png", copied: case_dir + "/side.png" }
+    match run_app_stills(w, ci_app2, "", [0], case_dir + "/primary.png", fps=30, max_frames=20) {
+      Ok(_) => assert(false, "expected Side.png vs side.png collision on case-insensitive volume")
+      Err(e) => assert(e.contains("collision"), "expected collision error, got: " + e)
+    }
+    let ci_entries = match fs::read_dir_names_unsorted(w, case_dir) { Ok(ns) => ns, Err(_) => { assert(false, "list case_dir failed"); return } }
+    assert(ci_entries.length() == 0, "expected case_dir empty after rollback, got " + ci_entries.length().to_string())
+  }
+  let _ = fs::remove_dir(w, case_dir)
   let _ = fs::remove_dir(w, dir)
 }

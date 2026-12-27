@@ -581,3 +581,18 @@ test "AppSpec parity fields write last_png and copied text and reject path colli
   let _ = fs::remove_file(w, copied_txt)
   let _ = fs::remove_dir(w, dir)
 }
+
+test "diagram contrast_ink_on_accent composites alpha and picks max WCAG ink" {
+  // Semi-transparent sky blue over dark pill must pick white, never low-contrast slate.
+  assert(contrast_ink_on_accent(0x60A5FA20L, 0x161E2CFFL) == 0xFFFFFFFFL)
+  // Mid-gray #797979 must pick pure black (4.82:1) over slate (4.10:1) or white (4.35:1).
+  assert(contrast_ink_on_accent(0x797979FFL, 0xFFFFFFFFL) == 0x000000FFL)
+  // Solid dark-mode sky blue picks dark slate (7.02:1 vs 2.54:1); light royal blue picks white (6.70:1).
+  assert(contrast_ink_on_accent(0x60A5FAFFL, 0x161E2CFFL) == 0x0F172AFFL)
+  assert(contrast_ink_on_accent(0x1D4ED8FFL, 0xFFFFFFFFL) == 0xFFFFFFFFL)
+  // Code card dark & light Comment tokens meet >= 4.8:1 WCAG contrast on card backgrounds.
+  let cmt_dark = token_color(highlight::TokenKind::Comment, true)
+  let cmt_light = token_color(highlight::TokenKind::Comment, false)
+  assert(wcag_ratio_rgba(cmt_dark, 0x0D131FFFL) >= 4.8, "dark Comment token contrast must be >= 4.8:1")
+  assert(wcag_ratio_rgba(cmt_light, 0xFAFBFDFFL) >= 4.8, "light Comment token contrast must be >= 4.8:1")
+}

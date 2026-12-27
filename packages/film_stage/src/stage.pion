@@ -74,20 +74,20 @@ pub fn studio_backdrop(
       .gradient(view::live(Some(paint::linear_gradient(from=bg_top, to=bg_bot, angle=155.0))))
       .clip()
 
-    // Upper-left soft key wash
+    // Upper-left soft key wash (kept strictly within canvas bounds)
     let _ = root.box(fn(orb) {
-      let _ = orb.over_xy(-width * 0.14, -height * 0.28)
-        .size(width * 0.62, height * 0.72)
-        .r(height * 0.45)
+      let _ = orb.over_xy(0.0, 0.0)
+        .size(width * 0.48, height * 0.48)
+        .r(height * 0.24)
         .bg(with_alpha(accent, glow_a))
         .blur(view::live(width * 0.08))
     })
 
-    // Lower-right ambient counterbalance wash
+    // Lower-right ambient counterbalance wash (kept strictly within canvas bounds)
     let _ = root.box(fn(orb) {
-      let _ = orb.over_xy(width * 0.62, height * 0.48)
-        .size(width * 0.54, height * 0.68)
-        .r(height * 0.4)
+      let _ = orb.over_xy(width * 0.52, height * 0.50)
+        .size(width * 0.48, height * 0.50)
+        .r(height * 0.24)
         .bg(with_alpha(cool, glow_b))
         .blur(view::live(width * 0.09))
     })

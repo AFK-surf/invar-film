@@ -1180,6 +1180,26 @@ fn open_app_tester(app : AppSpec, fps : Int) -> Result[ui::Tester, String] {
   Ok(t)
 }
 
+/// Attach the native host's `glyph_ink_bbox` callback onto the current active `HostExt`
+/// (intended to be called inside `Tester::tree`'s `begun` hook after `Tester` swaps in
+/// `HostExt::noop()`). Returns `true` when ASCII `'A'` produces valid native metrics.
+pub fn try_attach_native_glyph_bbox() -> Bool {
+  let probe = FixedArray::make(14, 0.0)
+  if hostapi::glyph_ink_bbox("A", 24.0, 400, 0, probe) > 0 {
+    return true
+  }
+  let ext = hostapi::host_ext()
+  let prev = ext.glyph_ink_bbox
+  let nat = host::native_host_ext()
+  ext.glyph_ink_bbox = nat.glyph_ink_bbox
+  if hostapi::glyph_ink_bbox("A", 24.0, 400, 0, probe) > 0 {
+    true
+  } else {
+    ext.glyph_ink_bbox = prev
+    false
+  }
+}
+
 fn check_app_tester_gates(app : AppSpec, t : ui::Tester) -> Result[Unit, String] {
   if app.scrolls_held {
     let sf = t.scroll_faults()
@@ -1329,6 +1349,22 @@ fn rollback_published_outputs(
   preserved
 }
 
+fn find_published_alias(
+  published : Array[(Int64, Int64, String)],
+  dev : Int64,
+  ino : Int64,
+) -> Option[String] {
+  if dev == 0L && ino == 0L {
+    return None
+  }
+  for entry in published {
+    if entry.0 == dev && entry.1 == ino {
+      return Some(entry.2)
+    }
+  }
+  None
+}
+
 fn publish_staged_outputs(w : World, staged : Array[StagedOutput]) -> Result[Unit, String] {
   let dests : Array[String] = []
   for s in staged {
@@ -1342,8 +1378,29 @@ fn publish_staged_outputs(w : World, staged : Array[StagedOutput]) -> Result[Uni
     }
   }
   let backed_up : Array[Bool] = []
+  let published_ids : Array[(Int64, Int64, String)] = []
   for i in 0..<staged.length() {
     let s = staged[i]
+    // Detect case-insensitive / symlink / hardlink aliases against already-published targets
+    // (including pairs whose paths did not exist prior to publishing target 0).
+    match fs::try_stat(w, s.dest_path) {
+      Ok(Some(sm)) => {
+        match find_published_alias(published_ids, sm.dev, sm.ino) {
+          Some(prev_dest) => {
+            let preserved = rollback_published_outputs(w, staged, backed_up, i)
+            cleanup_from(w, staged, i)
+            return Err(format_preserved_err("output path collision: " + s.dest_path + " aliases " + prev_dest, preserved))
+          }
+          None => ()
+        }
+      }
+      Ok(None) => ()
+      Err(_) => {
+        let preserved = rollback_published_outputs(w, staged, backed_up, i)
+        cleanup_from(w, staged, i)
+        return Err(format_preserved_err("failed to stat output target before publish: " + s.dest_path, preserved))
+      }
+    }
     let existing = match fs::try_lstat(w, s.dest_path) {
       Ok(v) => v
       Err(_) => {
@@ -1392,7 +1449,13 @@ fn publish_staged_outputs(w : World, staged : Array[StagedOutput]) -> Result[Uni
       None => ()
     }
     match fs::rename(w, s.tmp_path, s.dest_path) {
-      Ok(()) => backed_up.push(has_backup)
+      Ok(()) => {
+        backed_up.push(has_backup)
+        match fs::try_stat(w, s.dest_path) {
+          Ok(Some(pm)) => published_ids.push((pm.dev, pm.ino, s.dest_path))
+          _ => ()
+        }
+      }
       Err(_) => {
         let mut keep_cur_backup = false
         let preserved : Array[String] = []
@@ -1687,6 +1750,9 @@ pub fn run_app_stills(
   if fps <= 0 || max_frames <= 0 {
     return Err("fps and max_frames must be positive")
   }
+  if out_path.is_empty() {
+    return Err("out_path must not be empty")
+  }
   if !film_core::is_finite(settle_ms) || settle_ms < 0.0 {
     return Err("settle_ms must be finite and >= 0")
   }
@@ -1733,6 +1799,13 @@ pub fn run_app_stills(
   check_no_dir_targets(w, final_outputs)?
   if !capture_last && max_req >= max_frames {
     return Err("requested frame " + max_req.to_string() + " exceeds max_frames=" + max_frames.to_string())
+  }
+  if !capture_last && script.is_empty() {
+    for rf in req_frames {
+      if rf > 0 {
+        return Err("requested frame " + rf.to_string() + " is unreachable when script is empty (only frame 0 is available)")
+      }
+    }
   }
 
   let t = open_app_tester(app, fps)?
@@ -1851,6 +1924,16 @@ pub fn run_app_stills(
       return Err("failed to reach app frame(s) " + missing)
     }
   }
+  let mut missing_before_check = ""
+  for rf in req_frames {
+    if !has_captured(rf) {
+      missing_before_check = if missing_before_check.is_empty() { rf.to_string() } else { missing_before_check + ", " + rf.to_string() }
+    }
+  }
+  if !missing_before_check.is_empty() {
+    t.dispose(keep_glyph_atlas=true)
+    return Err("failed to reach app frame(s) " + missing_before_check)
+  }
   match check_app_tester_gates(app, t) {
     Ok(()) => ()
     Err(e) => {
@@ -1920,8 +2003,8 @@ pub fn run_app_stills(
     written_files: written,
     width: pw,
     height: ph,
-    frames_total: written.length(),
-    frames_encoded: written.length(),
+    frames_total: captured_buf.length(),
+    frames_encoded: captured_buf.length(),
     frames_deduped: 0,
     shutter_skips: 0,
     audio_lufs: -120.0,

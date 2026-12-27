@@ -592,6 +592,39 @@ pub fn tex_svg(
   Ok(sb.to_string())
 }
 
+fn tex_flush_glyph_run(
+  parent : view::View,
+  runs : Array[text::Run],
+  ox : Double,
+  oy : Double,
+  run_x : Double,
+  run_y : Double,
+  run_scale : Double,
+  base_y : Double,
+  font_px : Double,
+  ink : Int64,
+  weight : Int,
+) -> Unit {
+  if runs.length() == 0 {
+    return
+  }
+  let sz = font_px * run_scale
+  let x = (ox + run_x) * font_px
+  let y_top = (base_y - (oy + run_y)) * font_px - sz * 0.90
+  let snapshot : Array[text::Run] = []
+  for r in runs {
+    snapshot.push(r)
+  }
+  let _ = parent.box(fn(gl) {
+    let _ = gl.over_xy(x, y_top).words_runs(
+      view::live(snapshot),
+      ink=ink,
+      look=view::WordsLook::of(sz, weight=weight, wrap=false),
+    )
+  })
+  runs.clear()
+}
+
 fn tex_walk_view(
   parent : view::View,
   b : texmath::LayoutBox,
@@ -623,9 +656,57 @@ fn tex_walk_view(
       })
     }
     texmath::LayoutBox::HBox(children, g) => {
+      // Coalesce contiguous same-baseline, same-scale glyphs into single `words_runs` nodes
+      // so runs like `x(t)` share native shaping/kerning instead of colliding per-glyph boxes.
+      let pending : Array[text::Run] = []
+      let mut run_x = 0.0
+      let mut run_y = 0.0
+      let mut run_scale = 1.0
+      let mut run_end_x = 0.0
+      let mut run_wt = 500
       for c in children {
-        tex_walk_view(parent, c, ox + g.x, oy + g.y, base_y, font_px, ink, ink_hex)
+        match c {
+          texmath::LayoutBox::Glyph(ch, cg, _) => {
+            if ch.trim().is_empty() {
+              continue
+            }
+            let bold = cg.font_style.contains("Bold")
+            let italic = cg.font_style == "Math-Italic" || cg.font_style == "Math-BoldItalic"
+            let serif = cg.font_style != "Sans-Regular"
+            let wt = if bold { 700 } else { 500 }
+            let can_append =
+              pending.length() > 0 &&
+              (cg.y - run_y).abs() < 0.02 &&
+              (cg.scale - run_scale).abs() < 0.02 &&
+              (cg.x - run_end_x) <= 0.08 * run_scale &&
+              (cg.x - run_end_x) >= -0.05 * run_scale
+            if !can_append {
+              tex_flush_glyph_run(parent, pending, ox + g.x, oy + g.y, run_x, run_y, run_scale, base_y, font_px, ink, run_wt)
+              run_x = cg.x
+              run_y = cg.y
+              run_scale = cg.scale
+              run_end_x = cg.x + cg.width
+              run_wt = wt
+            } else {
+              let cand_end = cg.x + cg.width
+              if cand_end > run_end_x {
+                run_end_x = cand_end
+              }
+            }
+            pending.push(text::span(ch, color=ink, italic=italic, serif=serif, weight=wt))
+          }
+          texmath::LayoutBox::Kern(kw, _) => {
+            if kw.abs() > 0.04 {
+              tex_flush_glyph_run(parent, pending, ox + g.x, oy + g.y, run_x, run_y, run_scale, base_y, font_px, ink, run_wt)
+            }
+          }
+          _ => {
+            tex_flush_glyph_run(parent, pending, ox + g.x, oy + g.y, run_x, run_y, run_scale, base_y, font_px, ink, run_wt)
+            tex_walk_view(parent, c, ox + g.x, oy + g.y, base_y, font_px, ink, ink_hex)
+          }
+        }
       }
+      tex_flush_glyph_run(parent, pending, ox + g.x, oy + g.y, run_x, run_y, run_scale, base_y, font_px, ink, run_wt)
     }
     texmath::LayoutBox::VBox(children, g) => {
       for c in children {
@@ -742,7 +823,7 @@ fn token_color(kind : highlight::TokenKind, dark : Bool) -> Int64 {
       highlight::TokenKind::Function => 0x60A5FAFFL
       highlight::TokenKind::String => 0x4ADE80FFL
       highlight::TokenKind::Number => 0x38BDF8FFL
-      highlight::TokenKind::Comment => 0x64748BFFL
+      highlight::TokenKind::Comment => 0x8A9BB0FFL
       highlight::TokenKind::Operator => 0x94A3B8FFL
       highlight::TokenKind::Punctuation => 0x94A3B8FFL
       highlight::TokenKind::Constant => 0xF59E0BFFL
@@ -763,9 +844,9 @@ fn token_color(kind : highlight::TokenKind, dark : Bool) -> Int64 {
       highlight::TokenKind::Function => 0x1D4ED8FFL
       highlight::TokenKind::String => 0x15803DFFL
       highlight::TokenKind::Number => 0x0369A1FFL
-      highlight::TokenKind::Comment => 0x64748BFFL
+      highlight::TokenKind::Comment => 0x526275FFL
       highlight::TokenKind::Operator => 0x475569FFL
-      highlight::TokenKind::Punctuation => 0x64748BFFL
+      highlight::TokenKind::Punctuation => 0x526275FFL
       highlight::TokenKind::Constant => 0xC2410CFFL
       highlight::TokenKind::Attribute => 0xA21CAFFFL
       highlight::TokenKind::Property => 0x0284C7FFL

@@ -2,6 +2,7 @@
 
 import "film_core"
 import "film_host"
+import "hostapi"
 import "signals"
 import "ui"
 import "ui_svg"
@@ -362,9 +363,10 @@ fn build_cpu_drawn(
   spec : film_host::FilmSpec,
   params : film_core::ParamValues,
   t_ns : Int64,
-) -> Result[(Array[(view::Drawn, Int, Bool)], Array[Int]), String] {
+) -> Result[(Array[(view::Drawn, Int, Bool)], Array[Int], Bool), String] {
   let time_sig = signals::signal(t_ns)
   let font_err : signals::Ref[Option[String]] = signals::ref_new(None)
+  let glyphs_unchecked : signals::Ref[Bool] = signals::ref_new(false)
   let builder = fn(root : view::View) {
     let _ = root.w(spec.width).h(spec.height)
     root.pick(
@@ -404,6 +406,9 @@ fn build_cpu_drawn(
     loc="invar_film_verify:1",
     begun=fn() {
       ui_svg::enable()
+      let ext = hostapi::host_ext()
+      let prev_bbox = ext.glyph_ink_bbox
+      let has_native_glyphs = film_host::try_attach_native_glyph_bbox()
       match spec.install_fonts {
         Some(f) => match f() {
           Ok(()) => ()
@@ -411,12 +416,17 @@ fn build_cpu_drawn(
         }
         None => ()
       }
-      if font_err.v.is_none() && has_native_glyph_backend() {
-        match check_required_glyphs(spec.required_glyphs) {
-          Ok(()) => ()
-          Err(e) => { font_err.v = Some(e) }
+      if font_err.v.is_none() && !spec.required_glyphs.is_empty() {
+        if has_native_glyphs {
+          match check_required_glyphs(spec.required_glyphs) {
+            Ok(()) => ()
+            Err(e) => { font_err.v = Some(e) }
+          }
+        } else {
+          glyphs_unchecked.v = true
         }
       }
+      ext.glyph_ink_bbox = prev_bbox
     },
   )
   let drawn = match ui::view_tree() {
@@ -435,7 +445,7 @@ fn build_cpu_drawn(
     let d = if parent_idx >= 0 && parent_idx < i { depths[parent_idx] + 1 } else { 0 }
     depths.push(d)
   }
-  Ok((drawn, depths))
+  Ok((drawn, depths, glyphs_unchecked.v))
 }
 
 fn is_ancestor_in_drawn(
@@ -527,33 +537,6 @@ fn rects_overlap(a : view::Drawn, b : view::Drawn, min_px : Double) -> Bool {
   ox > min_px && oy > min_px
 }
 
-fn is_single_utf8_cp(s : String) -> Bool {
-  let n = s.length()
-  if n == 0 { return false }
-  let b0 = s.code_unit_at(0) & 0xFF
-  let step = if b0 < 0x80 {
-    1
-  } else if b0 < 0xE0 {
-    2
-  } else if b0 < 0xF0 {
-    3
-  } else {
-    4
-  }
-  step == n
-}
-
-fn is_ambient_blur_wash(d : view::Drawn) -> Bool {
-  d.words.is_empty() &&
-  d.edge.0 <= 0.0 &&
-  d.shapes.length() == 0 &&
-  d.rects.length() == 0 &&
-  d.lines.length() == 0 &&
-  d.blur > 0.0 &&
-  (d.ground & 0xFFL) > 0L &&
-  (d.ground & 0xFFL) < 128L
-}
-
 /// Zero-GPU CPU preflight verification: spec invariants, font/glyph setup, canvas bounds,
 /// zero-size collapse, same-layer text/card overlap (true parent-chain exemption), and strict
 /// src_over-composited WCAG AA contrast ratio.
@@ -609,8 +592,8 @@ pub fn verify_film(
       }
     }
     checked.push(f)
-    let (drawn, depths) = match build_cpu_drawn(spec, params, t_ns) {
-      Ok(pair) => pair
+    let (drawn, depths, glyphs_unchecked) = match build_cpu_drawn(spec, params, t_ns) {
+      Ok(triple) => triple
       Err(e) => {
         issues.push(VerifyIssue::{
           code: "font_setup",
@@ -621,6 +604,15 @@ pub fn verify_film(
         })
         continue
       }
+    }
+    if glyphs_unchecked {
+      issues.push(VerifyIssue::{
+        code: "required_glyphs_unchecked",
+        severity: "warn",
+        frame: f,
+        node_id: "spec",
+        message: "no native glyph metrics backend available; skipped required_glyphs check",
+      })
     }
     let visible_text : Array[(view::Drawn, Int, Int)] = []
     let visible_cards : Array[(view::Drawn, Int, Int)] = []
@@ -644,7 +636,7 @@ pub fn verify_film(
         })
         continue
       }
-      if !is_root && payload && !is_ambient_blur_wash(d) && d.w > 0.0 && d.h > 0.0 {
+      if !is_root && payload && d.w > 0.0 && d.h > 0.0 {
         if d.x < -eps || d.y < -eps || d.x + d.w > spec.width + eps || d.y + d.h > spec.height + eps {
           issues.push(VerifyIssue::{
             code: "out_of_bounds",
@@ -657,16 +649,16 @@ pub fn verify_film(
           })
         }
       }
-      if !d.words.is_empty() && d.w > 0.0 && d.h > 0.0 {
+      if (!d.words.is_empty() || d.runs.length() > 0) && d.w > 0.0 && d.h > 0.0 {
         visible_text.push((d, i, depth))
-        if (d.ink & 0xFFL) > 0L {
-          let bg = effective_bg_at(drawn, i, bg_clear)
+        let bg = effective_bg_at(drawn, i, bg_clear)
+        let sz = d.words_look.size
+        let wt = d.words_look.weight
+        let is_large = sz >= 24.0 || (sz >= 18.66 && wt >= 700)
+        let min_ratio = if is_large { 3.0 } else { 4.5 }
+        if !d.words.is_empty() && (d.ink & 0xFFL) > 0L {
           let fg = blend_fg_over_bg(d.ink, bg, d.alpha)
           let ratio = ui::contrast_ratio(fg, bg)
-          let sz = d.words_look.size
-          let wt = d.words_look.weight
-          let is_large = sz >= 24.0 || (sz >= 18.66 && wt >= 700)
-          let min_ratio = if is_large { 3.0 } else { 4.5 }
           if ratio < min_ratio {
             issues.push(VerifyIssue::{
               code: "contrast_aa",
@@ -678,36 +670,48 @@ pub fn verify_film(
             })
           }
         }
+        if d.runs.length() > 0 {
+          for run in d.runs {
+            if run.text.trim().is_empty() { continue }
+            let run_ink = if run.color == 0L { d.ink } else { run.color }
+            if (run_ink & 0xFFL) > 0L {
+              let r_sz = if run.scale > 0.0 { sz * run.scale } else { sz }
+              let r_wt = if run.weight > 0 { run.weight } else { wt }
+              let r_large = r_sz >= 24.0 || (r_sz >= 18.66 && r_wt >= 700)
+              let r_min = if r_large { 3.0 } else { 4.5 }
+              let fg = blend_fg_over_bg(run_ink, bg, d.alpha)
+              let ratio = ui::contrast_ratio(fg, bg)
+              if ratio < r_min {
+                issues.push(VerifyIssue::{
+                  code: "contrast_aa",
+                  severity: "fail",
+                  frame: f,
+                  node_id: nid,
+                  message: "run '" + run.text + "' contrast " + fmt_fixed(ratio, 2) +
+                    ":1 below WCAG AA " + fmt_fixed(r_min, 1) + ":1",
+                })
+              }
+            }
+          }
+        }
       } else if (d.ground & 0xFFL) >= 240L && d.w >= 24.0 && d.h >= 24.0 && !is_root && d.shapes.length() == 0 && d.lines.length() == 0 {
         visible_cards.push((d, i, depth))
       }
     }
 
     // Same-layer text-vs-text overlap check (exempt only true ancestor/descendant pairs).
-    // When running purely on CPU FakeHost without native glyph metrics, single-glyph nodes
-    // (such as TeX math runs) receive a uniform 0.5*font_size dummy width; exempt horizontally
-    // spaced single-codepoint pairs whose origins advance by at least 0.28*font_size.
-    let native_glyphs = has_native_glyph_backend()
     for i in 0..<visible_text.length() {
       let (a, ia, da) = visible_text[i]
       for j in (i + 1)..<visible_text.length() {
         let (b, ib, db) = visible_text[j]
         if da == db && !is_ancestor_in_drawn(drawn, ia, ib) && !is_ancestor_in_drawn(drawn, ib, ia) && rects_overlap(a, b, 1.0) {
-          let is_fake_narrow_glyph_pair = if !native_glyphs && is_single_utf8_cp(a.words) && is_single_utf8_cp(b.words) {
-            let min_sz = if a.words_look.size < b.words_look.size { a.words_look.size } else { b.words_look.size }
-            (a.x - b.x).abs() >= min_sz * 0.28
-          } else {
-            false
-          }
-          if !is_fake_narrow_glyph_pair {
-            issues.push(VerifyIssue::{
-              code: "text_overlap",
-              severity: "fail",
-              frame: f,
-              node_id: node_id_str(a.id) + "/" + node_id_str(b.id),
-              message: "overlapping text '" + a.words + "' and '" + b.words + "'",
-            })
-          }
+          issues.push(VerifyIssue::{
+            code: "text_overlap",
+            severity: "fail",
+            frame: f,
+            node_id: node_id_str(a.id) + "/" + node_id_str(b.id),
+            message: "overlapping text '" + a.words + "' and '" + b.words + "'",
+          })
         }
       }
     }
@@ -759,7 +763,7 @@ pub fn inspect_layout(
     return Err("frame index " + frame_idx.to_string() + " out of range [0, " + (total - 1).to_string() + "]")
   }
   let t_ns = film_core::checked_frame_time_ns(frame_idx, spec.fps_num, spec.fps_den)?
-  let (drawn, depths) = build_cpu_drawn(spec, params, t_ns)?
+  let (drawn, depths, _) = build_cpu_drawn(spec, params, t_ns)?
   let nodes : Array[LayoutNode] = []
   for i in 0..<drawn.length() {
     let (d, _, _) = drawn[i]
