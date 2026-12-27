@@ -98,8 +98,12 @@ jobs:
       - name: Install Linux native link deps for CLI build
         run: |
           t0=$(date +%s)
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev libepoxy-dev
+          if ! dpkg -s libgtk-4-dev libepoxy-dev >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update -qq
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends libgtk-4-dev libepoxy-dev
+          else
+            echo "libgtk-4-dev and libepoxy-dev already installed"
+          fi
           dt=$(( $(date +%s) - t0 ))
           echo "Linux apt install took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::Linux apt install took ${dt}s (>60s)"; fi
@@ -238,6 +242,8 @@ jobs:
           ./out/invar-film join --inputs out/c1.mp4,out/c2.mp4 --audio out/mix.wav --out out/joined.mp4
           ./out/invar-film catalog qa --json | grep -q '"qa"'
           ./out/invar-film verify architecture_blueprint --json
+          ./out/invar-film verify relay_pulse --json
+          ./out/invar-film verify stage_showcase --json
           ./out/invar-film qa out/joined.mp4 --audio-wav out/mix.wav --json
           ./out/invar-film sheet out/joined.mp4 --cols 3 --audio-wav out/mix.wav --out out/sheet.png --json
           test -s out/sheet.png

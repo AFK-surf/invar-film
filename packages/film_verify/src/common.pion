@@ -162,6 +162,13 @@ fn format_hex_cp(cp : Int) -> String {
   out
 }
 
+/// Return true when a native glyph metrics backend is attached (`FakeHost` without
+/// `host::init_offscreen` returns 0 for every character, including ASCII `'A'`).
+pub fn has_native_glyph_backend() -> Bool {
+  let probe = FixedArray::make(14, 0.0)
+  hostapi::glyph_ink_bbox("A", 24.0, 400, 0, probe) > 0
+}
+
 /// CPU glyph coverage verification mirroring `film_host`'s offscreen setup.
 pub fn check_required_glyphs(required : String) -> Result[Unit, String] {
   if required.is_empty() {

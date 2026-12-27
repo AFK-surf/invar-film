@@ -132,6 +132,9 @@ pub struct AppSpec {
   pub allow_incomplete : Bool
   pub last_png : String
   pub copied : String
+  /// Optional post-capture gate executed after frame capture completes and before atomic publish.
+  /// Returning `Err(msg)` discards all staged outputs and preserves pre-existing target files.
+  pub post_capture_check : Option[() -> Result[Unit, String]]
 }
 
 pub fn app_spec(
@@ -157,6 +160,7 @@ pub fn app_spec(
   allow_incomplete : Bool = false,
   last_png : String = "",
   copied : String = "",
+  post_capture_check : Option[() -> Result[Unit, String]] = None,
 ) -> AppSpec {
   AppSpec::{
     id,
@@ -181,6 +185,7 @@ pub fn app_spec(
     allow_incomplete,
     last_png,
     copied,
+    post_capture_check,
   }
 }
 
@@ -1204,6 +1209,22 @@ fn check_app_tester_gates(app : AppSpec, t : ui::Tester) -> Result[Unit, String]
   Ok(())
 }
 
+fn run_post_capture_check(app : AppSpec) -> Result[Unit, String] {
+  match app.post_capture_check {
+    Some(check) => match check() {
+      Ok(()) => Ok(())
+      Err(msg) => {
+        if msg.is_empty() {
+          Err("post-capture check failed for " + app.id)
+        } else {
+          Err("post-capture check failed for " + app.id + ": " + msg)
+        }
+      }
+    }
+    None => Ok(())
+  }
+}
+
 struct StagedOutput {
   tmp_dir : String
   tmp_path : String
@@ -1574,6 +1595,16 @@ pub fn run_app_film(
       return Err(e)
     }
   }
+  match run_post_capture_check(app) {
+    Ok(()) => ()
+    Err(e) => {
+      wr.close()
+      t.dispose(keep_glyph_atlas=true)
+      let _ = fs::remove_file(w, tmp_path)
+      let _ = fs::remove_dir(w, tmp_dir)
+      return Err(e)
+    }
+  }
   let last_png_bytes : Option[Bytes] = if !app.last_png.is_empty() {
     match film_encode::encode_still_bytes(pw, ph, last_rgba.v, film_encode::EncodeProfile::Png) {
       Ok(b) => Some(b)
@@ -1635,6 +1666,10 @@ pub fn run_app_film(
 /// Capture selected frames of a stateful `AppSpec` as PNG/WebP stills by advancing
 /// a SINGLE `t.film(...)` timeline so frame ordering (`--at f6,f0` vs `--at f0,f6`)
 /// never replays prefixes on mutated app state and matches `run_app_film` byte-for-byte.
+/// When `script` is empty and `settle_ms > 0.0`, advances the tester clock via
+/// `t.run_shown(settle_ms)` (matching `invar/packages/film` `picture_tree(..., at=settle_ms)`).
+/// When `capture_last == true`, executes the full `script` via `t.drive` and captures the
+/// final settled frame directly into `out_path` (requires `frames` to be empty).
 pub fn run_app_stills(
   w : World,
   app : AppSpec,
@@ -1646,12 +1681,26 @@ pub fn run_app_stills(
   profile : film_encode::EncodeProfile = film_encode::EncodeProfile::Png,
   prepare : String = "",
   protected_inputs : Array[String] = [],
+  settle_ms : Double = 0.0,
+  capture_last : Bool = false,
 ) -> Result[RenderReport, String] {
   if fps <= 0 || max_frames <= 0 {
     return Err("fps and max_frames must be positive")
   }
-  if frames.length() == 0 {
-    return Err("run_app_stills requires at least one frame index")
+  if !film_core::is_finite(settle_ms) || settle_ms < 0.0 {
+    return Err("settle_ms must be finite and >= 0")
+  }
+  if capture_last {
+    if frames.length() > 0 {
+      return Err("capture_last cannot be combined with explicit frames")
+    }
+  } else {
+    if frames.length() == 0 {
+      return Err("run_app_stills requires at least one frame index")
+    }
+    if !script.is_empty() && settle_ms > 0.0 {
+      return Err("settle_ms cannot be combined with explicit frame capture when script is non-empty")
+    }
   }
   let img_profile = if profile.is_image() { profile } else { film_encode::EncodeProfile::Png }
   let pw = checked_pixel_dim(app.width, app.scale, "width")?
@@ -1661,23 +1710,28 @@ pub fn run_app_stills(
   let req_frames : Array[Int] = []
   let final_outputs : Array[String] = []
   let mut max_req = 0
-  for f in frames {
-    let sf = if f < 0 { 0 } else { f }
-    req_frames.push(sf)
-    if sf > max_req {
-      max_req = sf
+  if capture_last {
+    req_frames.push(0)
+    final_outputs.push(out_path)
+  } else {
+    for f in frames {
+      let sf = if f < 0 { 0 } else { f }
+      req_frames.push(sf)
+      if sf > max_req {
+        max_req = sf
+      }
+      let out_file = if frames.length() == 1 {
+        out_path
+      } else {
+        strip_ext(out_path) + "_f" + sf.to_string() + "." + img_profile.default_ext()
+      }
+      final_outputs.push(out_file)
     }
-    let out_file = if frames.length() == 1 {
-      out_path
-    } else {
-      strip_ext(out_path) + "_f" + sf.to_string() + "." + img_profile.default_ext()
-    }
-    final_outputs.push(out_file)
   }
   append_app_side_outputs(app, final_outputs)
   film_encode::check_no_path_collisions(w, protected_inputs, final_outputs)?
   check_no_dir_targets(w, final_outputs)?
-  if max_req >= max_frames {
+  if !capture_last && max_req >= max_frames {
     return Err("requested frame " + max_req.to_string() + " exceeds max_frames=" + max_frames.to_string())
   }
 
@@ -1739,7 +1793,28 @@ pub fn run_app_stills(
     true
   }
 
-  if script.is_empty() || max_req == 0 {
+  if capture_last {
+    if !script.is_empty() {
+      let logs = t.drive(script, max=max_frames)
+      if !drive_logs_passed(logs) {
+        let fail_line = first_drive_failure_line(logs)
+        let _ = t.film_frame("", 0)
+        t.dispose(keep_glyph_atlas=true)
+        let msg = if !fail_line.is_empty() { fail_line } else { "drive script failed" }
+        return Err("app stills script failed for " + app.id + ": " + msg)
+      }
+    }
+    if settle_ms > 0.0 {
+      t.run_shown(settle_ms)
+    }
+    if !(draw_frame(t) && put_frame(0)) {
+      t.dispose(keep_glyph_atlas=true)
+      return Err("app stills capture failed for " + app.id + ": " + cap_err.v)
+    }
+  } else if script.is_empty() || max_req == 0 {
+    if script.is_empty() && settle_ms > 0.0 {
+      t.run_shown(settle_ms)
+    }
     if !(draw_frame(t) && put_frame(0)) {
       t.dispose(keep_glyph_atlas=true)
       return Err("app stills capture failed for " + app.id + ": " + cap_err.v)
@@ -1777,6 +1852,13 @@ pub fn run_app_stills(
     }
   }
   match check_app_tester_gates(app, t) {
+    Ok(()) => ()
+    Err(e) => {
+      t.dispose(keep_glyph_atlas=true)
+      return Err(e)
+    }
+  }
+  match run_post_capture_check(app) {
     Ok(()) => ()
     Err(e) => {
       t.dispose(keep_glyph_atlas=true)

@@ -15,6 +15,7 @@ import "film_encode"
 import "film_host"
 import "fs"
 import "relay_pulse"
+import "stage_showcase"
 
 let pinned_invar_rev : String = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14"
 let invar_film_repo : String = "https://github.com/AFK-surf/invar-film"
@@ -31,7 +32,7 @@ fn print_usage(w : World) -> Unit {
   println_out(w, "  invar-film doctor [--json]")
   println_out(w, "  invar-film calib")
   println_out(w, "  invar-film init <dir> --template <motion|concept|diagram|promo|ui-demo>")
-  println_out(w, "  invar-film params <relay_pulse|architecture_blueprint> [--json]")
+  println_out(w, "  invar-film params <relay_pulse|architecture_blueprint|stage_showcase> [--json]")
   println_out(w, "  invar-film render <example> [--set k=v ...] [--params-json path]")
   println_out(w, "                    [--profile draft|high|lossless|prores4444|webm-alpha|gif|png|webp]")
   println_out(w, "                    [--stills] [--at f0,f30,f90] [--beats] [--strip] [--transparent]")
@@ -57,8 +58,10 @@ fn find_example(name : String) -> Result[film_host::FilmSpec, String] {
     Ok(relay_pulse::film_spec())
   } else if name == "architecture_blueprint" {
     Ok(architecture_blueprint::film_spec())
+  } else if name == "stage_showcase" {
+    Ok(stage_showcase::film_spec())
   } else {
-    Err("unknown example '" + name + "' (available: relay_pulse, architecture_blueprint)")
+    Err("unknown example '" + name + "' (available: relay_pulse, architecture_blueprint, stage_showcase)")
   }
 }
 

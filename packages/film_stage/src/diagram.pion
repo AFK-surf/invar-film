@@ -444,6 +444,24 @@ pub fn connector_view(
   Ok(node)
 }
 
+fn rel_luminance_rgba(rgba : Int64) -> Double {
+  let (r, g, b, _) = film_core::unpack_rgba8(rgba)
+  0.2126 * film_core::srgb_to_linear(r.to_double() / 255.0) +
+  0.7152 * film_core::srgb_to_linear(g.to_double() / 255.0) +
+  0.0722 * film_core::srgb_to_linear(b.to_double() / 255.0)
+}
+
+fn contrast_ink_on_accent(bg : Int64) -> Int64 {
+  let lb = rel_luminance_rgba(bg)
+  let lw = 1.0
+  let ld = rel_luminance_rgba(0x0F172AFFL)
+  let cr_w = (lw + 0.05) / (lb + 0.05)
+  let hi_d = if lb > ld { lb } else { ld }
+  let lo_d = if lb > ld { ld } else { lb }
+  let cr_d = (hi_d + 0.05) / (lo_d + 0.05)
+  if cr_d >= cr_w { 0x0F172AFFL } else { 0xFFFFFFFFL }
+}
+
 /// Numbered callout annotation badge with optional leader line pointing at `(target_x, target_y)`.
 pub fn callout_badge_view(
   parent : view::View,
@@ -491,7 +509,7 @@ pub fn callout_badge_view(
         let _ = num.size(15.0, 15.0).r(7.5).bg(accent)
           .as_row().align_items(view::Along::Middle).justify(view::Lies::Middle)
         let _ = num.box(fn(nt) {
-          let _ = nt.label(number, size=7.2, color=0xFFFFFFFFL, weight=700)
+          let _ = nt.label(number, size=7.2, color=contrast_ink_on_accent(accent), weight=700)
         })
       })
       let _ = pill.box(fn(tx) {
@@ -634,7 +652,7 @@ pub fn try_loupe_lens_view(
           .align_items(view::Along::Middle)
           .justify(view::Lies::Middle)
         let _ = chip.box(fn(t) {
-          let _ = t.label(zoom_label, size=7.2, color=0xFFFFFFFFL, weight=700)
+          let _ = t.label(zoom_label, size=7.2, color=contrast_ink_on_accent(accent), weight=700)
         })
       })
     }
