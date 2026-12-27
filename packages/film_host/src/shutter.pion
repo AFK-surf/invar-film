@@ -99,6 +99,23 @@ pub fn LinearAccum::new(nbytes : Int) -> LinearAccum {
   LinearAccum::{ nbytes, buf: FixedArray::make(nbytes, 0.0) }
 }
 
+pub fn LinearAccum::add_fixed(self : LinearAccum, frame : FixedArray[Byte], weight : Double) -> Unit {
+  let n = self.nbytes
+  let mut p = 0
+  while p + 3 < n {
+    let a = (frame[p + 3].to_int() & 0xFF).to_double() / 255.0
+    let wa = weight * a
+    let r = film_core::srgb_to_linear((frame[p].to_int() & 0xFF).to_double() / 255.0)
+    let g = film_core::srgb_to_linear((frame[p + 1].to_int() & 0xFF).to_double() / 255.0)
+    let b = film_core::srgb_to_linear((frame[p + 2].to_int() & 0xFF).to_double() / 255.0)
+    self.buf[p] = self.buf[p] + r * wa
+    self.buf[p + 1] = self.buf[p + 1] + g * wa
+    self.buf[p + 2] = self.buf[p + 2] + b * wa
+    self.buf[p + 3] = self.buf[p + 3] + wa
+    p = p + 4
+  }
+}
+
 pub fn LinearAccum::add(self : LinearAccum, frame : Bytes, weight : Double) -> Unit {
   let n = self.nbytes
   let mut p = 0

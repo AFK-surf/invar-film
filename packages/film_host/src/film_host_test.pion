@@ -160,8 +160,89 @@ test "Metal offscreen FilmSpec and AppSpec capture via LGPL VideoWriter" (w : Wo
     Ok(p) => p
     Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, e); return }
   }
-  // Explicit transparent readback must fail loudly until upstream straight-alpha lands.
-  assert(render_still_rgba(spec, 0L, empty_params, transparent=true).is_err())
+  // Explicit transparent readback via upstream straight-alpha `film::render_scene_rgba_into`.
+  let alpha_spec = FilmSpec::{
+    ..spec,
+    build: fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+      let _ = root.box(fn(b : view::View) {
+        // Semi-transparent red rgba(200, 40, 20, 128) on left half, opaque blue on right half.
+        let _ = b.over_xy(20.0, 20.0).size(50.0, 50.0).bg(0xC8281480L)
+      })
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.over_xy(90.0, 20.0).size(50.0, 50.0).bg(0x2563EBFFL)
+      })
+    },
+  }
+  let tr_rgba = match render_still_rgba(alpha_spec, 0L, empty_params, transparent=true) {
+    Ok(b) => b
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "transparent render_still_rgba failed: " + e); return }
+  }
+  assert(tr_rgba.length() == 160 * 90 * 4)
+  // Empty background corner must be strictly (0, 0, 0, 0).
+  let bg_off = (4 * 160 + 4) * 4
+  let bg_r = tr_rgba[bg_off].to_int() & 0xFF
+  let bg_g = tr_rgba[bg_off + 1].to_int() & 0xFF
+  let bg_b = tr_rgba[bg_off + 2].to_int() & 0xFF
+  let bg_a = tr_rgba[bg_off + 3].to_int() & 0xFF
+  assert(bg_r == 0 && bg_g == 0 && bg_b == 0 && bg_a == 0, "expected transparent bg (0,0,0,0), got (" + bg_r.to_string() + "," + bg_g.to_string() + "," + bg_b.to_string() + "," + bg_a.to_string() + ")")
+  // Semi-transparent red rect must unpremultiply back to straight rgba(200, 40, 20, 128).
+  let semi_off = (45 * 160 + 45) * 4
+  let sr = tr_rgba[semi_off].to_int() & 0xFF
+  let sg = tr_rgba[semi_off + 1].to_int() & 0xFF
+  let sb = tr_rgba[semi_off + 2].to_int() & 0xFF
+  let sa = tr_rgba[semi_off + 3].to_int() & 0xFF
+  assert(sa >= 126 && sa <= 130, "expected semi-transparent alpha ~128, got " + sa.to_string())
+  assert(sr >= 196 && sr <= 204 && sg >= 36 && sg <= 44 && sb >= 16 && sb <= 24, "expected straight RGB ~(200,40,20), got (" + sr.to_string() + "," + sg.to_string() + "," + sb.to_string() + ")")
+  // Opaque blue rect must preserve alpha == 255.
+  let opq_off = (45 * 160 + 115) * 4
+  assert((tr_rgba[opq_off + 3].to_int() & 0xFF) == 255, "expected opaque alpha 255")
+  assert((tr_rgba[opq_off + 2].to_int() & 0xFF) >= 225, "expected opaque blue channel >= 225")
+  // Opaque default (`transparent=false`) still flattens empty background to alpha == 255.
+  let opq_bg_rgba = match render_still_rgba(alpha_spec, 0L, empty_params, transparent=false) {
+    Ok(b) => b
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  assert((opq_bg_rgba[bg_off + 3].to_int() & 0xFF) == 255, "expected opaque background alpha == 255 when transparent=false")
+
+  // Moving transparent shutter blur: premultiplied linear-light accumulation keeps empty bg (0,0,0,0)
+  // and moving red edge unpremultiplies cleanly without black/dark fringe.
+  let blur_alpha_spec = FilmSpec::{
+    ..spec,
+    duration_ns: film_core::ns_of_sec(1.0),
+    build: fn(root : view::View, t_ns : Int64, _p : film_core::ParamValues) {
+      let x = 30.0 + film_core::ms_of_ns(t_ns) * 0.5
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.over_xy(x, 25.0).size(40.0, 40.0).bg(0xE11D48FFL)
+      })
+    },
+  }
+  let blur_t = film_core::ns_of_ms(100.0)
+  let blur_rgba = match render_still_rgba(blur_alpha_spec, blur_t, empty_params, shutter_samples=5, transparent=true) {
+    Ok(b) => b
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "transparent shutter render failed: " + e); return }
+  }
+  let b_bg_off = (4 * 160 + 4) * 4
+  assert(
+    (blur_rgba[b_bg_off].to_int() & 0xFF) == 0 &&
+    (blur_rgba[b_bg_off + 1].to_int() & 0xFF) == 0 &&
+    (blur_rgba[b_bg_off + 2].to_int() & 0xFF) == 0 &&
+    (blur_rgba[b_bg_off + 3].to_int() & 0xFF) == 0,
+    "expected transparent shutter background (0,0,0,0)",
+  )
+  let mut found_blurred_edge = false
+  for xx in 60..<130 {
+    let off = (45 * 160 + xx) * 4
+    let ea = blur_rgba[off + 3].to_int() & 0xFF
+    if ea >= 40 && ea <= 215 {
+      let er = blur_rgba[off].to_int() & 0xFF
+      let eg = blur_rgba[off + 1].to_int() & 0xFF
+      let eb = blur_rgba[off + 2].to_int() & 0xFF
+      assert(er >= 205 && eg <= 45 && eb <= 85, "shutter transparent edge darkened/fringed: rgba=(" + er.to_string() + "," + eg.to_string() + "," + eb.to_string() + "," + ea.to_string() + ")")
+      found_blurred_edge = true
+      break
+    }
+  }
+  assert(found_blurred_edge, "expected at least one semi-transparent motion-blurred edge pixel")
   // Empty font error string `Err("")` must NOT be swallowed by Option[String].
   let bad_font_spec = FilmSpec::{ ..spec, install_fonts: Some(fn() { Err("") }) }
   assert(render_still_rgba(bad_font_spec, 0L, empty_params).is_err())
@@ -1004,5 +1085,217 @@ test "AppSpec parity: settle_ms, capture_last, and post_capture_check" (w : Worl
     assert(ci_entries.length() == 0, "expected case_dir empty after rollback, got " + ci_entries.length().to_string())
   }
   let _ = fs::remove_dir(w, case_dir)
+  let _ = fs::remove_dir(w, dir)
+}
+
+test "transparent PNG/ProRes4444/WebmAlpha, AppSpec, clear_from_theme, and non-alpha profile rejections" (w : World) {
+  if !gpu_backend_available() {
+    return
+  }
+  let dir = match film_encode::make_temp_dir(w, "film-host-alpha") {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
+  let empty_params = match film_core::resolve_params([], [], "") {
+    Ok(p) => p
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  let spec = FilmSpec::{
+    id: "alpha_smoke",
+    title: "Alpha Smoke",
+    width: 160.0,
+    height: 90.0,
+    scale: 1.0,
+    fps_num: 30,
+    fps_den: 1,
+    duration_ns: film_core::ns_of_ms(200.0),
+    dark: true,
+    clear_r: 0.05,
+    clear_g: 0.06,
+    clear_b: 0.08,
+    grid: film_core::BeatGrid::new(120.0),
+    cuts: [],
+    holds: [],
+    param_specs: [],
+    build: fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.over_xy(40.0, 20.0).size(80.0, 50.0).bg(0x2563EBFFL)
+      })
+    },
+    install_fonts: None,
+    required_glyphs: "",
+    audio: None,
+  }
+  let bg_off = (4 * 160 + 4) * 4
+  let fg_off = (45 * 160 + 80) * 4
+
+  // 1. Negative controls: transparent=true MUST reject non-alpha profiles (Draft/High/Lossless/Gif) and --strip.
+  for bad_prof in [
+    film_encode::EncodeProfile::Draft,
+    film_encode::EncodeProfile::High,
+    film_encode::EncodeProfile::Lossless,
+    film_encode::EncodeProfile::Gif,
+  ] {
+    let bad_path = dir + "/reject_" + bad_prof.name() + "." + bad_prof.default_ext()
+    match render_film(w, spec, RenderOptions::{
+      ..default_render_options(bad_prof, bad_path, empty_params),
+      transparent: true,
+      include_audio: false,
+    }) {
+      Ok(_) => { let _ = fs::remove_file(w, bad_path); let _ = fs::remove_dir(w, dir); assert(false, "expected render_film transparent=true to reject " + bad_prof.name()); return }
+      Err(e) => assert(e.contains("alpha") || e.contains("transparent"), "unexpected error: " + e)
+    }
+  }
+  assert(
+    render_film(w, spec, RenderOptions::{
+      ..default_render_options(film_encode::EncodeProfile::Png, dir + "/reject_strip.png", empty_params),
+      strip_mode: true,
+      transparent: true,
+      include_audio: false,
+    }).is_err(),
+    "expected transparent + strip_mode to fail loudly",
+  )
+
+  // 2. FilmSpec transparent PNG, WebP, ProRes4444, and WebmAlpha roundtrips preserve alpha.
+  let tr_png = dir + "/spec_tr.png"
+  match render_film(w, spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::Png, tr_png, empty_params),
+    stills_frames: [0],
+    transparent: true,
+    include_audio: false,
+  }) {
+    Ok(_) => ()
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "transparent PNG failed: " + e); return }
+  }
+  let (_, _, png_rgba) = match film_encode::decode_first_video_frame_rgba(tr_png) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert((png_rgba[bg_off].to_int() & 0xFF) == 0 && (png_rgba[bg_off + 1].to_int() & 0xFF) == 0 && (png_rgba[bg_off + 2].to_int() & 0xFF) == 0, "PNG corner RGB must be 0,0,0")
+  assert((png_rgba[bg_off + 3].to_int() & 0xFF) == 0, "PNG corner alpha must be 0")
+  assert((png_rgba[fg_off + 3].to_int() & 0xFF) == 255, "PNG center alpha must be 255")
+  let _ = fs::remove_file(w, tr_png)
+
+  let tr_webp = dir + "/spec_tr.webp"
+  match render_film(w, spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::Webp, tr_webp, empty_params),
+    stills_frames: [0],
+    transparent: true,
+    include_audio: false,
+  }) {
+    Ok(_) => ()
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "transparent WebP failed: " + e); return }
+  }
+  let (_, _, webp_rgba) = match film_encode::decode_first_video_frame_rgba(tr_webp) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert((webp_rgba[bg_off + 3].to_int() & 0xFF) == 0, "WebP corner alpha must be 0, got " + (webp_rgba[bg_off + 3].to_int() & 0xFF).to_string())
+  assert((webp_rgba[fg_off + 3].to_int() & 0xFF) == 255, "WebP center alpha must be 255, got " + (webp_rgba[fg_off + 3].to_int() & 0xFF).to_string())
+  let _ = fs::remove_file(w, tr_webp)
+
+  let tr_mov = dir + "/spec_tr.mov"
+  match render_film(w, spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::Prores4444, tr_mov, empty_params),
+    transparent: true,
+    include_audio: false,
+  }) {
+    Ok(_) => ()
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "transparent Prores4444 failed: " + e); return }
+  }
+  let (_, _, mov_rgba) = match film_encode::decode_first_video_frame_rgba(tr_mov) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert((mov_rgba[bg_off + 3].to_int() & 0xFF) == 0, "ProRes4444 corner alpha must be 0, got " + (mov_rgba[bg_off + 3].to_int() & 0xFF).to_string())
+  assert((mov_rgba[fg_off + 3].to_int() & 0xFF) >= 253, "ProRes4444 center alpha must be ~255, got " + (mov_rgba[fg_off + 3].to_int() & 0xFF).to_string())
+  let _ = fs::remove_file(w, tr_mov)
+
+  let tr_webm = dir + "/spec_tr.webm"
+  match render_film(w, spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::WebmAlpha, tr_webm, empty_params),
+    transparent: true,
+    include_audio: false,
+  }) {
+    Ok(_) => ()
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "transparent WebmAlpha failed: " + e); return }
+  }
+  // FFmpeg's default native VP9 decoder ignores the WebM side-data alpha plane; use libvpx-vp9 explicitly.
+  let probe = film_encode::probe_encoders()
+  let webm_dec = if probe.webm_alpha_encoder == "libvpx-vp9" { "libvpx-vp9" } else { "" }
+  if webm_dec == "libvpx-vp9" {
+    let (_, _, webm_rgba) = match film_encode::decode_first_video_frame_rgba_with_decoder(tr_webm, webm_dec) { Ok(v) => v, Err(e) => { let _ = fs::remove_file(w, tr_webm); let _ = fs::remove_dir(w, dir); assert(false, "WebmAlpha libvpx-vp9 decode failed: " + e); return } }
+    assert((webm_rgba[bg_off + 3].to_int() & 0xFF) <= 2, "WebmAlpha corner alpha must be ~0, got " + (webm_rgba[bg_off + 3].to_int() & 0xFF).to_string())
+    assert((webm_rgba[fg_off + 3].to_int() & 0xFF) >= 253, "WebmAlpha center alpha must be ~255, got " + (webm_rgba[fg_off + 3].to_int() & 0xFF).to_string())
+  }
+  let _ = fs::remove_file(w, tr_webm)
+
+  // 3. AppSpec transparent stills + ProRes4444 + non-alpha profile rejection + CLI flag guards.
+  let tr_app = app_spec(
+    "tr_app",
+    160.0,
+    90.0,
+    fn(root : view::View) {
+      let _ = root.w(160.0).h(90.0)
+      let _ = root.box(fn(bx : view::View) {
+        let _ = bx.over_xy(40.0, 20.0).size(80.0, 50.0).bg(0x10B981FFL)
+      })
+    },
+    scale=1.0,
+    dark=true,
+  )
+  for bad_prof in [
+    film_encode::EncodeProfile::Draft,
+    film_encode::EncodeProfile::High,
+    film_encode::EncodeProfile::Lossless,
+    film_encode::EncodeProfile::Gif,
+  ] {
+    let bad_p = dir + "/app_reject_" + bad_prof.name() + "." + bad_prof.default_ext()
+    assert(
+      run_app_film(w, tr_app, "wait 60", bad_p, fps=30, max_frames=20, profile=bad_prof, transparent=true).is_err(),
+      "expected run_app_film transparent=true to reject " + bad_prof.name(),
+    )
+  }
+  let cli_bad_v = run_app_cli(w, tr_app, ["app", "render", "--transparent", "--profile", "draft", "--out", dir + "/cli_bad.mp4"])
+  assert(cli_bad_v != 0, "expected run_app_cli --transparent --profile draft to fail")
+  let cli_bad_s = run_app_cli(w, tr_app, ["app", "render", "--transparent", "--profile", "draft", "--at", "f0", "--out", dir + "/cli_bad.png"])
+  assert(cli_bad_s != 0, "expected run_app_cli --transparent --profile draft --at f0 to fail")
+  let cli_film_bad = run_film_cli(w, spec, ["film", "render", "--transparent", "--profile", "high", "--out", dir + "/cli_film_bad.mp4"])
+  assert(cli_film_bad != 0, "expected run_film_cli --transparent --profile high to fail")
+
+  let app_png = dir + "/app_tr.png"
+  match run_app_stills(w, tr_app, "", [0], app_png, fps=30, max_frames=20, profile=film_encode::EncodeProfile::Png, transparent=true) {
+    Ok(_) => ()
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "transparent run_app_stills failed: " + e); return }
+  }
+  let (_, _, app_png_rgba) = match film_encode::decode_first_video_frame_rgba(app_png) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert((app_png_rgba[bg_off + 3].to_int() & 0xFF) == 0, "AppSpec transparent PNG corner alpha must be 0")
+  assert((app_png_rgba[fg_off + 3].to_int() & 0xFF) == 255, "AppSpec transparent PNG center alpha must be 255")
+  let _ = fs::remove_file(w, app_png)
+
+  // CLI end-to-end transparent still via --at f0 --transparent (default profile is High, still emits transparent PNG).
+  let cli_ok_png = dir + "/cli_app_tr.png"
+  let cli_ok_rc = run_app_cli(w, tr_app, ["app", "render", "--transparent", "--at", "f0", "--script", "", "--out", cli_ok_png])
+  assert(cli_ok_rc == 0, "expected run_app_cli --transparent --at f0 to succeed")
+  let (_, _, cli_png_rgba) = match film_encode::decode_first_video_frame_rgba(cli_ok_png) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert((cli_png_rgba[bg_off + 3].to_int() & 0xFF) == 0, "CLI AppSpec PNG corner alpha must be 0")
+  let _ = fs::remove_file(w, cli_ok_png)
+
+  // 4. clear_from_theme=true on dark=true clears empty pixels to dark theme bg, not bright default (0.98, 0.98, 0.99).
+  let dark_theme_app = app_spec(
+    "dark_clear_theme",
+    160.0,
+    90.0,
+    fn(root : view::View) {
+      let _ = root.w(160.0).h(90.0)
+    },
+    scale=1.0,
+    dark=true,
+    clear_from_theme=true,
+  )
+  let dark_bg_png = dir + "/dark_theme_bg.png"
+  match run_app_stills(w, dark_theme_app, "", [0], dark_bg_png, fps=30, max_frames=20, profile=film_encode::EncodeProfile::Png) {
+    Ok(_) => ()
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, "clear_from_theme stills failed: " + e); return }
+  }
+  let (_, _, dbg_rgba) = match film_encode::decode_first_video_frame_rgba(dark_bg_png) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let dr = dbg_rgba[bg_off].to_int() & 0xFF
+  let dg = dbg_rgba[bg_off + 1].to_int() & 0xFF
+  let db = dbg_rgba[bg_off + 2].to_int() & 0xFF
+  let da = dbg_rgba[bg_off + 3].to_int() & 0xFF
+  assert(da == 255 && dr < 60 && dg < 60 && db < 70, "expected dark clear_from_theme bg, got rgba=(" + dr.to_string() + "," + dg.to_string() + "," + db.to_string() + "," + da.to_string() + ")")
+  let _ = fs::remove_file(w, dark_bg_png)
+
   let _ = fs::remove_dir(w, dir)
 }

@@ -1251,9 +1251,21 @@ pub fn run_color_calibration(w : World) -> Result[CalibResult, String] {
   }
 }
 
-/// Decode the first video frame (or sole image frame for PNG/WebP stills) to RGBA8 bytes.
-pub fn decode_first_video_frame_rgba(path : String) -> Result[(Int, Int, Bytes), String] {
-  let reader = match ffmpeg::Reader::open(path, ffmpeg::read_options()) {
+/// Decode the first video frame (or sole image frame for PNG/WebP stills) to RGBA8 bytes
+/// using an explicit FFmpeg decoder name (or the default decoder when `decoder` is empty).
+pub fn decode_first_video_frame_rgba_with_decoder(
+  path : String,
+  decoder : String,
+) -> Result[(Int, Int, Bytes), String] {
+  let ro = if decoder.is_empty() {
+    ffmpeg::read_options()
+  } else {
+    ffmpeg::ReadOptions::{
+      ..ffmpeg::read_options(),
+      input: Some(ffmpeg::input(decoders=[("v", decoder)])),
+    }
+  }
+  let reader = match ffmpeg::Reader::open(path, ro) {
     Ok(r) => r
     Err(e) => return Err("decode open failed for '" + path + "': " + e.message())
   }
@@ -1277,6 +1289,11 @@ pub fn decode_first_video_frame_rgba(path : String) -> Result[(Int, Int, Bytes),
     Some(v) => Ok(v)
     None => Err("no video frame decoded from '" + path + "'")
   }
+}
+
+/// Decode the first video frame (or sole image frame for PNG/WebP stills) to RGBA8 bytes.
+pub fn decode_first_video_frame_rgba(path : String) -> Result[(Int, Int, Bytes), String] {
+  decode_first_video_frame_rgba_with_decoder(path, "")
 }
 
 /// Decode the last video frame (or sole image frame for PNG/WebP stills) to RGBA8 bytes.

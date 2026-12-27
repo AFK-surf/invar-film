@@ -324,6 +324,133 @@ test "verify red/green catches OOB, zero-size, low contrast, overlap, and bad sp
   }
   assert(!rdup_rep.ok && rdup_cnt == 1, "expected exactly 1 contrast_aa issue for inherited single run, got " + rdup_cnt.to_string() + ": " + rdup_rep.format_text())
 
+  // 5) `d.runs_look` default link / code resolution (matching Invar `ui/src/rich.pion`):
+  // 5a) White bg + default link `0x0A84FFFFL` (~3.65:1) -> MUST FAIL contrast_aa.
+  let link_low = make_base_spec("link_low", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0xFFFFFFFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC", link="info")]),
+        ink=0x0F172AFFL,
+        look=view::WordsLook::of(14.0, weight=500, wrap=false),
+      )
+    })
+  })
+  let ll_rep = verify_film(link_low, params, sample_frames=[0])
+  assert(!ll_rep.ok && has_issue_code(ll_rep, "contrast_aa"), "white bg default link (0x0A84FFFF) must fail contrast_aa")
+
+  // 5b) White bg + high-contrast custom `runs_look.link` -> MUST PASS.
+  let link_hi = make_base_spec("link_hi", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0xFFFFFFFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC", link="info")]),
+        ink=0x0F172AFFL,
+        look=view::WordsLook::of(14.0, weight=500, wrap=false),
+      ).runs_look(view::RunsLook::{ ..view::runs_plain, link: 0x0050B3FFL })
+    })
+  })
+  let lh_rep = verify_film(link_hi, params, sample_frames=[0])
+  assert(lh_rep.ok, "high-contrast runs_look.link must pass: " + lh_rep.format_text())
+
+  // 5c) White bg + `span("ABC", link="info", color=0x0F172AFFL)` explicit run.color overrides link default -> MUST PASS.
+  let link_override = make_base_spec("link_override", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0xFFFFFFFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC", link="info", color=0x0F172AFFL)]),
+        ink=0x0F172AFFL,
+        look=view::WordsLook::of(14.0, weight=500, wrap=false),
+      )
+    })
+  })
+  let lo_rep = verify_film(link_override, params, sample_frames=[0])
+  assert(lo_rep.ok, "explicit run.color on link must override runs_look.link: " + lo_rep.format_text())
+
+  // 5d) White bg + default `code_ground` (`0x7676801FL`): ink `0x727272FFL` passes plain white (~4.82:1)
+  //     but drops to ~4.14:1 (<4.5:1) over `code_ground` -> MUST FAIL contrast_aa.
+  let code_low_bg = make_base_spec("code_low_bg", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0xFFFFFFFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC", code=true)]),
+        ink=0x727272FFL,
+        look=view::WordsLook::of(14.0, weight=500, wrap=false),
+      )
+    })
+  })
+  let clb_rep = verify_film(code_low_bg, params, sample_frames=[0])
+  assert(!clb_rep.ok && has_issue_code(clb_rep, "contrast_aa"), "code span on default code_ground must fail contrast_aa")
+
+  // 5e) Same ink WITHOUT `code=true` on plain white -> MUST PASS (proves failure comes from `code_ground`).
+  let plain_72 = make_base_spec("plain_72", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0xFFFFFFFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC")]),
+        ink=0x727272FFL,
+        look=view::WordsLook::of(14.0, weight=500, wrap=false),
+      )
+    })
+  })
+  let p72_rep = verify_film(plain_72, params, sample_frames=[0])
+  assert(p72_rep.ok, "plain text 0x727272FF on white must pass: " + p72_rep.format_text())
+
+  // 5f) White bg + `code=true` with high-contrast ink -> MUST PASS.
+  let code_hi = make_base_spec("code_hi", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0xFFFFFFFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC", code=true)]),
+        ink=0x0F172AFFL,
+        look=view::WordsLook::of(14.0, weight=500, wrap=false),
+      )
+    })
+  })
+  let chi_rep = verify_film(code_hi, params, sample_frames=[0])
+  assert(chi_rep.ok, "high-contrast code span must pass: " + chi_rep.format_text())
+
+  // 5g) `runs_look.code_ink` override catches low-contrast code ink on white ground -> MUST FAIL.
+  let code_ink_low = make_base_spec("code_ink_low", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0xFFFFFFFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC", code=true)]),
+        ink=0x0F172AFFL,
+        look=view::WordsLook::of(14.0, weight=500, wrap=false),
+      ).runs_look(view::RunsLook::{ ..view::runs_plain, code_ink: 0x9CA3AFFFL })
+    })
+  })
+  let cil_rep = verify_film(code_ink_low, params, sample_frames=[0])
+  assert(!cil_rep.ok && has_issue_code(cil_rep, "contrast_aa"), "low-contrast runs_look.code_ink must fail contrast_aa")
+
+  // 5h) `runs_look.code_scale` (0.9) shrinks 25px text to 22.5px (<24px large threshold), raising AA bar from 3.0 to 4.5.
+  let code_scaled = make_base_spec("code_scaled", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0xFFFFFFFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC", code=true, bg=0xFFFFFFFFL)]),
+        ink=0x7F7F7FFFL,
+        look=view::WordsLook::of(25.0, weight=500, wrap=false),
+      )
+    })
+  })
+  let csc_rep = verify_film(code_scaled, params, sample_frames=[0])
+  assert(!csc_rep.ok && has_issue_code(csc_rep, "contrast_aa"), "25px * 0.9 = 22.5px code span must use 4.5:1 AA bar")
+
+  let plain_25 = make_base_spec("plain_25", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+    let _ = root.bg(0xFFFFFFFFL)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(20.0, 20.0).words_runs(
+        view::live([text::span("ABC", bg=0xFFFFFFFFL)]),
+        ink=0x7F7F7FFFL,
+        look=view::WordsLook::of(25.0, weight=500, wrap=false),
+      )
+    })
+  })
+  let p25_rep = verify_film(plain_25, params, sample_frames=[0])
+  assert(p25_rep.ok, "25px plain span (0x7F7F7FFF, ~4.0:1) must pass 3.0:1 large-text bar: " + p25_rep.format_text())
+
   // Red 8: Two identical overlapping 80x40 sibling cards at same parent/depth MUST fail card_overlap.
   let twin_cards = make_base_spec("twin_cards", fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
     let _ = root.box(fn(a : view::View) {

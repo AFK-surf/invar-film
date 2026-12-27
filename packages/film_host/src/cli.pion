@@ -65,6 +65,7 @@ pub fn run_film_cli(w : World, spec : FilmSpec, args : Array[String]) -> Int {
   }
 
   let mut profile = film_encode::EncodeProfile::High
+  let mut profile_explicit = false
   let mut out_path = ""
   let mut params_json_path = ""
   let mut params_json_set = false
@@ -98,7 +99,7 @@ pub fn run_film_cli(w : World, spec : FilmSpec, args : Array[String]) -> Int {
       i = i + 2
     } else if a == "--profile" && i + 1 < args.length() {
       match film_encode::parse_profile(args[i + 1]) {
-        Ok(p) => profile = p
+        Ok(p) => { profile = p; profile_explicit = true }
         Err(e) => { io_println(w, "error: " + e); return 1 }
       }
       i = i + 2
@@ -150,6 +151,12 @@ pub fn run_film_cli(w : World, spec : FilmSpec, args : Array[String]) -> Int {
     }
   }
 
+  if transparent && profile_explicit {
+    match check_transparent_profile(true, profile) {
+      Ok(()) => ()
+      Err(e) => { io_println(w, "error: " + e); return 1 }
+    }
+  }
   let json_text = if !params_json_set {
     ""
   } else {
@@ -254,6 +261,7 @@ pub fn run_app_cli(
   let mut stills_flag = false
   let mut at_raw = ""
   let mut profile = film_encode::EncodeProfile::High
+  let mut profile_explicit = false
   let mut out_path = ""
   let mut transparent = false
 
@@ -293,7 +301,7 @@ pub fn run_app_cli(
       i = i + 2
     } else if a == "--profile" && i + 1 < args.length() {
       match film_encode::parse_profile(args[i + 1]) {
-        Ok(p) => profile = p
+        Ok(p) => { profile = p; profile_explicit = true }
         Err(e) => { io_println(w, "error: " + e); return 1 }
       }
       i = i + 2
@@ -309,9 +317,11 @@ pub fn run_app_cli(
     }
   }
 
-  match check_transparent_supported(transparent) {
-    Ok(()) => ()
-    Err(e) => { io_println(w, "error: " + e); return 1 }
+  if transparent && profile_explicit {
+    match check_transparent_profile(true, profile) {
+      Ok(()) => ()
+      Err(e) => { io_println(w, "error: " + e); return 1 }
+    }
   }
   if !script_file.is_empty() {
     match fs::read_to_string(w, script_file) {
@@ -334,7 +344,7 @@ pub fn run_app_cli(
     if out_path.is_empty() {
       out_path = app.id + "." + img_profile.default_ext()
     }
-    match run_app_stills(w, app, script, stills_frames, out_path, fps=fps, max_frames=max_frames, profile=img_profile, prepare=prepare, protected_inputs=protected_inputs) {
+    match run_app_stills(w, app, script, stills_frames, out_path, fps=fps, max_frames=max_frames, profile=img_profile, prepare=prepare, protected_inputs=protected_inputs, transparent=transparent) {
       Ok(rep) => {
         io_println(w, "rendered: " + rep.out_path)
         io_println(w, "size: " + rep.width.to_string() + "x" + rep.height.to_string() + " encoder=" + rep.encoder)
@@ -351,7 +361,7 @@ pub fn run_app_cli(
     out_path = app.id + "." + profile.default_ext()
   }
 
-  match run_app_film(w, app, script, out_path, fps=fps, max_frames=max_frames, profile=profile, prepare=prepare, protected_inputs=protected_inputs) {
+  match run_app_film(w, app, script, out_path, fps=fps, max_frames=max_frames, profile=profile, prepare=prepare, protected_inputs=protected_inputs, transparent=transparent) {
     Ok(rep) => {
       io_println(w, "rendered: " + rep.out_path)
       io_println(w, "size: " + rep.width.to_string() + "x" + rep.height.to_string() + " encoder=" + rep.encoder)

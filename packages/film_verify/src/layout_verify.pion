@@ -674,13 +674,30 @@ pub fn verify_film(
         } else {
           for run in d.runs {
             if run.text.trim().is_empty() { continue }
-            let run_ink = if run.color == 0L { d.ink } else { run.color }
+            let run_ink = if run.color != 0L {
+              run.color
+            } else if run.link != "" {
+              d.runs_look.link
+            } else if run.code && d.runs_look.code_ink != 0L {
+              d.runs_look.code_ink
+            } else {
+              d.ink
+            }
             if (run_ink & 0xFFL) > 0L {
-              let r_sz = if run.scale > 0.0 { sz * run.scale } else { sz }
+              let base_scale = if run.scale > 0.0 { run.scale } else { 1.0 }
+              let code_scale = if run.code && d.runs_look.code_scale > 0.0 { d.runs_look.code_scale } else { 1.0 }
+              let r_sz = sz * base_scale * code_scale
               let r_wt = if run.weight > 0 { run.weight } else { wt }
               let r_large = r_sz >= 24.0 || (r_sz >= 18.66 && r_wt >= 700)
               let r_min = if r_large { 3.0 } else { 4.5 }
-              let run_bg = if (run.bg & 0xFFL) > 0L { blend_fg_over_bg(run.bg, bg, d.alpha) } else { bg }
+              let raw_run_bg = if run.bg != 0L {
+                run.bg
+              } else if run.code {
+                d.runs_look.code_ground
+              } else {
+                0L
+              }
+              let run_bg = if (raw_run_bg & 0xFFL) > 0L { blend_fg_over_bg(raw_run_bg, bg, d.alpha) } else { bg }
               let fg = blend_fg_over_bg(run_ink, run_bg, d.alpha)
               let ratio = ui::contrast_ratio(fg, run_bg)
               if ratio < r_min {
