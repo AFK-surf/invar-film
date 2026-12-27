@@ -1,0 +1,12 @@
+[package]
+name = "architecture_blueprint"
+version = "0.1.0"
+license = "MIT"
+description = "Flagship 3x native (2400x1350) editorial five-layer architecture diagram example for invar-film"
+
+[dependencies]
+film_core = { path = "../../packages/film_core" }
+film_host = { path = "../../packages/film_host" }
+paint = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/paint" }
+ui_svg = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/ui_svg" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "c125e7d86d4cb6ec1e7f43c4c34fadb73c66fc14", subdir = "packages/view" }

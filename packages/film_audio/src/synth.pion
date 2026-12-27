@@ -1,0 +1,210 @@
+// Click-free, zero-DC procedural UI and motion-graphics sound synthesizers sharing the film clock.
+
+let TAU : Double = 6.283185307179586476925286766559
+
+fn remove_dc(samples : Array[Double]) -> Unit {
+  let n = samples.length()
+  if n == 0 {
+    return
+  }
+  let mut sum = 0.0
+  for i in 0..<n {
+    sum = sum + samples[i]
+  }
+  let mean = sum / n.to_double()
+  for i in 0..<n {
+    samples[i] = samples[i] - mean
+  }
+}
+
+fn fade_edges(samples : Array[Double], attack_samples : Int, release_samples : Int) -> Unit {
+  let n = samples.length()
+  let a = if attack_samples < 1 { 1 } else if attack_samples > n { n } else { attack_samples }
+  let r = if release_samples < 1 { 1 } else if release_samples > n { n } else { release_samples }
+  for i in 0..<a {
+    let w = 0.5 * (1.0 - (3.1415926535897932 * i.to_double() / a.to_double()).cos())
+    samples[i] = samples[i] * w
+  }
+  for i in 0..<r {
+    let idx = n - 1 - i
+    let w = 0.5 * (1.0 - (3.1415926535897932 * i.to_double() / r.to_double()).cos())
+    samples[idx] = samples[idx] * w
+  }
+}
+
+fn finalize_mono(samples : Array[Double], sample_rate : Int, pan : Double = 0.0) -> AudioBuffer {
+  fade_edges(samples, (sample_rate.to_double() * 0.0015).to_int(), (sample_rate.to_double() * 0.004).to_int())
+  remove_dc(samples)
+  let n = samples.length()
+  let p = if pan < -1.0 { -1.0 } else if pan > 1.0 { 1.0 } else { pan }
+  let gl = if p > 0.0 { 1.0 - p } else { 1.0 }
+  let gr = if p < 0.0 { 1.0 + p } else { 1.0 }
+  let left : Array[Double] = []
+  let right : Array[Double] = []
+  for i in 0..<n {
+    left.push(samples[i] * gl)
+    right.push(samples[i] * gr)
+  }
+  AudioBuffer::{ sample_rate, left, right }
+}
+
+/// Crisp tactile micro-click for card snaps and UI detents.
+pub fn click_tactile(
+  gain : Double = 0.45,
+  freq_hz : Double = 1480.0,
+  sample_rate : Int = default_sample_rate,
+) -> AudioBuffer {
+  let dur = 0.028
+  let n = (sample_rate.to_double() * dur).to_int()
+  let out : Array[Double] = []
+  let mut phase = 0.0
+  for i in 0..<n {
+    let t = i.to_double() / sample_rate.to_double()
+    let f = freq_hz * (1.0 + 0.85 * (-t * 140.0).exp())
+    phase = phase + TAU * f / sample_rate.to_double()
+    let env = (-t * 165.0).exp()
+    let body = phase.sin() + 0.28 * (phase * 2.02).sin() * (-t * 240.0).exp()
+    out.push(body * env * gain * 0.78)
+  }
+  finalize_mono(out, sample_rate)
+}
+
+/// Harmonic tick for progress milestones and beat markers.
+pub fn tick_harmonic(
+  gain : Double = 0.32,
+  freq_hz : Double = 980.0,
+  sample_rate : Int = default_sample_rate,
+) -> AudioBuffer {
+  let dur = 0.065
+  let n = (sample_rate.to_double() * dur).to_int()
+  let out : Array[Double] = []
+  for i in 0..<n {
+    let t = i.to_double() / sample_rate.to_double()
+    let env = (-t * 68.0).exp()
+    let sig = (TAU * freq_hz * t).sin() +
+      0.35 * (TAU * freq_hz * 1.5 * t).sin() * (-t * 95.0).exp() +
+      0.15 * (TAU * freq_hz * 3.0 * t).sin() * (-t * 150.0).exp()
+    out.push(sig * env * gain * 0.65)
+  }
+  finalize_mono(out, sample_rate)
+}
+
+/// Filtered deterministic pseudo-noise + pitch sweep riser for transitions.
+pub fn whoosh_riser(
+  duration_ms : Double = 420.0,
+  gain : Double = 0.35,
+  start_hz : Double = 180.0,
+  end_hz : Double = 2400.0,
+  sample_rate : Int = default_sample_rate,
+) -> AudioBuffer {
+  let dur = if duration_ms > 20.0 { duration_ms / 1000.0 } else { 0.02 }
+  let n = (sample_rate.to_double() * dur).to_int()
+  let left : Array[Double] = []
+  let right : Array[Double] = []
+  let mut state = 0x13579BDFL
+  let mut lp_l = 0.0
+  let mut lp_r = 0.0
+  let mut hp_l = 0.0
+  let mut hp_r = 0.0
+  let mut tone_phase = 0.0
+  for i in 0..<n {
+    let u = i.to_double() / (if n > 1 { (n - 1).to_double() } else { 1.0 })
+    // Smooth bell envelope peaking at 78% of duration
+    let shape = if u < 0.78 {
+      let k = u / 0.78
+      k * k
+    } else {
+      let k = (1.0 - u) / 0.22
+      k * k
+    }
+    state = (state * 6364136223846793005L + 1442695040888963407L) & 0x7FFFFFFFFFFFFFFFL
+    let n1 = ((state >> 33).to_int() & 0x7FFF).to_double() / 16384.0 - 1.0
+    state = (state * 6364136223846793005L + 1442695040888963407L) & 0x7FFFFFFFFFFFFFFFL
+    let n2 = ((state >> 33).to_int() & 0x7FFF).to_double() / 16384.0 - 1.0
+    let cutoff = start_hz * (end_hz / start_hz).pow(u)
+    let alpha = 1.0 - (-TAU * cutoff / sample_rate.to_double()).exp()
+    lp_l = lp_l + alpha * (n1 - lp_l)
+    lp_r = lp_r + alpha * (n2 - lp_r)
+    hp_l = hp_l + 0.02 * (lp_l - hp_l)
+    hp_r = hp_r + 0.02 * (lp_r - hp_r)
+    tone_phase = tone_phase + TAU * (cutoff * 0.25) / sample_rate.to_double()
+    let tone = tone_phase.sin() * 0.16
+    left.push(((lp_l - hp_l) * 0.85 + tone) * shape * gain)
+    right.push(((lp_r - hp_r) * 0.85 + tone) * shape * gain)
+  }
+  fade_edges(left, (sample_rate.to_double() * 0.004).to_int(), (sample_rate.to_double() * 0.01).to_int())
+  fade_edges(right, (sample_rate.to_double() * 0.004).to_int(), (sample_rate.to_double() * 0.01).to_int())
+  remove_dc(left)
+  remove_dc(right)
+  AudioBuffer::{ sample_rate, left, right }
+}
+
+/// Deep damped sub-thud for beat accents and card landings.
+pub fn soft_thud(
+  gain : Double = 0.60,
+  base_hz : Double = 58.0,
+  sample_rate : Int = default_sample_rate,
+) -> AudioBuffer {
+  let dur = 0.26
+  let n = (sample_rate.to_double() * dur).to_int()
+  let out : Array[Double] = []
+  let mut phase = 0.0
+  for i in 0..<n {
+    let t = i.to_double() / sample_rate.to_double()
+    let f = base_hz + 95.0 * (-t * 28.0).exp()
+    phase = phase + TAU * f / sample_rate.to_double()
+    let env = (-t * 14.5).exp()
+    let click = (TAU * 220.0 * t).sin() * (-t * 95.0).exp() * 0.18
+    out.push((phase.sin() + click) * env * gain * 0.82)
+  }
+  finalize_mono(out, sample_rate)
+}
+
+/// Clean consonant two-tone confirmation chime.
+pub fn chime_confirm(
+  gain : Double = 0.38,
+  root_hz : Double = 523.25,
+  sample_rate : Int = default_sample_rate,
+) -> AudioBuffer {
+  let dur = 0.62
+  let n = (sample_rate.to_double() * dur).to_int()
+  let out : Array[Double] = []
+  let fifth_hz = root_hz * 1.498307 // equal-tempered fifth
+  for i in 0..<n {
+    let t = i.to_double() / sample_rate.to_double()
+    let e1 = (-t * 6.2).exp()
+    let t2 = t - 0.085
+    let e2 = if t2 > 0.0 { (-t2 * 5.2).exp() * (1.0 - (-t2 * 120.0).exp()) } else { 0.0 }
+    let s1 = (TAU * root_hz * t).sin() + 0.22 * (TAU * root_hz * 2.0 * t).sin() * (-t * 10.0).exp()
+    let s2 = if t2 > 0.0 {
+      (TAU * fifth_hz * t2).sin() + 0.20 * (TAU * fifth_hz * 2.0 * t2).sin() * (-t2 * 9.0).exp()
+    } else {
+      0.0
+    }
+    out.push((s1 * e1 * 0.55 + s2 * e2 * 0.50) * gain)
+  }
+  finalize_mono(out, sample_rate)
+}
+
+/// Short damped mechanical key-tap for typing/scripted input beats.
+pub fn key_tap(
+  gain : Double = 0.28,
+  pitch_scale : Double = 1.0,
+  sample_rate : Int = default_sample_rate,
+) -> AudioBuffer {
+  let dur = 0.036
+  let n = (sample_rate.to_double() * dur).to_int()
+  let out : Array[Double] = []
+  let mut state = 0x2468ACE1L
+  let mut lp = 0.0
+  for i in 0..<n {
+    let t = i.to_double() / sample_rate.to_double()
+    state = (state * 6364136223846793005L + 1442695040888963407L) & 0x7FFFFFFFFFFFFFFFL
+    let noise = ((state >> 33).to_int() & 0x7FFF).to_double() / 16384.0 - 1.0
+    lp = lp + 0.22 * (noise - lp)
+    let thump = (TAU * 240.0 * pitch_scale * t).sin() * (-t * 120.0).exp()
+    let snap = lp * (-t * 280.0).exp() * 0.55
+    out.push((thump * 0.72 + snap) * gain)
+  }
+  finalize_mono(out, sample_rate)
+}

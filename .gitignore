@@ -1,0 +1,11 @@
+out/
+*.mp4
+*.mov
+*.webm
+*.gif
+*.wav
+*.png
+*.webp
+*.perf.json
+.DS_Store
+pion.lock.bak

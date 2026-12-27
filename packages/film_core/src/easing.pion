@@ -1,0 +1,188 @@
+// Easing curves, cubic-bezier solver, and closed-form deterministic physical springs.
+
+pub fn clamp01(t : Double) -> Double {
+  if t <= 0.0 {
+    0.0
+  } else if t >= 1.0 {
+    1.0
+  } else {
+    t
+  }
+}
+
+pub fn lerp(a : Double, b : Double, t : Double) -> Double {
+  a + (b - a) * t
+}
+
+pub fn ease_linear(t : Double) -> Double {
+  clamp01(t)
+}
+
+pub fn ease_in_out_cubic(t : Double) -> Double {
+  let x = clamp01(t)
+  if x < 0.5 {
+    4.0 * x * x * x
+  } else {
+    let k = -2.0 * x + 2.0
+    1.0 - (k * k * k) / 2.0
+  }
+}
+
+pub fn ease_out_expo(t : Double) -> Double {
+  let x = clamp01(t)
+  if x >= 1.0 {
+    1.0
+  } else if x <= 0.0 {
+    0.0
+  } else {
+    1.0 - (2.0).pow(-10.0 * x)
+  }
+}
+
+pub fn ease_out_circ(t : Double) -> Double {
+  let x = clamp01(t)
+  let k = x - 1.0
+  let v = 1.0 - k * k
+  if v <= 0.0 { 0.0 } else { v.sqrt() }
+}
+
+/// Fast decisive snap curve for UI transitions (sharp attack, smooth tail).
+pub fn ease_snap(t : Double) -> Double {
+  cubic_bezier(0.16, 1.0, 0.3, 1.0, t)
+}
+
+/// Dramatic whip curve for camera pushes and card handoffs.
+pub fn ease_whip(t : Double) -> Double {
+  cubic_bezier(0.76, 0.0, 0.14, 1.0, t)
+}
+
+fn bezier_sample(p1 : Double, p2 : Double, u : Double) -> Double {
+  let c = 3.0 * p1
+  let b = 3.0 * (p2 - p1) - c
+  let a = 1.0 - c - b
+  ((a * u + b) * u + c) * u
+}
+
+fn bezier_deriv(p1 : Double, p2 : Double, u : Double) -> Double {
+  let c = 3.0 * p1
+  let b = 3.0 * (p2 - p1) - c
+  let a = 1.0 - c - b
+  (3.0 * a * u + 2.0 * b) * u + c
+}
+
+/// Evaluate CSS-style cubic-bezier(x1, y1, x2, y2) at normalized time `t`.
+pub fn cubic_bezier(x1 : Double, y1 : Double, x2 : Double, y2 : Double, t : Double) -> Double {
+  let x = clamp01(t)
+  if x <= 0.0 {
+    return 0.0
+  }
+  if x >= 1.0 {
+    return 1.0
+  }
+  let mut u = x
+  let mut solved = false
+  for _ in 0..<8 {
+    let err = bezier_sample(x1, x2, u) - x
+    let ae = if err < 0.0 { -err } else { err }
+    if ae < 1.0e-7 {
+      solved = true
+      break
+    }
+    let d = bezier_deriv(x1, x2, u)
+    let ad = if d < 0.0 { -d } else { d }
+    if ad < 1.0e-6 {
+      break
+    }
+    let next = u - err / d
+    u = if next < 0.0 { 0.0 } else if next > 1.0 { 1.0 } else { next }
+  }
+  if !solved {
+    let mut lo = 0.0
+    let mut hi = 1.0
+    u = x
+    for _ in 0..<20 {
+      let sample_x = bezier_sample(x1, x2, u)
+      let diff = sample_x - x
+      let ad = if diff < 0.0 { -diff } else { diff }
+      if ad < 1.0e-7 {
+        break
+      }
+      if diff < 0.0 {
+        lo = u
+      } else {
+        hi = u
+      }
+      u = 0.5 * (lo + hi)
+    }
+  }
+  bezier_sample(y1, y2, u)
+}
+
+/// Closed-form damped harmonic oscillator (second-order spring from 0 to 1).
+pub struct SpringSpec {
+  pub stiffness : Double
+  pub damping : Double
+  pub mass : Double
+}
+
+pub fn spring_spec(stiffness : Double, damping : Double, mass : Double = 1.0) -> SpringSpec {
+  let m = if mass > 0.0001 { mass } else { 1.0 }
+  let k = if stiffness > 0.0001 { stiffness } else { 100.0 }
+  let c = if damping >= 0.0 { damping } else { 0.0 }
+  SpringSpec::{ stiffness: k, damping: c, mass: m }
+}
+
+/// Snappy UI response with crisp settle and slight energy.
+pub fn spring_snappy() -> SpringSpec {
+  spring_spec(420.0, 32.0, 1.0)
+}
+
+/// Smooth editorial glide with near-critical damping.
+pub fn spring_smooth() -> SpringSpec {
+  spring_spec(180.0, 26.0, 1.0)
+}
+
+/// Weighted cinema camera push/settle spring.
+pub fn spring_camera() -> SpringSpec {
+  spring_spec(140.0, 22.0, 1.2)
+}
+
+/// Tactile micro-bounce for beat hits and switches.
+pub fn spring_tactile() -> SpringSpec {
+  spring_spec(520.0, 26.0, 1.0)
+}
+
+/// Analytical step response `x(t)` from 0 to 1 at `t_sec >= 0`.
+pub fn SpringSpec::sample(self : SpringSpec, t_sec : Double) -> Double {
+  if t_sec <= 0.0 {
+    return 0.0
+  }
+  let w0 = (self.stiffness / self.mass).sqrt()
+  let zeta = self.damping / (2.0 * (self.stiffness * self.mass).sqrt())
+  if zeta < 0.9999 {
+    let wd = w0 * (1.0 - zeta * zeta).sqrt()
+    let env = (-zeta * w0 * t_sec).exp()
+    let cos_t = (wd * t_sec).cos()
+    let sin_t = (wd * t_sec).sin()
+    1.0 - env * (cos_t + (zeta * w0 / wd) * sin_t)
+  } else if zeta <= 1.0001 {
+    let env = (-w0 * t_sec).exp()
+    1.0 - env * (1.0 + w0 * t_sec)
+  } else {
+    let sq = (zeta * zeta - 1.0).sqrt()
+    let r1 = -w0 * (zeta - sq)
+    let r2 = -w0 * (zeta + sq)
+    let c2 = r1 / (r2 - r1)
+    let c1 = -1.0 - c2
+    1.0 + c1 * (r1 * t_sec).exp() + c2 * (r2 * t_sec).exp()
+  }
+}
+
+/// Analytical step response sampled at nanosecond offset `t_ns`.
+pub fn SpringSpec::sample_ns(self : SpringSpec, t_ns : Int64) -> Double {
+  if t_ns <= 0L {
+    0.0
+  } else {
+    self.sample(sec_of_ns(t_ns))
+  }
+}

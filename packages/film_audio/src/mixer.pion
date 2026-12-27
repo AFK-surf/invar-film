@@ -1,0 +1,42 @@
+// Multi-track mixing and sidechain ducking envelope follower.
+
+fn db_to_lin(db : Double) -> Double {
+  (10.0).pow(db / 20.0)
+}
+
+/// Duck `bed` whenever `trigger` exceeds `threshold_db` by up to `duck_db` (negative dB reduces gain).
+pub fn duck_under(
+  bed : AudioBuffer,
+  trigger : AudioBuffer,
+  threshold_db : Double = -24.0,
+  duck_db : Double = -10.0,
+  attack_ms : Double = 8.0,
+  release_ms : Double = 180.0,
+) -> AudioBuffer {
+  let out = bed.clone()
+  let n = out.frames()
+  let trig_n = trigger.frames()
+  let sr = out.sample_rate.to_double()
+  let thresh = db_to_lin(threshold_db)
+  let target_duck = db_to_lin(if duck_db > 0.0 { -duck_db } else { duck_db })
+  let atk_sec = if attack_ms > 0.5 { attack_ms / 1000.0 } else { 0.0005 }
+  let rel_sec = if release_ms > 1.0 { release_ms / 1000.0 } else { 0.001 }
+  let atk_coeff = (-1.0 / (atk_sec * sr)).exp()
+  let rel_coeff = (-1.0 / (rel_sec * sr)).exp()
+  let mut gain_env = 1.0
+  for i in 0..<n {
+    let trig_amp = if i < trig_n {
+      let al = if trigger.left[i] < 0.0 { -trigger.left[i] } else { trigger.left[i] }
+      let ar = if trigger.right[i] < 0.0 { -trigger.right[i] } else { trigger.right[i] }
+      if al > ar { al } else { ar }
+    } else {
+      0.0
+    }
+    let desired = if trig_amp > thresh { target_duck } else { 1.0 }
+    let coeff = if desired < gain_env { atk_coeff } else { rel_coeff }
+    gain_env = coeff * gain_env + (1.0 - coeff) * desired
+    out.left[i] = out.left[i] * gain_env
+    out.right[i] = out.right[i] * gain_env
+  }
+  out
+}

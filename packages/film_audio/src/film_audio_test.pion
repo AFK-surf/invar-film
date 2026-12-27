@@ -1,0 +1,103 @@
+import "film_core"
+
+test "silence is strictly zero with no noise floor" {
+  let s = AudioBuffer::silence(film_core::ns_of_sec(1.0))
+  assert(s.frames() == 48000)
+  assert(s.peak_abs() == 0.0)
+  assert(measure_lufs(s) == -120.0)
+  assert(true_peak_dbtp(s) == -120.0)
+  let m = master_loudness(s)
+  assert(m.buffer.peak_abs() == 0.0)
+}
+
+test "procedural synths are click-free and zero-DC" {
+  let clips = [
+    click_tactile(),
+    tick_harmonic(),
+    whoosh_riser(duration_ms=220.0),
+    soft_thud(),
+    chime_confirm(),
+    key_tap(),
+  ]
+  for c in clips {
+    assert(c.frames() > 0)
+    assert(c.peak_abs() > 0.01 && c.peak_abs() <= 1.0)
+    let (dl, dr) = c.dc_offset()
+    let adl = if dl < 0.0 { -dl } else { dl }
+    let adr = if dr < 0.0 { -dr } else { dr }
+    assert(adl < 1.0e-5 && adr < 1.0e-5)
+    // Edges start and end near zero (no DC step click)
+    let n = c.frames()
+    let e0 = if c.left[0] < 0.0 { -c.left[0] } else { c.left[0] }
+    let e1 = if c.left[n - 1] < 0.0 { -c.left[n - 1] } else { c.left[n - 1] }
+    assert(e0 < 0.01 && e1 < 0.01)
+  }
+}
+
+test "wav roundtrip and pcm16 export" {
+  let buf = AudioBuffer::silence(film_core::ns_of_ms_i64(400L))
+  buf.mix_at(film_core::ns_of_ms_i64(50L), click_tactile(gain=0.5))
+  buf.mix_at(film_core::ns_of_ms_i64(150L), soft_thud(gain=0.6))
+  let pcm = buf.to_pcm16_le_bytes()
+  assert(pcm.length() == buf.frames() * 4)
+  let wav = buf.to_wav_bytes()
+  match AudioBuffer::from_wav_bytes(wav) {
+    Ok(dec) => {
+      assert(dec.sample_rate == buf.sample_rate)
+      assert(dec.frames() == buf.frames())
+      let diff = dec.peak_abs() - buf.peak_abs()
+      let adiff = if diff < 0.0 { -diff } else { diff }
+      assert(adiff < 0.002)
+    }
+    Err(e) => panic(e)
+  }
+}
+
+test "sidechain ducking attenuates bed during trigger" {
+  let dur = film_core::ns_of_ms_i64(600L)
+  let bed = AudioBuffer::silence(dur)
+  let trig = AudioBuffer::silence(dur)
+  for i in 0..<bed.frames() {
+    let t = i.to_double() / 48000.0
+    let v = 0.3 * (6.283185307179586 * 220.0 * t).sin()
+    bed.left[i] = v
+    bed.right[i] = v
+  }
+  trig.mix_at(film_core::ns_of_ms_i64(150L), soft_thud(gain=0.85))
+  let ducked = duck_under(bed, trig, threshold_db=-24.0, duck_db=-12.0, attack_ms=5.0, release_ms=100.0)
+  let mut before_sq = 0.0
+  let mut during_sq = 0.0
+  for i in 1000..<4000 {
+    before_sq = before_sq + ducked.left[i] * ducked.left[i]
+  }
+  for i in 8000..<11000 {
+    during_sq = during_sq + ducked.left[i] * ducked.left[i]
+  }
+  assert(during_sq < before_sq * 0.25)
+}
+
+test "BS.1770-4 loudness mastering hits target and respects true-peak ceiling" {
+  let buf = AudioBuffer::silence(film_core::ns_of_sec(2.0))
+  let grid = film_core::BeatGrid::new(120.0)
+  for b in 0..<4 {
+    let t = grid.beat_ns(b.to_double())
+    buf.mix_at(t, soft_thud(gain=0.35))
+    buf.mix_at(t, click_tactile(gain=0.25))
+  }
+  buf.mix_at(grid.beat_ns(2.0), chime_confirm(gain=0.30))
+  let m = master_loudness(buf, target_lufs=-16.0, ceiling_dbtp=-1.5)
+  assert(m.true_peak_dbtp <= -1.49)
+  assert(m.output_lufs > -24.0 && m.output_lufs < -14.0)
+  // Continuous sine test verifies accurate BS.1770-4 LUFS calibration.
+  let sine = AudioBuffer::silence(film_core::ns_of_sec(2.0))
+  for i in 0..<sine.frames() {
+    let t = i.to_double() / 48000.0
+    let s = 0.1 * (6.283185307179586 * 1000.0 * t).sin()
+    sine.left[i] = s
+    sine.right[i] = s
+  }
+  let ms = master_loudness(sine, target_lufs=-16.0, ceiling_dbtp=-1.5)
+  let err = if ms.output_lufs > -16.0 { ms.output_lufs + 16.0 } else { -16.0 - ms.output_lufs }
+  assert(err < 0.8)
+  assert(ms.true_peak_dbtp <= -1.49)
+}

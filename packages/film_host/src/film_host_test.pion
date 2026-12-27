@@ -1,0 +1,99 @@
+// Unit & Metal offscreen integration tests for film_host.
+
+import "film_core"
+import "view"
+
+test "hann weights normalize to 1.0" {
+  let ws = hann_weights(5)
+  assert(ws.length() == 5)
+  let mut sum = 0.0
+  for w in ws { sum = sum + w }
+  assert((sum - 1.0).abs() < 0.000001)
+}
+
+test "shutter blur skips across hard cuts and holds" {
+  let period = film_core::frame_time_ns(1, 60, 1)
+  let cut_t = film_core::ns_of_sec(1.0)
+  let cuts = [film_core::cut_window(cut_t, cut_t)]
+  let holds = [film_core::hold_window(film_core::ns_of_sec(2.0), film_core::ns_of_sec(3.0))]
+  assert(!should_blur_frame(cut_t, period, 5, cuts, holds))
+  assert(!should_blur_frame(film_core::ns_of_sec(2.5), period, 5, cuts, holds))
+  assert(should_blur_frame(film_core::ns_of_sec(0.5), period, 5, cuts, holds))
+  assert(!should_blur_frame(film_core::ns_of_sec(0.5), period, 1, cuts, holds))
+}
+
+test "linear-light shutter blend avoids sRGB darkening" {
+  let black = Bytes::new(4)
+  black[0] = (0).to_byte(); black[1] = (0).to_byte(); black[2] = (0).to_byte(); black[3] = (255).to_byte()
+  let white = Bytes::new(4)
+  white[0] = (255).to_byte(); white[1] = (255).to_byte(); white[2] = (255).to_byte(); white[3] = (255).to_byte()
+  let blended = blend_linear_rgba_frames([black, white], [0.5, 0.5])
+  let r = blended[0].to_int() & 0xFF
+  // Linear 0.5 -> sRGB ~188 (whereas buggy gamma-space average would be 128).
+  assert(r >= 184 && r <= 192, "expected linear-light midpoint ~188, got " + r.to_string())
+}
+
+test "chunk slicing partitions frames without gaps or overlaps" {
+  let (s1, e1) = match chunk_frame_range(360, 1, 2) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let (s2, e2) = match chunk_frame_range(360, 2, 2) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert(s1 == 0 && e1 == 180)
+  assert(s2 == 180 && e2 == 360)
+  let s_slow = sample_time_for_output_frame_ns(60, 60, 1, 0.25)
+  assert(s_slow == film_core::ns_of_ms(250.0))
+}
+
+test "frame hash dedup detects identical and changed frames" {
+  let a = Bytes::new(16)
+  let b = Bytes::new(16)
+  let c = Bytes::new(16)
+  c[4] = (7).to_byte()
+  assert(hash_rgba_bytes(a) == hash_rgba_bytes(b))
+  assert(frames_equal(a, b))
+  assert(!frames_equal(a, c))
+}
+
+test "Metal offscreen FilmSpec capture renders crisp colored card" {
+  if !gpu_backend_available() {
+    return
+  }
+  let spec = FilmSpec::{
+    id: "smoke",
+    title: "Smoke",
+    width: 160.0,
+    height: 90.0,
+    scale: 1.0,
+    fps_num: 30,
+    fps_den: 1,
+    duration_ns: film_core::ns_of_sec(1.0),
+    dark: true,
+    clear_r: 0.05,
+    clear_g: 0.06,
+    clear_b: 0.08,
+    grid: film_core::BeatGrid::new(120.0),
+    cuts: [],
+    holds: [],
+    param_specs: [],
+    build: fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.over_xy(40.0, 20.0).size(80.0, 50.0).bg(0x2563EBFFL).r(8.0)
+      })
+    },
+    install_fonts: None,
+    audio: None,
+  }
+  let empty_params = match film_core::resolve_params([], [], "") {
+    Ok(p) => p
+    Err(e) => { assert(false, e); return }
+  }
+  let rgba = match render_still_rgba(spec, 0L, empty_params) {
+    Ok(b) => b
+    Err(e) => { assert(false, e); return }
+  }
+  assert(rgba.length() == 160 * 90 * 4)
+  // Center pixel should be #2563EB
+  let mid = (45 * 160 + 80) * 4
+  let r = rgba[mid].to_int() & 0xFF
+  let g = rgba[mid + 1].to_int() & 0xFF
+  let b = rgba[mid + 2].to_int() & 0xFF
+  assert(r >= 30 && r <= 46 && g >= 92 && g <= 108 && b >= 225, "unexpected center RGB: " + r.to_string() + "," + g.to_string() + "," + b.to_string())
+}

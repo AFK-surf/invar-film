@@ -1,0 +1,131 @@
+// Exact integer-nanosecond timeline clock (zero floating-point drift).
+
+pub let ns_per_us : Int64 = 1000L
+pub let ns_per_ms : Int64 = 1000000L
+pub let ns_per_sec : Int64 = 1000000000L
+
+/// Convert milliseconds (floating-point) to rounded integer nanoseconds.
+pub fn ns_of_ms(ms : Double) -> Int64 {
+  let scaled = ms * 1000000.0
+  if scaled >= 0.0 {
+    (scaled + 0.5).to_int64()
+  } else {
+    (scaled - 0.5).to_int64()
+  }
+}
+
+/// Convert integer milliseconds to nanoseconds.
+pub fn ns_of_ms_i64(ms : Int64) -> Int64 {
+  ms * ns_per_ms
+}
+
+/// Convert seconds (floating-point) to rounded integer nanoseconds.
+pub fn ns_of_sec(sec : Double) -> Int64 {
+  let scaled = sec * 1000000000.0
+  if scaled >= 0.0 {
+    (scaled + 0.5).to_int64()
+  } else {
+    (scaled - 0.5).to_int64()
+  }
+}
+
+/// Convert nanoseconds to milliseconds.
+pub fn ms_of_ns(t_ns : Int64) -> Double {
+  t_ns.to_double() / 1000000.0
+}
+
+/// Convert nanoseconds to seconds.
+pub fn sec_of_ns(t_ns : Int64) -> Double {
+  t_ns.to_double() / 1000000000.0
+}
+
+/// Convert nanoseconds to microseconds (rounded half up for non-negative values).
+pub fn time_us_of_ns(t_ns : Int64) -> Int64 {
+  if t_ns >= 0L {
+    (t_ns + 500L) / ns_per_us
+  } else {
+    (t_ns - 500L) / ns_per_us
+  }
+}
+
+/// Compute exact rounded presentation timestamp in nanoseconds for `frame` at `fps_num / fps_den`.
+/// Uses pure integer arithmetic: splits quotient/remainder to prevent Int64 overflow for long durations.
+pub fn frame_time_ns(frame : Int, fps_num : Int, fps_den : Int) -> Int64 {
+  if fps_num <= 0 || fps_den <= 0 {
+    panic("frame_time_ns: fps_num and fps_den must be positive")
+  }
+  if frame == 0 {
+    return 0L
+  }
+  let f = frame.to_int64()
+  let num = fps_num.to_int64()
+  let den = fps_den.to_int64()
+  let neg = f < 0L
+  let af = if neg { -f } else { f }
+  let q0 = (af * den) / num
+  let r0 = (af * den) % num
+  let frac = if num <= 9000000000L {
+    (r0 * ns_per_sec + num / 2L) / num
+  } else {
+    let hi = (r0 * 1000000L) / num
+    let rem = (r0 * 1000000L) % num
+    hi * 1000L + (rem * 1000L + num / 2L) / num
+  }
+  let abs_ns = q0 * ns_per_sec + frac
+  if neg { -abs_ns } else { abs_ns }
+}
+
+/// Exact count of frames whose start timestamp lies strictly inside `[0, duration_ns)`.
+pub fn total_frames(duration_ns : Int64, fps_num : Int, fps_den : Int) -> Int {
+  if fps_num <= 0 || fps_den <= 0 {
+    panic("total_frames: fps_num and fps_den must be positive")
+  }
+  if duration_ns <= 0L {
+    return 0
+  }
+  let num = fps_num.to_int64()
+  let den = fps_den.to_int64()
+  let sec = duration_ns / ns_per_sec
+  let rem_ns = duration_ns % ns_per_sec
+  let denom = den * ns_per_sec
+  let whole = (sec * num) / den
+  let rem_sec = (sec * num) % den
+  let total_rem = rem_sec * ns_per_sec + rem_ns * num
+  let extra = total_rem / denom
+  let exact_div_rem = total_rem % denom
+  let n = whole + extra
+  if exact_div_rem == 0L {
+    n.to_int()
+  } else {
+    (n + 1L).to_int()
+  }
+}
+
+/// Return the nearest frame index at or before `t_ns`.
+pub fn frame_index_at(t_ns : Int64, fps_num : Int, fps_den : Int) -> Int {
+  if fps_num <= 0 || fps_den <= 0 {
+    panic("frame_index_at: fps_num and fps_den must be positive")
+  }
+  if t_ns <= 0L {
+    return 0
+  }
+  let num = fps_num.to_int64()
+  let den = fps_den.to_int64()
+  let sec = t_ns / ns_per_sec
+  let rem_ns = t_ns % ns_per_sec
+  let whole = (sec * num) / den
+  let rem_sec = (sec * num) % den
+  let extra = (rem_sec * ns_per_sec + rem_ns * num) / (den * ns_per_sec)
+  (whole + extra).to_int()
+}
+
+/// Clamp `t_ns` into `[lo_ns, hi_ns]`.
+pub fn clamp_ns(t_ns : Int64, lo_ns : Int64, hi_ns : Int64) -> Int64 {
+  if t_ns < lo_ns {
+    lo_ns
+  } else if t_ns > hi_ns {
+    hi_ns
+  } else {
+    t_ns
+  }
+}

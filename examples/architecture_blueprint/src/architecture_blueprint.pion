@@ -1,0 +1,337 @@
+// Flagship 3x native (2400x1350) editorial architecture blueprint (`architecture_blueprint`).
+// Logical canvas: 800x450 at 3.0x Retina scale = 2400x1350 crisp PNG & WebP.
+
+import "film_core"
+import "film_host"
+import "paint"
+import "ui_svg"
+import "view"
+
+pub fn param_specs() -> Array[film_core::ParamSpec] {
+  [
+    film_core::choice_param("theme", "Editorial theme palette", "light", ["light", "dark"]),
+    film_core::color_param("accent", "Blueprint accent color", "#1E40AF"),
+    film_core::string_param("edition", "Header edition label", "PHASE 1 · PURE PION PIPELINE", 48),
+  ]
+}
+
+fn with_alpha(rgba : Int64, alpha_u8 : Int) -> Int64 {
+  let a = if alpha_u8 < 0 { 0 } else if alpha_u8 > 255 { 255 } else { alpha_u8 }
+  (rgba & 0xFFFFFF00L) | a.to_int64()
+}
+
+struct Palette {
+  bg_top : Int64
+  bg_bot : Int64
+  card_bg : Int64
+  card_edge : Int64
+  sub_bg : Int64
+  ink_primary : Int64
+  ink_secondary : Int64
+  ink_muted : Int64
+  rule : Int64
+  dot_hex : String
+  arrow_hex : String
+  shadow : Int64
+  dark : Bool
+}
+
+fn palette_for(is_dark : Bool) -> Palette {
+  if is_dark {
+    Palette::{
+      bg_top: 0x0F131BFFL,
+      bg_bot: 0x090C11FFL,
+      card_bg: 0x151B26FFL,
+      card_edge: 0xFFFFFF1EL,
+      sub_bg: 0x1B2332FFL,
+      ink_primary: 0xF8FAFCFFL,
+      ink_secondary: 0xCBD5E1FFL,
+      ink_muted: 0x94A3B8FFL,
+      rule: 0xFFFFFF18L,
+      dot_hex: "#FFFFFF",
+      arrow_hex: "#64748B",
+      shadow: 0x00000066L,
+      dark: true,
+    }
+  } else {
+    Palette::{
+      bg_top: 0xFAF8F3FFL,
+      bg_bot: 0xF1EDE4FFL,
+      card_bg: 0xFFFFFFFFL,
+      card_edge: 0x181A1F1AL,
+      sub_bg: 0xF5F3EEFFL,
+      ink_primary: 0x121417FFL,
+      ink_secondary: 0x374151FFL,
+      ink_muted: 0x6B7280FFL,
+      rule: 0x1214171AL,
+      dot_hex: "#121417",
+      arrow_hex: "#6B7280",
+      shadow: 0x181A1F14L,
+      dark: false,
+    }
+  }
+}
+
+// Background architectural dot matrix + orthogonal DAG arrows linking all 5 layers.
+fn blueprint_svg(pal : Palette, accent_hex : String) -> String {
+  let dot_op = if pal.dark { "0.06" } else { "0.07" }
+  let mut s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 450\" width=\"800\" height=\"450\">"
+  // Subtle blueprint registration dots
+  s = s + "<g fill=\"" + pal.dot_hex + "\" fill-opacity=\"" + dot_op + "\">"
+  let mut y = 104
+  while y <= 392 {
+    let mut x = 36
+    while x <= 764 {
+      s = s + "<circle cx=\"" + x.to_string() + "\" cy=\"" + y.to_string() + "\" r=\"1\"/>"
+      x = x + 28
+    }
+    y = y + 28
+  }
+  s = s + "</g>"
+
+  // Crisp orthogonal arrows between the 5 layer cards (centered at y=194).
+  // Card widths = 132, gaps = 18, starting at x=34:
+  // C0: 34..166, C1: 184..316, C2: 334..466, C3: 484..616, C4: 634..766
+  let edges = [(166, 184), (316, 334), (466, 484), (616, 634)]
+  for pair in edges {
+    let (x0, x1) = pair
+    s = s + "<line x1=\"" + x0.to_string() + "\" y1=\"194\" x2=\"" + (x1 - 4).to_string() + "\" y2=\"194\" stroke=\"" + accent_hex + "\" stroke-width=\"1.8\"/>"
+    s = s + "<polygon points=\"" + x1.to_string() + ",194 " + (x1 - 6).to_string() + ",190.5 " + (x1 - 6).to_string() + ",197.5\" fill=\"" + accent_hex + "\"/>"
+  }
+  // Subtle vertical dependency drop connectors from main pipeline down to verification row
+  s = s + "<g stroke=\"" + pal.arrow_hex + "\" stroke-opacity=\"0.42\" stroke-width=\"1\" stroke-dasharray=\"3 3\">"
+  s = s + "<line x1=\"100\" y1=\"286\" x2=\"100\" y2=\"306\"/>"
+  s = s + "<line x1=\"250\" y1=\"286\" x2=\"250\" y2=\"296\"/>"
+  s = s + "<line x1=\"250\" y1=\"296\" x2=\"400\" y2=\"296\"/>"
+  s = s + "<line x1=\"400\" y1=\"286\" x2=\"400\" y2=\"306\"/>"
+  s = s + "<line x1=\"550\" y1=\"286\" x2=\"550\" y2=\"296\"/>"
+  s = s + "<line x1=\"550\" y1=\"296\" x2=\"700\" y2=\"296\"/>"
+  s = s + "<line x1=\"700\" y1=\"286\" x2=\"700\" y2=\"306\"/>"
+  s = s + "</g>"
+  s = s + "</svg>"
+  s
+}
+
+fn layer_card(
+  root : view::View,
+  x : Double,
+  y : Double,
+  idx : String,
+  pkg : String,
+  subtitle : String,
+  bullets : Array[String],
+  badge : String,
+  pal : Palette,
+  accent : Int64,
+  highlight : Bool,
+) -> Unit {
+  let edge_c = if highlight { with_alpha(accent, 140) } else { pal.card_edge }
+  let _ = root.box(fn(card) {
+    let _ = card.over_xy(x, y)
+      .size(132.0, 184.0)
+      .r(12.0)
+      .bg(pal.card_bg)
+      .border(edge_c, 1.0)
+      .shadows(view::live([
+        paint::drop_shadow(color=pal.shadow, dy=6.0, blur=16.0),
+      ]))
+      .pad_xy(12.0, 11.0)
+      .as_col()
+      .justify(view::Lies::Between)
+
+    let _ = card.box(fn(top) {
+      let _ = top.as_col().gap_px(4.5)
+      // Layer index pill + hairline bar
+      let _ = top.box(fn(hdr) {
+        let _ = hdr.w(108.0).as_row().align_items(view::Along::Middle).justify(view::Lies::Between)
+        let _ = hdr.box(fn(ix) { let _ = ix.label(idx, size=9.0, color=accent, weight=700) })
+        let _ = hdr.box(fn(dot) { let _ = dot.size(5.0, 5.0).r(2.5).bg(if highlight { accent } else { pal.ink_muted }) })
+      })
+      let _ = top.box(fn(nm) { let _ = nm.label(pkg, size=12.0, color=pal.ink_primary, weight=700) })
+      let _ = top.box(fn(st) { let _ = st.label(subtitle, size=8.5, color=pal.ink_muted, weight=500) })
+      let _ = top.box(fn(hr) { let _ = hr.size(108.0, 1.0).bg(pal.rule) })
+      let _ = top.box(fn(list) {
+        let _ = list.as_col().gap_px(3.5)
+        for line in bullets {
+          let _ = list.box(fn(row) {
+            let _ = row.as_row().align_items(view::Along::Middle).gap_px(5.0)
+            let _ = row.box(fn(mk) { let _ = mk.size(3.0, 3.0).r(1.5).bg(accent) })
+            let _ = row.box(fn(tx) { let _ = tx.label(line, size=8.2, color=pal.ink_secondary, weight=500) })
+          })
+        }
+      })
+    })
+
+    // Bottom contract badge
+    let _ = card.box(fn(bd) {
+      let _ = bd.w(108.0).pad_xy(6.0, 4.0).r(6.0).bg(pal.sub_bg).border(pal.card_edge, 0.75)
+        .as_row().justify(view::Lies::Middle).align_items(view::Along::Middle)
+      let _ = bd.box(fn(bt) { let _ = bt.label(badge, size=7.8, color=accent, weight=700) })
+    })
+  })
+}
+
+fn detail_card(
+  root : view::View,
+  x : Double,
+  y : Double,
+  w : Double,
+  eyebrow : String,
+  title : String,
+  metric : String,
+  body : String,
+  pal : Palette,
+  accent : Int64,
+) -> Unit {
+  let _ = root.box(fn(c) {
+    let _ = c.over_xy(x, y)
+      .size(w, 82.0)
+      .r(10.0)
+      .bg(pal.card_bg)
+      .border(pal.card_edge, 1.0)
+      .shadows(view::live([paint::drop_shadow(color=pal.shadow, dy=4.0, blur=12.0)]))
+      .pad_xy(14.0, 11.0)
+      .as_col()
+      .justify(view::Lies::Between)
+
+    let _ = c.box(fn(top) {
+      let _ = top.w(w - 28.0).as_row().align_items(view::Along::Middle).justify(view::Lies::Between)
+      let _ = top.box(fn(ey) { let _ = ey.label(eyebrow, size=8.0, color=pal.ink_muted, weight=700) })
+      let _ = top.box(fn(mt) { let _ = mt.label(metric, size=8.5, color=accent, weight=700) })
+    })
+    let _ = c.box(fn(t) { let _ = t.label(title, size=11.5, color=pal.ink_primary, weight=700) })
+    let _ = c.box(fn(b) { let _ = b.label(body, size=8.6, color=pal.ink_secondary, weight=400) })
+  })
+}
+
+pub fn build_scene(root : view::View, _t_ns : Int64, params : film_core::ParamValues) -> Unit {
+  let theme = params.get_choice("theme", "light")
+  let is_dark = theme == "dark"
+  let pal = palette_for(is_dark)
+  let accent = params.get_color("accent", if is_dark { 0x60A5FAFFL } else { 0x1E40AFFFL })
+  let accent_hex = params.get_color_hex("accent", if is_dark { "#60A5FA" } else { "#1E40AF" })
+  let edition = params.get_string("edition", "PHASE 1 · PURE PION PIPELINE")
+
+  // Editorial warm paper or deep slate background
+  let _ = root.w(800.0).h(450.0).bg(pal.bg_top).gradient(
+    view::live(Some(paint::linear_gradient(from=pal.bg_top, to=pal.bg_bot, angle=180.0))),
+  ).clip()
+
+  // Crisp vector dot-grid and orthogonal DAG arrows
+  let _ = ui_svg::Svg(
+    root,
+    xml=view::live(blueprint_svg(pal, accent_hex)),
+    width=800.0,
+    height=450.0,
+  ).over_xy(0.0, 0.0)
+
+  // Editorial header block
+  let _ = root.box(fn(hdr) {
+    let _ = hdr.over_xy(34.0, 26.0).size(732.0, 56.0).as_row().justify(view::Lies::Between).align_items(view::Along::End)
+    let _ = hdr.box(fn(left) {
+      let _ = left.as_col().gap_px(3.0)
+      let _ = left.box(fn(ey) { let _ = ey.label(edition, size=8.5, color=accent, weight=700) })
+      let _ = left.box(fn(t) { let _ = t.label("invar-film", size=26.0, color=pal.ink_primary, weight=700) })
+      let _ = left.box(fn(sub) {
+        let _ = sub.label("Deterministic five-layer pure-Pion media studio · Metal offscreen · LGPL FFmpeg", size=10.0, color=pal.ink_secondary, weight=400)
+      })
+    })
+    let _ = hdr.box(fn(badges) {
+      let _ = badges.as_row().gap_px(6.0).align_items(view::Along::Middle)
+      let items = ["MIT", "ZERO PYTHON", "2400×1350  3×"]
+      for label in items {
+        let _ = badges.box(fn(p) {
+          let _ = p.pad_xy(8.0, 4.0).r(6.0).bg(pal.card_bg).border(pal.card_edge, 0.9)
+          let _ = p.box(fn(tx) { let _ = tx.label(label, size=8.0, color=pal.ink_primary, weight=700) })
+        })
+      }
+    })
+  })
+
+  // Crisp header underline rule with short accent key mark
+  let _ = root.box(fn(rule) { let _ = rule.over_xy(34.0, 92.0).size(732.0, 1.0).bg(pal.rule) })
+  let _ = root.box(fn(mark) { let _ = mark.over_xy(34.0, 91.5).size(56.0, 2.0).bg(accent) })
+
+  // Five-layer strictly acyclic DAG cards
+  layer_card(
+    root, 34.0, 104.0, "L1", "film_core", "Pure Timing & Params",
+    ["Int64 TimeNs clock", "BeatGrid & cues", "SpringSpec physics", "FilmParams schema", "LinearRgba color"],
+    "NO GPU · <1s", pal, accent, false,
+  )
+  layer_card(
+    root, 184.0, 104.0, "L2", "film_audio", "Same-Clock 48kHz DSP",
+    ["Stereo Float64 buf", "6 zero-DC synths", "Sidechain ducking", "RIFF WAV I/O", "BS.1770-4 master"],
+    "-16 LUFS", pal, accent, false,
+  )
+  layer_card(
+    root, 334.0, 104.0, "L3", "film_encode", "LGPL FFmpeg Pipeline",
+    ["H.264 / MPEG4 chain", "ProRes 4444 alpha", "VP9 WebM alpha", "Remuxer join", "PNG / WebP stills"],
+    "LGPL ONLY", pal, accent, false,
+  )
+  layer_card(
+    root, 484.0, 104.0, "L4", "film_host", "GPU Offscreen Engine",
+    ["Metal / GLES3 capture", "180° shutter blur", "Cut & hold gating", "FNV-1a frame dedup", "FilmSpec + AppSpec"],
+    "GPU · DUAL", pal, accent, true,
+  )
+  layer_card(
+    root, 634.0, 104.0, "L5", "invar_film_cli", "Native Studio Binary",
+    ["doctor --json", "init --template", "params --json", "render --chunk k/N", "join --audio wav"],
+    "PURE PION", pal, accent, false,
+  )
+
+  // Bottom 3 verification & engineering invariant cards
+  detail_card(
+    root, 34.0, 306.0, 232.0,
+    "INVARIANT 01", "Deterministic Timing", "ZERO DRIFT",
+    "Integer rational math computes every frame timestamp & audio trigger from one BeatGrid.",
+    pal, accent,
+  )
+  detail_card(
+    root, 284.0, 306.0, 232.0,
+    "INVARIANT 02", "Color & Audio Calibration", "255 / 0 · -1.5 dBTP",
+    "HD BT.709 roundtrip verified: white >=253, black <=2; limiter leaves AAC headroom.",
+    pal, accent,
+  )
+  detail_card(
+    root, 534.0, 306.0, 232.0,
+    "INVARIANT 03", "Distributed Chunk Join", "LOSSLESS REMUX",
+    "Independent --chunk k/N segments concat without re-encoding and mux audio in one pass.",
+    pal, accent,
+  )
+
+  // Editorial footer bar
+  let _ = root.box(fn(frule) { let _ = frule.over_xy(34.0, 404.0).size(732.0, 1.0).bg(pal.rule) })
+  let _ = root.box(fn(ftr) {
+    let _ = ftr.over_xy(34.0, 412.0).size(732.0, 22.0).as_row().justify(view::Lies::Between).align_items(view::Along::Middle)
+    let _ = ftr.box(fn(fl) {
+      let _ = fl.label("DAG RULE: strictly left → right · lower layers never import upper layers", size=8.5, color=pal.ink_muted, weight=500)
+    })
+    let _ = ftr.box(fn(fr) {
+      let _ = fr.label("FFmpeg 9.0.3 LGPL · Scale 3.0× · " + (if is_dark { "DARK" } else { "LIGHT" }) + " EDITION", size=8.5, color=pal.ink_muted, weight=600)
+    })
+  })
+}
+
+pub fn film_spec() -> film_host::FilmSpec {
+  film_host::FilmSpec::{
+    id: "architecture_blueprint",
+    title: "invar-film Architecture Blueprint",
+    width: 800.0,
+    height: 450.0,
+    scale: 3.0,
+    fps_num: 30,
+    fps_den: 1,
+    duration_ns: film_core::ns_of_sec(1.0),
+    dark: false,
+    clear_r: 250.0 / 255.0,
+    clear_g: 248.0 / 255.0,
+    clear_b: 243.0 / 255.0,
+    grid: film_core::BeatGrid::new(120.0),
+    cuts: [],
+    holds: [],
+    param_specs: param_specs(),
+    build: build_scene,
+    install_fonts: None,
+    audio: None,
+  }
+}

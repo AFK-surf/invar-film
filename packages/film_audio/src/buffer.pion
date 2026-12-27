@@ -1,0 +1,261 @@
+// 48 kHz stereo Float64 audio buffer, strict-zero silence, PCM16 export, and zero-dep WAV read/write.
+
+import "audio_dsp"
+import "film_core"
+
+pub let default_sample_rate : Int = 48000
+pub let stereo_channels : Int = 2
+
+pub struct AudioBuffer {
+  pub sample_rate : Int
+  pub left : Array[Double]
+  pub right : Array[Double]
+}
+
+pub fn AudioBuffer::frames(self : AudioBuffer) -> Int {
+  let l = self.left.length()
+  let r = self.right.length()
+  if l < r { l } else { r }
+}
+
+pub fn AudioBuffer::duration_ns(self : AudioBuffer) -> Int64 {
+  let n = self.frames().to_int64()
+  let sr = self.sample_rate.to_int64()
+  if sr <= 0L {
+    return 0L
+  }
+  (n * 1000000000L + sr / 2L) / sr
+}
+
+pub fn frame_of_ns(t_ns : Int64, sample_rate : Int = default_sample_rate) -> Int {
+  if t_ns <= 0L || sample_rate <= 0 {
+    return 0
+  }
+  let sr = sample_rate.to_int64()
+  let sec = t_ns / 1000000000L
+  let rem = t_ns % 1000000000L
+  (sec * sr + (rem * sr + 500000000L) / 1000000000L).to_int()
+}
+
+/// Allocate a strictly zeroed stereo buffer (silence is true digital zero, zero noise floor).
+pub fn AudioBuffer::silence(
+  duration_ns : Int64,
+  sample_rate : Int = default_sample_rate,
+) -> AudioBuffer {
+  let sr = if sample_rate > 0 { sample_rate } else { default_sample_rate }
+  let n = frame_of_ns(duration_ns, sr)
+  let left : Array[Double] = []
+  let right : Array[Double] = []
+  for _ in 0..<n {
+    left.push(0.0)
+    right.push(0.0)
+  }
+  AudioBuffer::{ sample_rate: sr, left, right }
+}
+
+pub fn AudioBuffer::clone(self : AudioBuffer) -> AudioBuffer {
+  let n = self.frames()
+  let left : Array[Double] = []
+  let right : Array[Double] = []
+  for i in 0..<n {
+    left.push(self.left[i])
+    right.push(self.right[i])
+  }
+  AudioBuffer::{ sample_rate: self.sample_rate, left, right }
+}
+
+/// Mix `clip` into `self` starting at `offset_ns`, scaled by `gain` and stereo `pan` (`-1` left .. `1` right).
+pub fn AudioBuffer::mix_at(
+  self : AudioBuffer,
+  offset_ns : Int64,
+  clip : AudioBuffer,
+  gain : Double = 1.0,
+  pan : Double = 0.0,
+) -> Unit {
+  if gain == 0.0 {
+    return
+  }
+  let start = frame_of_ns(offset_ns, self.sample_rate)
+  let dst_n = self.frames()
+  let src_n = clip.frames()
+  let p = if pan < -1.0 { -1.0 } else if pan > 1.0 { 1.0 } else { pan }
+  let gl = gain * (if p > 0.0 { 1.0 - p } else { 1.0 })
+  let gr = gain * (if p < 0.0 { 1.0 + p } else { 1.0 })
+  for i in 0..<src_n {
+    let di = start + i
+    if di < 0 {
+      continue
+    }
+    if di >= dst_n {
+      break
+    }
+    self.left[di] = self.left[di] + clip.left[i] * gl
+    self.right[di] = self.right[di] + clip.right[i] * gr
+  }
+}
+
+/// Peak absolute sample across both channels (0.0 for silence).
+pub fn AudioBuffer::peak_abs(self : AudioBuffer) -> Double {
+  let n = self.frames()
+  let mut p = 0.0
+  for i in 0..<n {
+    let al = if self.left[i] < 0.0 { -self.left[i] } else { self.left[i] }
+    let ar = if self.right[i] < 0.0 { -self.right[i] } else { self.right[i] }
+    if al > p { p = al }
+    if ar > p { p = ar }
+  }
+  p
+}
+
+/// DC offset mean per channel.
+pub fn AudioBuffer::dc_offset(self : AudioBuffer) -> (Double, Double) {
+  let n = self.frames()
+  if n == 0 {
+    return (0.0, 0.0)
+  }
+  let mut sl = 0.0
+  let mut sr = 0.0
+  for i in 0..<n {
+    sl = sl + self.left[i]
+    sr = sr + self.right[i]
+  }
+  let d = n.to_double()
+  (sl / d, sr / d)
+}
+
+fn sample_to_i16(x : Double) -> Int {
+  let scaled = x * 32767.0
+  let r = if scaled >= 0.0 { (scaled + 0.5).to_int() } else { (scaled - 0.5).to_int() }
+  audio_dsp::clamp_i16(r)
+}
+
+fn write_u16_le(b : Bytes, pos : Int, v : Int) -> Unit {
+  let u = v & 0xFFFF
+  b[pos] = (u & 0xFF).to_byte()
+  b[pos + 1] = ((u >> 8) & 0xFF).to_byte()
+}
+
+fn write_u32_le(b : Bytes, pos : Int, v : Int) -> Unit {
+  b[pos] = (v & 0xFF).to_byte()
+  b[pos + 1] = ((v >> 8) & 0xFF).to_byte()
+  b[pos + 2] = ((v >> 16) & 0xFF).to_byte()
+  b[pos + 3] = ((v >> 24) & 0xFF).to_byte()
+}
+
+fn read_u16_le(b : Bytes, pos : Int) -> Int {
+  (b[pos].to_int() & 0xFF) | ((b[pos + 1].to_int() & 0xFF) << 8)
+}
+
+fn read_i16_le(b : Bytes, pos : Int) -> Int {
+  let u = read_u16_le(b, pos)
+  if u >= 32768 { u - 65536 } else { u }
+}
+
+fn read_u32_le(b : Bytes, pos : Int) -> Int {
+  (b[pos].to_int() & 0xFF) |
+  ((b[pos + 1].to_int() & 0xFF) << 8) |
+  ((b[pos + 2].to_int() & 0xFF) << 16) |
+  ((b[pos + 3].to_int() & 0xFF) << 24)
+}
+
+/// Export interleaved little-endian stereo Int16 PCM bytes (feeds `ffmpeg::Writer::write_audio`).
+pub fn AudioBuffer::to_pcm16_le_bytes(self : AudioBuffer) -> Bytes {
+  let n = self.frames()
+  let out = Bytes::new(n * 4)
+  for i in 0..<n {
+    let l = sample_to_i16(self.left[i])
+    let r = sample_to_i16(self.right[i])
+    write_u16_le(out, i * 4, l)
+    write_u16_le(out, i * 4 + 2, r)
+  }
+  out
+}
+
+/// Encode as a standard 16-bit PCM RIFF WAV byte buffer.
+pub fn AudioBuffer::to_wav_bytes(self : AudioBuffer) -> Bytes {
+  let pcm = self.to_pcm16_le_bytes()
+  let data_len = pcm.length()
+  let out = Bytes::new(44 + data_len)
+  // "RIFF"
+  out[0] = (82).to_byte(); out[1] = (73).to_byte(); out[2] = (70).to_byte(); out[3] = (70).to_byte()
+  write_u32_le(out, 4, 36 + data_len)
+  // "WAVE"
+  out[8] = (87).to_byte(); out[9] = (65).to_byte(); out[10] = (86).to_byte(); out[11] = (69).to_byte()
+  // "fmt "
+  out[12] = (102).to_byte(); out[13] = (109).to_byte(); out[14] = (116).to_byte(); out[15] = (32).to_byte()
+  write_u32_le(out, 16, 16) // PCM chunk size
+  write_u16_le(out, 20, 1) // PCM format
+  write_u16_le(out, 22, 2) // stereo
+  write_u32_le(out, 24, self.sample_rate)
+  write_u32_le(out, 28, self.sample_rate * 4) // byte rate
+  write_u16_le(out, 32, 4) // block align
+  write_u16_le(out, 34, 16) // bits per sample
+  // "data"
+  out[36] = (100).to_byte(); out[37] = (97).to_byte(); out[38] = (116).to_byte(); out[39] = (97).to_byte()
+  write_u32_le(out, 40, data_len)
+  for i in 0..<data_len {
+    out[44 + i] = pcm[i]
+  }
+  out
+}
+
+/// Decode a 16-bit PCM mono or stereo RIFF WAV byte buffer into an `AudioBuffer`.
+pub fn AudioBuffer::from_wav_bytes(data : Bytes) -> Result[AudioBuffer, String] {
+  if data.length() < 44 {
+    return Err("WAV too short")
+  }
+  if data[0].to_int() != 82 || data[1].to_int() != 73 || data[2].to_int() != 70 || data[3].to_int() != 70 ||
+  data[8].to_int() != 87 || data[9].to_int() != 65 || data[10].to_int() != 86 || data[11].to_int() != 69 {
+    return Err("not a RIFF WAVE file")
+  }
+  let mut pos = 12
+  let mut channels = 0
+  let mut sample_rate = 0
+  let mut bits = 0
+  let mut fmt_tag = 0
+  let mut data_start = -1
+  let mut data_len = 0
+  while pos + 8 <= data.length() {
+    let cid0 = data[pos].to_int()
+    let cid1 = data[pos + 1].to_int()
+    let cid2 = data[pos + 2].to_int()
+    let cid3 = data[pos + 3].to_int()
+    let sz = read_u32_le(data, pos + 4)
+    if sz < 0 || pos + 8 + sz > data.length() {
+      return Err("invalid WAV chunk size")
+    }
+    if cid0 == 102 && cid1 == 109 && cid2 == 116 && cid3 == 32 {
+      if sz < 16 {
+        return Err("fmt chunk too small")
+      }
+      fmt_tag = read_u16_le(data, pos + 8)
+      channels = read_u16_le(data, pos + 10)
+      sample_rate = read_u32_le(data, pos + 12)
+      bits = read_u16_le(data, pos + 22)
+    } else if cid0 == 100 && cid1 == 97 && cid2 == 116 && cid3 == 97 {
+      data_start = pos + 8
+      data_len = sz
+    }
+    let pad = if (sz & 1) == 1 { 1 } else { 0 }
+    pos = pos + 8 + sz + pad
+  }
+  if fmt_tag != 1 || bits != 16 || (channels != 1 && channels != 2) || sample_rate <= 0 || data_start < 0 {
+    return Err("unsupported WAV format (expected 16-bit PCM mono/stereo)")
+  }
+  let frame_bytes = channels * 2
+  let n_frames = data_len / frame_bytes
+  let left : Array[Double] = []
+  let right : Array[Double] = []
+  for i in 0..<n_frames {
+    let off = data_start + i * frame_bytes
+    let l = read_i16_le(data, off).to_double() / 32767.0
+    let r = if channels == 2 {
+      read_i16_le(data, off + 2).to_double() / 32767.0
+    } else {
+      l
+    }
+    left.push(l)
+    right.push(r)
+  }
+  Ok(AudioBuffer::{ sample_rate, left, right })
+}
