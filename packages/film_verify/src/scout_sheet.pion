@@ -307,10 +307,14 @@ pub fn extract_video_frames(
   Ok(written)
 }
 
-fn load_audio_for_waveform(w : World, path : String) -> Result[film_audio::AudioBuffer, String] {
+fn load_audio_for_waveform(w : World, path : String) -> Result[(film_audio::AudioBuffer, Bool), String] {
   if ends_with_ci(path, ".wav") {
     match fs::read_file(w, path) {
-      Ok(bytes) => return film_audio::AudioBuffer::from_wav_bytes(bytes)
+      Ok(bytes) => {
+        let ch = read_wav_channel_count(bytes)?
+        let buf = film_audio::AudioBuffer::from_wav_bytes(bytes)?
+        return Ok((buf, ch == 1))
+      }
       Err(_) => return Err("failed to read audio WAV: " + path)
     }
   }
@@ -327,6 +331,8 @@ fn load_audio_for_waveform(w : World, path : String) -> Result[film_audio::Audio
   let left : Array[Double] = []
   let right : Array[Double] = []
   let mut sr = 48000
+  let mut is_mono = false
+  let mut saw_frame = false
   while true {
     match reader.read_frame() {
       Ok(Some(ffmpeg::Frame::Audio(af))) => {
@@ -336,6 +342,13 @@ fn load_audio_for_waveform(w : World, path : String) -> Result[film_audio::Audio
           return Err("unsupported audio channel count " + af.channels.to_string() + " (expected mono or stereo)")
         }
         let ch = af.channels
+        if !saw_frame {
+          saw_frame = true
+          is_mono = ch == 1
+        } else if ch != (if is_mono { 1 } else { 2 }) {
+          let _ = reader.close()
+          return Err("audio channel layout changed mid-stream")
+        }
         let need_bytes = match film_core::checked_mul_i64(af.samples.to_int64(), ch.to_int64()) {
           Ok(sc) => match film_core::checked_mul_i64(sc, 4L) {
             Ok(nb) => nb
@@ -373,7 +386,7 @@ fn load_audio_for_waveform(w : World, path : String) -> Result[film_audio::Audio
     }
   }
   let _ = reader.close()
-  Ok(film_audio::AudioBuffer::{ sample_rate: sr, left, right })
+  Ok((film_audio::AudioBuffer::{ sample_rate: sr, left, right }, is_mono))
 }
 
 fn draw_waveform_strip(
@@ -385,6 +398,7 @@ fn draw_waveform_strip(
   strip_w : Int,
   strip_h : Int,
   buf : film_audio::AudioBuffer,
+  is_mono : Bool,
 ) -> Unit {
   fill_rect_rgba(canvas, cw, ch, x0, y0, strip_w, strip_h, 16, 21, 31, 255)
   fill_rect_rgba(canvas, cw, ch, x0, y0, strip_w, 1, 46, 56, 76, 255)
@@ -396,7 +410,7 @@ fn draw_waveform_strip(
   let plot_h = strip_h - label_h - 8
   let mid_y = plot_y + plot_h / 2
   fill_rect_rgba(canvas, cw, ch, x0 + 1, mid_y, strip_w - 2, 1, 40, 50, 68, 255)
-  let lufs = match film_audio::try_measure_lufs(buf) { Ok(v) => v, Err(_) => -120.0 }
+  let lufs = match measure_lufs_mono_aware(buf, is_mono) { Ok(v) => v, Err(_) => -120.0 }
   let tp = match film_audio::try_true_peak_dbtp(buf) { Ok(v) => v, Err(_) => -120.0 }
   let dur_s = film_core::sec_of_ns(buf.duration_ns())
   let header = "AUDIO PEAK  " + fmt_fixed(dur_s, 2) + "S  " + fmt_fixed(lufs, 1) + " LUFS  TP " + fmt_fixed(tp, 1) + " DBTP"
@@ -575,9 +589,9 @@ pub fn build_contact_sheet(
   }
   let mut has_wave = false
   if !audio_wav.is_empty() {
-    let abuf = load_audio_for_waveform(w, audio_wav)?
+    let (abuf, is_mono) = load_audio_for_waveform(w, audio_wav)?
     let wy = header_h.to_int() + gap.to_int() + grid_rows * (cell_h + caption_h.to_int() + gap.to_int())
-    draw_waveform_strip(canvas, sheet_w, sheet_h, gap.to_int(), wy, sheet_w - gap.to_int() * 2, wave_h.to_int(), abuf)
+    draw_waveform_strip(canvas, sheet_w, sheet_h, gap.to_int(), wy, sheet_w - gap.to_int() * 2, wave_h.to_int(), abuf, is_mono)
     has_wave = true
   }
   let png_bytes = film_encode::encode_png_bytes(sheet_w, sheet_h, canvas)?

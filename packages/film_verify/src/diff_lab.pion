@@ -507,8 +507,12 @@ pub fn build_ab_lab_video(
   let row_bytes = vw * 4
   let mut count = 0
   let mut err_msg = ""
+  let mut first_b_pts = 0L
+  let mut first_a_pts = 0L
   let mut prev_b_pts = 0L
   let mut prev_a_pts = 0L
+  let mut last_b_dur = 0L
+  let mut last_a_dur = 0L
   let mut have_prev_pts = false
   while true {
     let fb = match loop_next_video_frame(rb) {
@@ -535,15 +539,20 @@ pub fn build_ab_lab_video(
             ": before=" + vb.pts_us.to_string() + "us after=" + va.pts_us.to_string() + "us"
           break
         }
-        if have_prev_pts {
-          if !check_cfr_interval_ok(prev_b_pts, vb.pts_us, bs.fps_num, bs.fps_den) ||
-             !check_cfr_interval_ok(prev_a_pts, va.pts_us, a_st.fps_num, a_st.fps_den) {
-            err_msg = "lab video requires constant frame rate timeline (VFR or PTS gap at frame " + count.to_string() + ")"
+        if !have_prev_pts {
+          first_b_pts = vb.pts_us
+          first_a_pts = va.pts_us
+        } else {
+          if !check_cfr_pts_ok(first_b_pts, count, vb.pts_us, prev_b_pts, bs.fps_num, bs.fps_den) ||
+             !check_cfr_pts_ok(first_a_pts, count, va.pts_us, prev_a_pts, a_st.fps_num, a_st.fps_den) {
+            err_msg = "lab video requires constant frame rate timeline (VFR or cumulative PTS drift at frame " + count.to_string() + ")"
             break
           }
         }
         prev_b_pts = vb.pts_us
         prev_a_pts = va.pts_us
+        last_b_dur = vb.duration_us
+        last_a_dur = va.duration_us
         have_prev_pts = true
         for y in 0..<out_h {
           let src_row = y * row_bytes
@@ -569,6 +578,12 @@ pub fn build_ab_lab_video(
   }
   let _ = rb.close()
   let _ = ra.close()
+  if err_msg.is_empty() && have_prev_pts {
+    if !check_cfr_last_dur_ok(last_b_dur, bs.fps_num, bs.fps_den) ||
+       !check_cfr_last_dur_ok(last_a_dur, a_st.fps_num, a_st.fps_den) {
+      err_msg = "lab video final frame duration deviates from CFR timeline"
+    }
+  }
   if !err_msg.is_empty() {
     writer.close()
     cleanup()

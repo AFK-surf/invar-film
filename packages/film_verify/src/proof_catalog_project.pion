@@ -491,6 +491,31 @@ fn blend_linear_pair(
   out
 }
 
+fn checked_sample_offset_i64(offset_ns : Int64, sample_rate : Int) -> Result[Int64, String] {
+  if sample_rate <= 0 {
+    return Err("invalid audio sample rate: " + sample_rate.to_string())
+  }
+  if offset_ns == -9223372036854775808L {
+    return Err("audio track offset overflows Int64")
+  }
+  let neg = offset_ns < 0L
+  let abs_ns = if neg { -offset_ns } else { offset_ns }
+  let sr = sample_rate.to_int64()
+  let sec = abs_ns / 1000000000L
+  let rem = abs_ns % 1000000000L
+  let abs_samples = film_core::checked_add_i64(
+    film_core::checked_mul_i64(sec, sr)?,
+    (rem * sr + 500000000L) / 1000000000L,
+  )?
+  if abs_samples > max_i32_i64 {
+    return Err(
+      "audio track offset (" + abs_samples.to_string() +
+      " samples at " + sample_rate.to_string() + " Hz) exceeds Int32 safe limit",
+    )
+  }
+  Ok(if neg { -abs_samples } else { abs_samples })
+}
+
 fn build_project_audio(
   w : World,
   tracks : Array[AudioTrackSpec],
@@ -516,8 +541,23 @@ fn build_project_audio(
       )
     }
     let placed = film_audio::AudioBuffer::try_silence(duration_ns, sample_rate=sr)?
+    let offset_ns = film_core::ns_of_ms(tracks[i].offset_ms)
+    let offset_samples = checked_sample_offset_i64(offset_ns, sr)?
+    let dst_n = placed.frames().to_int64()
+    let raw_n = raw.frames().to_int64()
+    if offset_samples >= dst_n {
+      return Err(
+        "audio track '" + tracks[i].wav + "' offset starts at sample " +
+        offset_samples.to_string() + ", past project end (" + dst_n.to_string() + " samples)",
+      )
+    }
+    if offset_samples + raw_n <= 0L {
+      return Err(
+        "audio track '" + tracks[i].wav + "' offset ends before project start",
+      )
+    }
     let gain = (10.0).pow(tracks[i].gain_db / 20.0)
-    placed.try_mix_at(film_core::ns_of_ms(tracks[i].offset_ms), raw, gain=gain)?
+    placed.try_mix_at(offset_ns, raw, gain=gain)?
     loaded.push(placed)
   }
   let mix = film_audio::AudioBuffer::try_silence(duration_ns, sample_rate=sr)?
@@ -680,7 +720,9 @@ pub fn render_project_json(
     let mut ring_head = 0
     let mut raw_idx = 0
     let mut local_idx = 0
+    let mut first_pts_us = 0L
     let mut prev_pts_us = 0L
+    let mut last_dur_us = 0L
     let mut have_prev_pts = false
 
     while raw_idx < ef {
@@ -690,11 +732,14 @@ pub fn render_project_json(
             err_msg = "clip '" + clips[i].path + "' dimensions changed mid-stream"
             break
           }
-          if have_prev_pts && !check_cfr_interval_ok(prev_pts_us, vf.pts_us, fps_num, fps_den) {
-            err_msg = "clip '" + clips[i].path + "' is not constant frame rate (VFR or PTS gap)"
+          if !have_prev_pts {
+            first_pts_us = vf.pts_us
+          } else if !check_cfr_pts_ok(first_pts_us, raw_idx, vf.pts_us, prev_pts_us, fps_num, fps_den) {
+            err_msg = "clip '" + clips[i].path + "' is not constant frame rate (VFR or cumulative PTS drift)"
             break
           }
           prev_pts_us = vf.pts_us
+          last_dur_us = vf.duration_us
           have_prev_pts = true
           if raw_idx >= sf {
             if local_idx < cur_xf {
@@ -733,6 +778,10 @@ pub fn render_project_json(
     }
     let _ = reader.close()
     if !err_msg.is_empty() { break }
+    if have_prev_pts && !check_cfr_last_dur_ok(last_dur_us, fps_num, fps_den) {
+      err_msg = "clip '" + clips[i].path + "' final frame duration deviates from CFR timeline"
+      break
+    }
     if local_idx != clip_lens[i] {
       err_msg = "clip '" + clips[i].path + "' decoded " + local_idx.to_string() +
         " frames, expected " + clip_lens[i].to_string()

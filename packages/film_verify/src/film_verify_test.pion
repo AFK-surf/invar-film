@@ -680,13 +680,114 @@ test "qa P1 controls: checkerboard, sat-red flash, 3 vs 4/s boundary, 3-frame sp
       let _ = wr.close()
       assert(ok_w, "failed to write skew.mkv fixture: " + w_err)
       let r_skew = match run_video_qa(w, skew_mkv) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
-      assert(!r_skew.ok && r_skew.av_offset_ms.abs() >= 200.0, "250ms start-PTS skew must fail av_sync: " + r_skew.format_text())
+      assert(!r_skew.ok, "250ms start-PTS skew must fail QA: " + r_skew.format_text())
+      assert(r_skew.av_offset_ms.abs() <= 50.0, "av_offset_ms must stay duration delta (~0ms), got " + fmt_fixed(r_skew.av_offset_ms, 2))
+      assert(r_skew.av_start_offset_ms <= -200.0, "av_start_offset_ms must be ~-250ms (audio - video), got " + fmt_fixed(r_skew.av_start_offset_ms, 2))
+      assert(r_skew.av_end_offset_ms <= -200.0, "av_end_offset_ms must be ~-250ms (audio - video), got " + fmt_fixed(r_skew.av_end_offset_ms, 2))
       match find_qa_check(r_skew, "av_sync") {
         Some(c) => assert(c.status == "fail", c.detail)
         None => assert(false)
       }
     }
     Err(e) => { cleanup_dir(w, dir, extra); assert(false, "failed to open skew.mkv: " + e.message()); return }
+  }
+
+  // 9. P1 #4: Centered 256x192 / 1024x768 (6.25% total area, >50% of 10-deg window) 5 Hz flash MUST FAIL.
+  let loc_mp4 = track("local10deg.mp4")
+  let loc_f : Array[Bytes] = []
+  for i in 0..<30 {
+    let f = Bytes::new(1024 * 768 * 4)
+    fill_solid(f, 1024, 768, 32, 32, 32)
+    let v = if ((i / 3) % 2) == 0 { 0 } else { 255 }
+    fill_rect_rgba(f, 1024, 768, 384, 288, 256, 192, v, v, v, 255)
+    loc_f.push(f)
+  }
+  match write_test_mp4(loc_mp4, 1024, 768, 30, 1, loc_f) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  let r_loc = match run_video_qa(w, loc_mp4) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match find_qa_check(r_loc, "wcag_2_3_1_flicker") {
+    Some(c) => assert(c.status == "fail", "centered 6.25% 5Hz flash must fail 10-deg WCAG check: " + c.detail)
+    None => assert(false)
+  }
+
+  // 10. P1 #4: Sub-threshold baseline drift 0.20 -> 0.13 <-> 0.27 at 5 Hz MUST FAIL (local extremum tracking).
+  let ext_mp4 = track("extremum.mp4")
+  let ext_f : Array[Bytes] = []
+  for i in 0..<36 {
+    let f = Bytes::new(160 * 90 * 4)
+    let g = if i < 3 {
+      124 // ~0.20 linear luminance
+    } else if (((i - 3) / 3) % 2) == 0 {
+      101 // ~0.13 linear luminance
+    } else {
+      142 // ~0.27 linear luminance
+    }
+    fill_solid(f, 160, 90, g, g, g)
+    ext_f.push(f)
+  }
+  match write_test_mp4(ext_mp4, 160, 90, 30, 1, ext_f) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  let r_ext = match run_video_qa(w, ext_mp4) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match find_qa_check(r_ext, "wcag_2_3_1_flicker") {
+    Some(c) => assert(c.status == "fail", "0.20->0.13<->0.27 5Hz flash must fail local extremum check: " + c.detail)
+    None => assert(false)
+  }
+
+  // 11. P1 #4 memory: FlickerTracker evicts and compacts sliding window over 300 continuous flashing frames.
+  let ft = FlickerTracker::new(16, 16)
+  let lut = make_srgb_lin_lut()
+  let blk16 = Bytes::new(16 * 16 * 4); fill_solid(blk16, 16, 16, 0, 0, 0)
+  let wht16 = Bytes::new(16 * 16 * 4); fill_solid(wht16, 16, 16, 255, 255, 255)
+  for i in 0..<300 {
+    let pts = (i.to_int64() * 1000000L) / 30L
+    let img = if ((i / 3) % 2) == 0 { blk16 } else { wht16 }
+    ft.push_frame(img, lut, pts)
+  }
+  assert(ft.queue_len() <= 96, "FlickerTracker queue must stay compacted and bounded, got " + ft.queue_len().to_string())
+  assert(ft.max_flashes() >= 4, "expected >=4 flashes/s in 300-frame 5Hz stream, got " + ft.max_flashes().to_string())
+
+  // 12. P1 #3: Cumulative CFR PTS drift (100f @ 34333us + 100f @ 32333us -> 100ms drift) escapes adjacent check but fails check_cfr_pts_ok.
+  let mut pts_d = 0L
+  let mut drift_caught = false
+  for i in 1..<200 {
+    let step = if i <= 100 { 34333L } else { 32333L }
+    let next_pts = pts_d + step
+    assert(check_cfr_interval_ok(pts_d, next_pts, 30, 1), "adjacent step should pass 1.5ms check")
+    if !check_cfr_pts_ok(0L, i, next_pts, pts_d, 30, 1) {
+      drift_caught = true
+    }
+    pts_d = next_pts
+  }
+  assert(drift_caught, "cumulative CFR PTS drift (100ms) must fail check_cfr_pts_ok")
+
+  // End-to-end drifting MKV must fail run_video_qa video_cfr_timeline check.
+  let drift_mkv = track("drift.mkv")
+  let vc_d = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(width=160, height=90, fps=30),
+    variable_rate: true,
+    encoder: enc.lossless_encoder,
+  }
+  let wc_d = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "matroska", video: Some(vc_d), audio: [] }
+  match ffmpeg::Writer::open(drift_mkv, wc_d) {
+    Ok(wr) => {
+      let mut p_cur = 0L
+      let mut ok_d = true
+      for i in 0..<20 {
+        let _ = match wr.write_video_at(make_gradient_frame(160, 90, i), p_cur) {
+          Ok(_) => true
+          Err(_) => { ok_d = false; false }
+        }
+        p_cur = p_cur + (if i < 10 { 34333L } else { 32333L })
+      }
+      let _ = wr.finish()
+      let _ = wr.close()
+      assert(ok_d, "failed to write drift.mkv fixture")
+      let r_dr = match run_video_qa(w, drift_mkv) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+      assert(!r_dr.ok, "drifting MKV must fail QA: " + r_dr.format_text())
+      match find_qa_check(r_dr, "video_cfr_timeline") {
+        Some(c) => assert(c.status == "fail", c.detail)
+        None => assert(false, "expected video_cfr_timeline failure check")
+      }
+    }
+    Err(e) => { cleanup_dir(w, dir, extra); assert(false, "failed to open drift.mkv: " + e.message()); return }
   }
 
   cleanup_dir(w, dir, extra)
@@ -705,7 +806,17 @@ test "frames extraction and contact sheet with audio peak bar" (w : World) {
   let fs_arr : Array[Bytes] = []
   for i in 0..<15 { fs_arr.push(make_gradient_frame(160, 90, i)) }
   match write_test_mp4(vid, 160, 90, 30, 1, fs_arr) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
-  match film_encode::write_wav_file(w, wav, make_clean_wav(500.0)) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
+  // Silence on first half [0..250ms), loud pulse on second half [250..490ms), fade out [490..500ms).
+  let pulse_buf = film_audio::AudioBuffer::silence(film_core::ns_of_ms(500.0))
+  let pn = pulse_buf.frames()
+  for i in (pn / 2)..<pn {
+    let t = i.to_double() / 48000.0
+    let env = if i >= pn - 480 { (pn - 1 - i).to_double() / 480.0 } else if i < pn / 2 + 240 { (i - pn / 2).to_double() / 240.0 } else { 1.0 }
+    let s = (6.283185307179586 * 440.0 * t).sin() * 0.65 * env
+    pulse_buf.left[i] = s
+    pulse_buf.right[i] = s
+  }
+  match film_encode::write_wav_file(w, wav, pulse_buf) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
 
   let extracted = match extract_video_frames(w, vid, "f0,f7,f14", dir) { Ok(v) => v, Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return } }
   assert(extracted.length() == 3)
@@ -735,19 +846,64 @@ test "frames extraction and contact sheet with audio peak bar" (w : World) {
   match decode_image_rgba(w, sheet_png) {
     Ok((sw, sh, rgba)) => {
       assert(sw == rep.width && sh == rep.height && sw > 1000 && sh > 500)
-      // Verify bottom waveform plot band contains teal audio peak bars (not flat background).
-      let mut found_wave = false
-      for y in (sh - 88)..<(sh - 22) {
-        for x in 20..<(sw - 20) {
+      // Verify bottom waveform plot band matches peak position: silent in left quarter, loud bars in right half.
+      let mut left_tall_cols = 0
+      let mut right_tall_cols = 0
+      let mid_y = (sh - 92 - 14) + 18 + (92 - 18 - 8) / 2
+      let inner_x0 = 15
+      let inner_w = sw - 30
+      for x in (inner_x0 + 10)..<(inner_x0 + inner_w / 4) {
+        let mut h_px = 0
+        for y in (mid_y - 25)..<(mid_y + 25) {
           let off = (y * sw + x) * 4
           if (rgba[off + 2].to_int() & 0xFF) > 180 && (rgba[off].to_int() & 0xFF) < 100 {
-            found_wave = true
-            break
+            h_px = h_px + 1
           }
         }
-        if found_wave { break }
+        if h_px >= 6 { left_tall_cols = left_tall_cols + 1 }
       }
-      assert(found_wave, "expected colored audio peak waveform pixels in contact sheet footer")
+      for x in (inner_x0 + inner_w / 2 + 20)..<(inner_x0 + inner_w - 20) {
+        let mut h_px = 0
+        for y in (mid_y - 25)..<(mid_y + 25) {
+          let off = (y * sw + x) * 4
+          if (rgba[off + 2].to_int() & 0xFF) > 180 && (rgba[off].to_int() & 0xFF) < 100 {
+            h_px = h_px + 1
+          }
+        }
+        if h_px >= 10 { right_tall_cols = right_tall_cols + 1 }
+      }
+      assert(left_tall_cols == 0, "expected silent left quarter in waveform strip, got " + left_tall_cols.to_string() + " tall cols")
+      assert(right_tall_cols > 100, "expected loud peak bars in right half of waveform strip, got " + right_tall_cols.to_string())
+      // Verify mono WAV waveform loader preserves mono flag and avoids +3.01 dB LUFS inflation.
+      let mono_s_wav = dir + "/mono_sheet.wav"
+      let n_ms = pulse_buf.frames()
+      let mb = Bytes::new(44 + n_ms * 2)
+      let p32 = fn(b : Bytes, pos : Int, v : Int) {
+        b[pos] = (v & 0xFF).to_byte(); b[pos + 1] = ((v >> 8) & 0xFF).to_byte()
+        b[pos + 2] = ((v >> 16) & 0xFF).to_byte(); b[pos + 3] = ((v >> 24) & 0xFF).to_byte()
+      }
+      let p16 = fn(b : Bytes, pos : Int, v : Int) {
+        b[pos] = (v & 0xFF).to_byte(); b[pos + 1] = ((v >> 8) & 0xFF).to_byte()
+      }
+      mb[0] = (82).to_byte(); mb[1] = (73).to_byte(); mb[2] = (70).to_byte(); mb[3] = (70).to_byte()
+      p32(mb, 4, 36 + n_ms * 2)
+      mb[8] = (87).to_byte(); mb[9] = (65).to_byte(); mb[10] = (86).to_byte(); mb[11] = (69).to_byte()
+      mb[12] = (102).to_byte(); mb[13] = (109).to_byte(); mb[14] = (116).to_byte(); mb[15] = (32).to_byte()
+      p32(mb, 16, 16); p16(mb, 20, 1); p16(mb, 22, 1)
+      p32(mb, 24, 48000); p32(mb, 28, 96000); p16(mb, 32, 2); p16(mb, 34, 16)
+      mb[36] = (100).to_byte(); mb[37] = (97).to_byte(); mb[38] = (116).to_byte(); mb[39] = (97).to_byte()
+      p32(mb, 40, n_ms * 2)
+      for i in 0..<n_ms { p16(mb, 44 + i * 2, (pulse_buf.left[i] * 32767.0).to_int()) }
+      let _ = fs::write_file(w, mono_s_wav, mb)
+      match load_audio_for_waveform(w, mono_s_wav) {
+        Ok((ab_m, is_m)) => {
+          let l_st = match measure_lufs_mono_aware(pulse_buf, false) { Ok(v) => v, Err(_) => 0.0 }
+          let l_mn = match measure_lufs_mono_aware(ab_m, is_m) { Ok(v) => v, Err(_) => 0.0 }
+          assert(is_m && ((l_st - l_mn) - 3.0103).abs() < 0.05, "sheet mono LUFS mismatch: st=" + fmt_fixed(l_st, 2) + " mn=" + fmt_fixed(l_mn, 2))
+        }
+        Err(e) => { let _ = fs::remove_file(w, mono_s_wav); cleanup_dir(w, dir, files); assert(false, e); return }
+      }
+      let _ = fs::remove_file(w, mono_s_wav)
     }
     Err(e) => { cleanup_dir(w, dir, files); assert(false, e); return }
   }
@@ -869,7 +1025,8 @@ test "catalog filter and project JSON linear-light crossfade NLE with collision 
   }
   assert(late_sum < early_sum * 0.65, "duck_by_track must attenuate bed during trigger: early=" + fmt_fixed(early_sum / win_cnt.to_double(), 4) + " late=" + fmt_fixed(late_sum / win_cnt.to_double(), 4))
 
-  // Negative controls: malformed JSON, oversized crossfade, duck_by_track overflow, 1e300 ms.
+  // Negative controls: malformed JSON, oversized crossfade, duck_by_track overflow, 1e300 ms,
+  // and +45_000_000 ms / -45_000_000 ms offset_ms (would overflow Int32 samples at 48 kHz without Int64 guard).
   let bad_proj = dir + "/bad.json"
   extra_f.push(bad_proj)
   let _ = fs::write_file(w, bad_proj, "{not json".to_bytes())
@@ -880,6 +1037,10 @@ test "catalog filter and project JSON linear-light crossfade NLE with collision 
   assert(render_project_json(w, bad_proj, out_duck).is_err(), "duck_by_track=4294967296 must return Err")
   let _ = fs::write_file(w, bad_proj, "{\"clips\":[{\"path\":\"a.mp4\",\"transition\":{\"type\":\"crossfade\",\"duration_ms\":1e300}}]}".to_bytes())
   assert(render_project_json(w, bad_proj, out_duck).is_err(), "duration_ms=1e300 must return Err")
+  let _ = fs::write_file(w, bad_proj, "{\"clips\":[{\"path\":\"a.mp4\"}],\"audio_tracks\":[{\"wav\":\"track.wav\",\"offset_ms\":45000000}]}".to_bytes())
+  assert(render_project_json(w, bad_proj, out_duck).is_err(), "offset_ms=+45000000 must return Err without panic")
+  let _ = fs::write_file(w, bad_proj, "{\"clips\":[{\"path\":\"a.mp4\"}],\"audio_tracks\":[{\"wav\":\"track.wav\",\"offset_ms\":-45000000}]}".to_bytes())
+  assert(render_project_json(w, bad_proj, out_duck).is_err(), "offset_ms=-45000000 must return Err without panic")
 
   cleanup_dir(w, dir, extra_f)
   cleanup_dir(w, dir, files)
