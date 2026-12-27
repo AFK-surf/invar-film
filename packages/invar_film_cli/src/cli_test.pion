@@ -1,15 +1,19 @@
-// Unit tests for CLI safety guarantees (`init` never overwrites existing files).
+// Unit tests for CLI safety guarantees (`init` never overwrites existing files, isolated temp dirs).
 
+import "film_encode"
 import "fs"
 
 test "init refuses to overwrite existing sentinel file and preserves bytes" (w : World) {
-  let base = fs::temp_dir(w) + "/invar_film_cli_init_test"
+  let base = match film_encode::make_temp_dir(w, "cli-init-sentinel") {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
   let _ = fs::create_dir_all(w, base + "/src")
   let sentinel_path = base + "/src/main.pion"
   let sentinel = "// SENTINEL DO NOT OVERWRITE\n"
   match fs::write_file(w, sentinel_path, sentinel.to_bytes()) {
     Ok(()) => ()
-    Err(_) => { assert(false, "failed to write sentinel"); return }
+    Err(_) => { let _ = fs::remove_dir(w, base + "/src"); let _ = fs::remove_dir(w, base); assert(false, "failed to write sentinel"); return }
   }
   // init_project MUST fail without touching the sentinel file.
   let res = init_project(w, base, "motion")
@@ -23,32 +27,43 @@ test "init refuses to overwrite existing sentinel file and preserves bytes" (w :
   let _ = fs::remove_dir(w, base)
 }
 
-test "init generates compilable templates with allow_deps and view import" (w : World) {
-  let dir = fs::temp_dir(w) + "/invar_film_cli_tpl_test"
-  let _ = fs::remove_file(w, dir + "/pion.toml")
-  let _ = fs::remove_file(w, dir + "/src/main.pion")
-  let _ = fs::remove_file(w, dir + "/README.md")
-  match init_project(w, dir, "motion") {
-    Ok(()) => ()
+test "init generates compilable templates with film_host allow_deps and view import" (w : World) {
+  let root = match film_encode::make_temp_dir(w, "cli-init-tpl") {
+    Ok(d) => d
     Err(e) => { assert(false, e); return }
   }
-  match fs::read_to_string(w, dir + "/pion.toml") {
-    Ok(t) => {
-      assert(t.contains("allow_deps"))
-      assert(t.contains("subdir = \"packages/view\""))
+  for tpl in ["motion", "concept", "diagram", "promo", "ui-demo"] {
+    let dir = root + "/" + tpl
+    match init_project(w, dir, tpl) {
+      Ok(()) => ()
+      Err(e) => { assert(false, e); return }
     }
-    Err(_) => assert(false, "missing generated pion.toml")
-  }
-  match fs::read_to_string(w, dir + "/src/main.pion") {
-    Ok(s) => {
-      assert(s.contains("import \"view\""))
-      assert(s.contains("pub fn main(w : World) -> Int"))
+    match fs::read_to_string(w, dir + "/pion.toml") {
+      Ok(t) => {
+        assert(t.contains("\"film_host\""), "allow_deps must include film_host")
+        assert(t.contains("subdir = \"packages/view\""))
+        assert(t.contains("branch = \"main\""))
+      }
+      Err(_) => assert(false, "missing generated pion.toml for " + tpl)
     }
-    Err(_) => assert(false, "missing generated src/main.pion")
+    match fs::read_to_string(w, dir + "/src/main.pion") {
+      Ok(s) => {
+        assert(s.contains("import \"view\""))
+        assert(s.contains("pub fn main(w : World) -> Int"))
+        assert(s.contains("world_args(w)"))
+        if tpl == "ui-demo" {
+          assert(s.contains("film_host::run_app_cli("))
+        } else {
+          assert(s.contains("film_host::run_film_cli("))
+        }
+      }
+      Err(_) => assert(false, "missing generated src/main.pion for " + tpl)
+    }
+    let _ = fs::remove_file(w, dir + "/pion.toml")
+    let _ = fs::remove_file(w, dir + "/src/main.pion")
+    let _ = fs::remove_file(w, dir + "/README.md")
+    let _ = fs::remove_dir(w, dir + "/src")
+    let _ = fs::remove_dir(w, dir)
   }
-  let _ = fs::remove_file(w, dir + "/pion.toml")
-  let _ = fs::remove_file(w, dir + "/src/main.pion")
-  let _ = fs::remove_file(w, dir + "/README.md")
-  let _ = fs::remove_dir(w, dir + "/src")
-  let _ = fs::remove_dir(w, dir)
+  let _ = fs::remove_dir(w, root)
 }

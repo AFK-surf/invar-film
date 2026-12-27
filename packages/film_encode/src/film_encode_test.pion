@@ -156,35 +156,41 @@ test "ProRes 4444 alpha video roundtrips transparency" (w : World) {
   if p.prores_alpha_encoder != "prores_ks" {
     return
   }
-  let path = "film_encode_prores_alpha.mov"
+  let dir = match make_temp_dir(w, "test-prores") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let path = dir + "/prores_alpha.mov"
   let width = 128
   let height = 128
   let frame = Bytes::new(width * height * 4)
-  test_fill_rect(frame, width, 0, 0, 64, 128, 0, 0, 0, 0)
-  test_fill_rect(frame, width, 64, 0, 64, 128, 255, 80, 40, 255)
+  // Three alpha levels: 0 (transparent), 128 (semi-transparent), 255 (opaque).
+  test_fill_rect(frame, width, 0, 0, 42, 128, 0, 0, 0, 0)
+  test_fill_rect(frame, width, 42, 0, 44, 128, 40, 140, 240, 128)
+  test_fill_rect(frame, width, 86, 0, 42, 128, 255, 80, 40, 255)
   let wr = match open_video_writer(path, width, height, 30, 1, EncodeProfile::Prores4444, 0) {
     Ok(v) => v
-    Err(e) => { assert(false, e); return }
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, e); return }
   }
   for _i in 0..<4 {
     match wr.write_frame(frame) {
       Ok(()) => ()
-      Err(e) => { wr.close(); let _ = fs::remove_file(w, path); assert(false, e); return }
+      Err(e) => { wr.close(); let _ = fs::remove_file(w, path); let _ = fs::remove_dir(w, dir); assert(false, e); return }
     }
   }
   match wr.finish() {
     Ok(()) => ()
-    Err(e) => { let _ = fs::remove_file(w, path); assert(false, e); return }
+    Err(e) => { let _ = fs::remove_file(w, path); let _ = fs::remove_dir(w, dir); assert(false, e); return }
   }
   let vf = match read_first_video_frame(path) {
     Ok(f) => f
-    Err(e) => { let _ = fs::remove_file(w, path); assert(false, e); return }
+    Err(e) => { let _ = fs::remove_file(w, path); let _ = fs::remove_dir(w, dir); assert(false, e); return }
   }
-  let (_lr, _lg, _lb, la) = test_avg_patch_rgba(vf.rgba, vf.width, 32, 64, 8)
-  let (_rr, _rg, _rb, ra) = test_avg_patch_rgba(vf.rgba, vf.width, 96, 64, 8)
+  let (_, _, _, a0) = test_avg_patch_rgba(vf.rgba, vf.width, 20, 64, 6)
+  let (_, _, _, a128) = test_avg_patch_rgba(vf.rgba, vf.width, 64, 64, 6)
+  let (_, _, _, a255) = test_avg_patch_rgba(vf.rgba, vf.width, 106, 64, 6)
   let _ = fs::remove_file(w, path)
-  assert(la <= 10, "ProRes expected transparent left half, got alpha=" + la.to_string())
-  assert(ra >= 245, "ProRes expected opaque right half, got alpha=" + ra.to_string())
+  let _ = fs::remove_dir(w, dir)
+  assert(a0 <= 10, "ProRes alpha 0 expected <=10, got " + a0.to_string())
+  assert(a128 >= 112 && a128 <= 144, "ProRes alpha 128 expected 112..144, got " + a128.to_string())
+  assert(a255 >= 245, "ProRes alpha 255 expected >=245, got " + a255.to_string())
 }
 
 test "WebM alpha profile encodes valid VP9/VP8 stream and WAV opus mux" (w : World) {
@@ -192,33 +198,37 @@ test "WebM alpha profile encodes valid VP9/VP8 stream and WAV opus mux" (w : Wor
   if p.webm_alpha_encoder.is_empty() {
     return
   }
-  let c1 = "film_encode_alpha_c1.webm"
-  let wav = "film_encode_alpha.wav"
-  let out = "film_encode_alpha_muxed.webm"
+  let dir = match make_temp_dir(w, "test-webm") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let c1 = dir + "/alpha_c1.webm"
+  let wav = dir + "/alpha.wav"
+  let out = dir + "/alpha_muxed.webm"
   let width = 128
   let height = 128
   let frame = Bytes::new(width * height * 4)
-  test_fill_rect(frame, width, 0, 0, 64, 128, 0, 0, 0, 0)
-  test_fill_rect(frame, width, 64, 0, 64, 128, 255, 80, 40, 255)
+  test_fill_rect(frame, width, 0, 0, 42, 128, 0, 0, 0, 0)
+  test_fill_rect(frame, width, 42, 0, 44, 128, 40, 140, 240, 128)
+  test_fill_rect(frame, width, 86, 0, 42, 128, 255, 80, 40, 255)
   let wr = match open_video_writer(c1, width, height, 30, 1, EncodeProfile::WebmAlpha, 0) {
     Ok(v) => v
-    Err(e) => { assert(false, e); return }
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, e); return }
   }
+  // Writing audio to a writer opened with sample_rate=0 must return Err.
+  assert(wr.write_audio_pcm16(Bytes::new(16)).is_err())
   for _i in 0..<15 {
     match wr.write_frame(frame) {
       Ok(()) => ()
-      Err(e) => { wr.close(); let _ = fs::remove_file(w, c1); assert(false, e); return }
+      Err(e) => { wr.close(); let _ = fs::remove_file(w, c1); let _ = fs::remove_dir(w, dir); assert(false, e); return }
     }
   }
   match wr.finish() {
     Ok(()) => ()
-    Err(e) => { let _ = fs::remove_file(w, c1); assert(false, e); return }
+    Err(e) => { let _ = fs::remove_file(w, c1); let _ = fs::remove_dir(w, dir); assert(false, e); return }
   }
   let abuf = film_audio::AudioBuffer::silence(film_core::ns_of_ms_i64(500L))
   abuf.mix_at(film_core::ns_of_ms(80.0), film_audio::click_tactile(), 0.4)
   match write_wav_file(w, wav, abuf) {
     Ok(()) => ()
-    Err(e) => { let _ = fs::remove_file(w, c1); assert(false, e); return }
+    Err(e) => { let _ = fs::remove_file(w, c1); let _ = fs::remove_dir(w, dir); assert(false, e); return }
   }
   if ffmpeg::has_encoder("libopus") {
     match join_clips(w, [c1], Some(wav), out, index_first=false) {
@@ -242,16 +252,18 @@ test "WebM alpha profile encodes valid VP9/VP8 stream and WAV opus mux" (w : Wor
   let _ = fs::remove_file(w, c1)
   let _ = fs::remove_file(w, wav)
   let _ = fs::remove_file(w, out)
+  let _ = fs::remove_dir(w, dir)
 }
 
 test "chunked clips join losslessly with Remuxer, guard collisions, and reject mismatched audio" (w : World) {
+  let dir = match make_temp_dir(w, "test-join") { Ok(d) => d, Err(e) => { assert(false, e); return } }
   let width = 320
   let height = 180
-  let c1 = "film_encode_chunk1.mp4"
-  let c2 = "film_encode_chunk2.mp4"
-  let wav = "film_encode_audio.wav"
-  let short_wav = "film_encode_short.wav"
-  let out = "film_encode_joined.mp4"
+  let c1 = dir + "/chunk1.mp4"
+  let c2 = dir + "/chunk2.mp4"
+  let wav = dir + "/audio.wav"
+  let short_wav = dir + "/short.wav"
+  let out = dir + "/joined.mp4"
 
   let f1 = Bytes::new(width * height * 4)
   test_fill_rect(f1, width, 0, 0, width, height, 240, 240, 240, 255)
@@ -260,20 +272,31 @@ test "chunked clips join losslessly with Remuxer, guard collisions, and reject m
 
   let wr1 = match open_video_writer(c1, width, height, 30, 1, EncodeProfile::High, 0) {
     Ok(v) => v
-    Err(e) => { assert(false, e); return }
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, e); return }
   }
-  for _i in 0..<15 { let _ = wr1.write_frame(f1) }
-  match wr1.finish() { Ok(()) => (), Err(e) => { assert(false, e); return } }
+  for _i in 0..<15 {
+    match wr1.write_frame(f1) {
+      Ok(()) => ()
+      Err(e) => { wr1.close(); let _ = fs::remove_file(w, c1); let _ = fs::remove_dir(w, dir); assert(false, e); return }
+    }
+  }
+  match wr1.finish() { Ok(()) => (), Err(e) => { let _ = fs::remove_file(w, c1); let _ = fs::remove_dir(w, dir); assert(false, e); return } }
 
   let wr2 = match open_video_writer(c2, width, height, 30, 1, EncodeProfile::High, 0) {
     Ok(v) => v
-    Err(e) => { assert(false, e); return }
+    Err(e) => { let _ = fs::remove_file(w, c1); let _ = fs::remove_dir(w, dir); assert(false, e); return }
   }
-  for _i in 0..<15 { let _ = wr2.write_frame(f2) }
-  match wr2.finish() { Ok(()) => (), Err(e) => { assert(false, e); return } }
+  for _i in 0..<15 {
+    match wr2.write_frame(f2) {
+      Ok(()) => ()
+      Err(e) => { wr2.close(); let _ = fs::remove_file(w, c1); let _ = fs::remove_file(w, c2); let _ = fs::remove_dir(w, dir); assert(false, e); return }
+    }
+  }
+  match wr2.finish() { Ok(()) => (), Err(e) => { let _ = fs::remove_file(w, c1); let _ = fs::remove_file(w, c2); let _ = fs::remove_dir(w, dir); assert(false, e); return } }
 
-  // Same input/output path must be rejected.
+  // Same input/output path AND dot-slash alias must be rejected.
   assert(join_clips(w, [c1, c2], None, c1).is_err())
+  assert(join_clips(w, [c1, c2], None, dir + "/./chunk1.mp4").is_err())
 
   let abuf = film_audio::AudioBuffer::silence(film_core::ns_of_sec(1.0))
   abuf.mix_at(film_core::ns_of_ms(100.0), film_audio::click_tactile(), 0.5)
@@ -282,8 +305,8 @@ test "chunked clips join losslessly with Remuxer, guard collisions, and reject m
     Ok(()) => ()
     Err(e) => { assert(false, e); return }
   }
-  // Short 200ms audio on 1000ms video must be rejected.
-  let sbuf = film_audio::AudioBuffer::silence(film_core::ns_of_ms_i64(200L))
+  // Short 700ms audio on 1000ms video (300ms diff > max(2 frames, 120ms)) must be rejected!
+  let sbuf = film_audio::AudioBuffer::silence(film_core::ns_of_ms_i64(700L))
   match write_wav_file(w, short_wav, sbuf) {
     Ok(()) => ()
     Err(e) => { assert(false, e); return }
@@ -297,6 +320,7 @@ test "chunked clips join losslessly with Remuxer, guard collisions, and reject m
       let _ = fs::remove_file(w, c2)
       let _ = fs::remove_file(w, wav)
       let _ = fs::remove_file(w, short_wav)
+      let _ = fs::remove_dir(w, dir)
       assert(false, e)
       return
     }
@@ -309,15 +333,97 @@ test "chunked clips join losslessly with Remuxer, guard collisions, and reject m
       let _ = fs::remove_file(w, wav)
       let _ = fs::remove_file(w, short_wav)
       let _ = fs::remove_file(w, out)
+      let _ = fs::remove_dir(w, dir)
       assert(false, e.message())
       return
     }
   }
+  // Decode joined output and verify exact frame count == 30.
+  let reader = match ffmpeg::Reader::open(out, ffmpeg::read_options()) {
+    Ok(r) => r
+    Err(e) => { assert(false, e.message()); return }
+  }
+  let mut vframes = 0
+  while true {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(_))) => vframes = vframes + 1
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => { let _ = reader.close(); assert(false, e.message()); return }
+    }
+  }
+  let _ = reader.close()
+
+  // Also verify lossless FFV1 MKV pixel-exact roundtrip + WAV mux when available.
+  if ffmpeg::has_encoder("ffv1") {
+    let mkv = dir + "/lossless.mkv"
+    let mkv_mux = dir + "/lossless_mux.mkv"
+    let mkv_wav = dir + "/lossless.wav"
+    let lf = Bytes::new(64 * 64 * 4)
+    test_fill_rect(lf, 64, 0, 0, 64, 64, 17, 123, 231, 255)
+    let lw = match open_video_writer(mkv, 64, 64, 30, 1, EncodeProfile::Lossless, 0) {
+      Ok(v) => v
+      Err(e) => { assert(false, e); return }
+    }
+    for _i in 0..<6 {
+      match lw.write_frame(lf) {
+        Ok(()) => ()
+        Err(e) => { lw.close(); assert(false, e); return }
+      }
+    }
+    match lw.finish() { Ok(()) => (), Err(e) => { assert(false, e); return } }
+    match read_first_video_frame(mkv) {
+      Ok(vf) => {
+        let (r, g, b, _) = test_avg_patch_rgba(vf.rgba, vf.width, 32, 32, 4)
+        assert(r == 17 && g == 123 && b == 231, "FFV1 not lossless: " + r.to_string() + "," + g.to_string() + "," + b.to_string())
+      }
+      Err(e) => assert(false, e)
+    }
+    let lbuf = film_audio::AudioBuffer::silence(film_core::ns_of_ms_i64(200L))
+    match write_wav_file(w, mkv_wav, lbuf) { Ok(()) => (), Err(e) => { assert(false, e); return } }
+    match join_clips(w, [mkv], Some(mkv_wav), mkv_mux, index_first=false) {
+      Ok(()) => (),
+      Err(e) => assert(false, "MKV lossless mux failed: " + e)
+    }
+    let _ = fs::remove_file(w, mkv)
+    let _ = fs::remove_file(w, mkv_mux)
+    let _ = fs::remove_file(w, mkv_wav)
+  }
+
+  // Verify GIF frame count matches written frames.
+  let gif_path = dir + "/smoke.gif"
+  let gw = match open_video_writer(gif_path, 64, 64, 10, 1, EncodeProfile::Gif, 0) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  let gf = Bytes::new(64 * 64 * 4)
+  test_fill_rect(gf, 64, 0, 0, 64, 64, 200, 100, 50, 255)
+  for _i in 0..<5 {
+    match gw.write_frame(gf) { Ok(()) => (), Err(e) => { gw.close(); assert(false, e); return } }
+  }
+  match gw.finish() { Ok(()) => (), Err(e) => { assert(false, e); return } }
+  let gr = match ffmpeg::Reader::open(gif_path, ffmpeg::read_options()) { Ok(r) => r, Err(e) => { assert(false, e.message()); return } }
+  let mut gframes = 0
+  while true {
+    match gr.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(_))) => gframes = gframes + 1
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => { let _ = gr.close(); assert(false, e.message()); return }
+    }
+  }
+  let _ = gr.close()
+  let _ = fs::remove_file(w, gif_path)
+
   let _ = fs::remove_file(w, c1)
   let _ = fs::remove_file(w, c2)
   let _ = fs::remove_file(w, wav)
   let _ = fs::remove_file(w, short_wav)
   let _ = fs::remove_file(w, out)
+  let _ = fs::remove_dir(w, dir)
+
+  assert(vframes == 30, "expected 30 decoded video frames in joined MP4, got " + vframes.to_string())
+  assert(gframes == 5, "expected 5 GIF frames, got " + gframes.to_string())
   let mut has_video = false
   let mut has_audio = false
   for st in info.streams {
@@ -327,7 +433,7 @@ test "chunked clips join losslessly with Remuxer, guard collisions, and reject m
   assert(has_video, "missing video stream in joined file")
   assert(has_audio, "missing audio stream in joined file")
   match info.duration_us {
-    Some(d) => assert(d >= 900000L && d <= 1200000L, "unexpected joined duration_us=" + d.to_string())
+    Some(d) => assert(d >= 950000L && d <= 1150000L, "unexpected joined duration_us=" + d.to_string())
     None => assert(false, "missing joined duration")
   }
 }

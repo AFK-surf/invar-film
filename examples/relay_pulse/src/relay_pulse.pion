@@ -18,7 +18,7 @@ pub fn param_specs() -> Array[film_core::ParamSpec] {
   [
     film_core::color_param("accent", "Primary accent color", "#E85D2A"),
     film_core::float_param("zoom", "Hero deck zoom multiplier", 1.0, 0.85, 1.18),
-    film_core::time_ms_param("hit_ms", "Primary relay fire cue (supports +350ms/-120ms)", 1500L, 600L, 4500L),
+    film_core::time_ms_param("hit_ms", "Primary relay fire cue (supports +350ms/-120ms)", 1500L, 600L, 4200L),
     film_core::string_param("title", "Headline title", "RELAY PULSE", 40),
   ]
 }
@@ -283,6 +283,7 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
     let _ = rule.over_xy(48.0, 62.0).size(864.0, 1.0).bg(0xFFFFFF14L)
   })
 
+  let accent_text = film_core::lerp_linear_rgba(accent, 0xFFFFFFFFL, 0.28)
   // Scaled hero deck container centered around (480, 244)
   let deck_w = 560.0
   let deck_h = 296.0
@@ -331,7 +332,7 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
             let _ = bc.box(fn(n) { let _ = n.label(fmt_2d(clamped_beat), size=34.0, color=0xFFFFFFFFL, weight=700) })
             let _ = bc.box(fn(d) { let _ = d.label("/ 12", size=12.0, color=0x64748BFFL, weight=600) })
           })
-          let _ = row_tc.box(fn(tc) { let _ = tc.label(fmt_timecode(t_ns), size=12.0, color=accent, weight=600) })
+          let _ = row_tc.box(fn(tc) { let _ = tc.label(fmt_timecode(t_ns), size=12.0, color=accent_text, weight=600) })
         })
       })
 
@@ -341,7 +342,7 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
       // Right column: phase readout, headline, spring bar, staggered capability pills
       let _ = card.box(fn(col_r) {
         let _ = col_r.grow_by(1.0).as_col().gap_px(12.0)
-        let _ = col_r.box(fn(ey) { let _ = ey.label(phase_long, size=10.5, color=accent, weight=700) })
+        let _ = col_r.box(fn(ey) { let _ = ey.label(phase_long, size=10.5, color=accent_text, weight=700) })
         let _ = col_r.box(fn(h1) { let _ = h1.label(title, size=32.0, color=0xFFFFFFFFL, weight=700) })
         let _ = col_r.box(fn(desc) {
           let _ = desc.label("Same-clock BeatGrid motion & audio mastered through pure Pion.", size=12.5, color=0xCBD5E1FFL, weight=400)
@@ -493,6 +494,7 @@ pub fn film_spec() -> film_host::FilmSpec {
     param_specs: param_specs(),
     build: build_scene,
     install_fonts: None,
+    required_glyphs: "",
     audio: Some(build_audio),
   }
 }

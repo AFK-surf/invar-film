@@ -1,10 +1,12 @@
 // Multi-track mixing and sidechain ducking envelope follower.
 
+import "film_core"
+
 fn db_to_lin(db : Double) -> Double {
   (10.0).pow(db / 20.0)
 }
 
-/// Checked sidechain ducking returning `Err` on sample-rate mismatch.
+/// Checked sidechain ducking returning `Err` on sample-rate mismatch or invalid arguments.
 pub fn try_duck_under(
   bed : AudioBuffer,
   trigger : AudioBuffer,
@@ -13,6 +15,12 @@ pub fn try_duck_under(
   attack_ms : Double = 8.0,
   release_ms : Double = 180.0,
 ) -> Result[AudioBuffer, String] {
+  bed.validate()?
+  trigger.validate()?
+  if !film_core::is_finite(threshold_db) || !film_core::is_finite(duck_db) ||
+  !film_core::is_finite(attack_ms) || !film_core::is_finite(release_ms) {
+    return Err("duck_under parameters must be finite")
+  }
   if bed.sample_rate != trigger.sample_rate {
     return Err(
       "sample rate mismatch in duck_under: bed=" +

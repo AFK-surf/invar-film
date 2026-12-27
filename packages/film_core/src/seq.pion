@@ -38,6 +38,7 @@ pub fn stagger(index : Int, step_ns : Int64) -> Int64 {
 }
 
 /// Progress `[0.0, 1.0]` for staggered item `index` starting at `start_ns + index * step_ns`.
+/// Uses saturating Int64 additions so extreme offsets cannot wrap around.
 pub fn stagger_window(
   t_ns : Int64,
   index : Int,
@@ -45,8 +46,16 @@ pub fn stagger_window(
   step_ns : Int64,
   duration_ns : Int64,
 ) -> Double {
-  let s = start_ns + stagger(index, step_ns)
-  window(t_ns, s, s + duration_ns)
+  let off = stagger(index, step_ns)
+  let s = match checked_add_i64(start_ns, off) {
+    Ok(v) => v
+    Err(_) => max_i64
+  }
+  let e = match checked_add_i64(s, duration_ns) {
+    Ok(v) => v
+    Err(_) => if duration_ns >= 0L { max_i64 } else { min_i64 }
+  }
+  window(t_ns, s, e)
 }
 
 /// True when `t_ns` falls inside any declared cut window `[start_ns, end_ns)`.
@@ -61,12 +70,19 @@ pub fn in_cut_window(t_ns : Int64, cuts : Array[CutWindow]) -> Bool {
 
 /// True when `t_ns` falls inside any declared hold window `[start_ns, end_ns)`.
 pub fn in_hold_window(t_ns : Int64, holds : Array[HoldWindow]) -> Bool {
-  for h in holds {
+  hold_index_at(t_ns, holds) >= 0
+}
+
+/// Return the index of the first declared hold window containing `t_ns` (`[start_ns, end_ns)`),
+/// or `-1` when `t_ns` does not fall inside any hold window.
+pub fn hold_index_at(t_ns : Int64, holds : Array[HoldWindow]) -> Int {
+  for i in 0..<holds.length() {
+    let h = holds[i]
     if t_ns >= h.start_ns && t_ns < h.end_ns {
-      return true
+      return i
     }
   }
-  false
+  -1
 }
 
 /// True if a shutter interval `[a_ns, b_ns]` overlaps any cut or hold window (motion blur must be skipped).
