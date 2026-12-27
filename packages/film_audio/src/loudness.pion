@@ -189,14 +189,14 @@ fn sinc(x : Double) -> Double {
 
 // Build normalized 4x polyphase windowed-sinc (Blackman) FIR bank aligned strictly
 // to fractional sample offsets d = 0.25, 0.50, 0.75 (phase 0 is the exact input sample,
-// already checked directly). 16 taps/phase (64-tap 4x equivalent), DC gain exactly 1.0
-// per phase, flat well past 16 kHz (0.333 * fs) for < 0.01 dB inter-sample peak accuracy.
+// already checked directly). 32 taps/phase (128-tap 4x equivalent), DC gain exactly 1.0
+// per phase, flat past 18 kHz (0.375 * fs) with < 0.005 dB passband error.
 fn build_true_peak_polyphase() -> Array[Array[Double]] {
-  let taps_per_phase = 16
-  let half = 7
-  let half_span = 8.0
-  let span = 16.0
-  let fc = 0.49 // normalized to input sample rate (Nyquist = 0.5)
+  let taps_per_phase = 32
+  let half = 15
+  let half_span = 16.0
+  let span = 32.0
+  let fc = 0.495 // normalized to input sample rate (Nyquist = 0.5)
   let bank : Array[Array[Double]] = []
   for p in 1..<4 {
     let d = p.to_double() * 0.25
@@ -223,7 +223,7 @@ fn build_true_peak_polyphase() -> Array[Array[Double]] {
   bank
 }
 
-// 64-tap-equivalent (16 taps/phase) 4x oversampled polyphase FIR true-peak detector covering all boundaries.
+// 128-tap-equivalent (32 taps/phase) 4x oversampled polyphase FIR true-peak detector covering all boundaries.
 fn channel_true_peak(samples : Array[Double]) -> Double {
   let n = samples.length()
   if n == 0 {
@@ -237,7 +237,7 @@ fn channel_true_peak(samples : Array[Double]) -> Double {
     }
   }
   let bank = build_true_peak_polyphase()
-  let half = 7
+  let half = 15
   // Sweep across [-half-1, n + half) with zero-padding so head/tail inter-sample peaks are caught.
   let start = -(half + 1)
   let end = n + half
@@ -245,7 +245,7 @@ fn channel_true_peak(samples : Array[Double]) -> Double {
     for p in 0..<3 {
       let coeffs = bank[p]
       let mut acc = 0.0
-      for k in 0..<16 {
+      for k in 0..<32 {
         let si = i + k - half
         let s = if si >= 0 && si < n { samples[si] } else { 0.0 }
         acc = acc + s * coeffs[k]
@@ -306,7 +306,7 @@ fn apply_smooth_limiter(buf : AudioBuffer, ceiling : Double) -> Unit {
     buf.right[i] = buf.right[i] * g
   }
   // Guarantee no inter-sample excursion exceeds ceiling after gentle limiting.
-  for _pass in 0..<2 {
+  for _pass in 0..<6 {
     let tp = true_peak_dbtp(buf)
     let tp_lin = db_lin(tp)
     if tp_lin <= ceiling || tp_lin <= 0.0 {
@@ -326,6 +326,12 @@ pub fn try_master_loudness(
   target_lufs : Double = -16.0,
   ceiling_dbtp : Double = -1.5,
 ) -> Result[MasterResult, String] {
+  if !film_core::is_finite(target_lufs) {
+    return Err("target_lufs must be finite")
+  }
+  if !film_core::is_finite(ceiling_dbtp) {
+    return Err("ceiling_dbtp must be finite")
+  }
   buf.validate()?
   let out = buf.clone()
   if out.peak_abs() == 0.0 {

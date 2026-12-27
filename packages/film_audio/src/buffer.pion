@@ -37,6 +37,12 @@ pub fn AudioBuffer::validate(self : AudioBuffer) -> Result[Unit, String] {
   if pcm_bytes > max_pcm_bytes_i64 {
     return Err("audio buffer byte size exceeds Int32 RIFF WAV limit")
   }
+  let n = self.left.length()
+  for i in 0..<n {
+    if !film_core::is_finite(self.left[i]) || !film_core::is_finite(self.right[i]) {
+      return Err("audio buffer contains non-finite sample at frame " + i.to_string())
+    }
+  }
   Ok(())
 }
 

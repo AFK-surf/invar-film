@@ -183,8 +183,37 @@ pub fn hold_window_index_at(t_ns : Int64, holds : Array[film_core::HoldWindow]) 
   film_core::hold_index_at(t_ns, holds)
 }
 
+/// Deterministic, chunk-independent canonical timestamp for `t_ns`.
+/// When `t_ns` falls inside a declared `HoldWindow [start_ns, end_ns)`, returns the start
+/// of that hold sub-segment: `max(hold.start_ns, latest cut boundary <= t_ns inside the hold)`.
+/// Frames strictly inside a non-zero-width cut stay live at `t_ns` so cuts never freeze.
+/// Outside any hold window, returns `t_ns` unchanged.
+pub fn canonical_hold_time_ns(
+  t_ns : Int64,
+  holds : Array[film_core::HoldWindow],
+  cuts : Array[film_core::CutWindow],
+) -> Int64 {
+  let hi = film_core::hold_index_at(t_ns, holds)
+  if hi < 0 {
+    return t_ns
+  }
+  let h = holds[hi]
+  let mut anchor = h.start_ns
+  for c in cuts {
+    if c.end_ns > c.start_ns && t_ns >= c.start_ns && t_ns < c.end_ns {
+      return t_ns
+    }
+    let c_pt = if c.end_ns > c.start_ns { c.end_ns } else { c.start_ns }
+    if c_pt > anchor && c_pt <= t_ns && c_pt >= h.start_ns {
+      anchor = c_pt
+    }
+  }
+  anchor
+}
+
 /// True when `t_ns` can safely reuse `prev_frame` captured at `prev_t_ns` without invoking the GPU:
-/// both timestamps fall inside the same declared `HoldWindow`, and no `CutWindow` overlaps `[lo, hi]`.
+/// both timestamps fall inside the same declared `HoldWindow` and map to the same canonical
+/// sub-segment anchor (`canonical_hold_time_ns`).
 pub fn can_skip_hold_render(
   prev_hold_idx : Int,
   prev_t_ns : Int64,
@@ -196,14 +225,9 @@ pub fn can_skip_hold_render(
   if prev_hold_idx < 0 || cur_hold_idx != prev_hold_idx {
     return (false, cur_hold_idx)
   }
-  let lo = if prev_t_ns <= t_ns { prev_t_ns } else { t_ns }
-  let hi = if prev_t_ns <= t_ns { t_ns } else { prev_t_ns }
-  for c in cuts {
-    if hi >= c.start_ns && lo <= c.end_ns {
-      return (false, cur_hold_idx)
-    }
-  }
-  (true, cur_hold_idx)
+  let a = canonical_hold_time_ns(prev_t_ns, holds, cuts)
+  let b = canonical_hold_time_ns(t_ns, holds, cuts)
+  (a == b, cur_hold_idx)
 }
 
 let max_output_frames : Int64 = 10000000L
@@ -253,7 +277,7 @@ pub fn speed_output_frame_count(
     return Ok(0)
   }
   if speed == 1.0 {
-    return Ok(film_core::total_frames(duration_ns, fps_num, fps_den))
+    return film_core::checked_total_frames(duration_ns, fps_num, fps_den)
   }
   // Single-rounding rational estimate: ceil(duration_ns * fps_num / (fps_den * 1e9 * speed)).
   let est_d = (duration_ns.to_double() * fps_num.to_double()) / (fps_den.to_double() * 1000000000.0 * speed)

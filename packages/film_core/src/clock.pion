@@ -221,17 +221,30 @@ pub fn frame_index_at(t_ns : Int64, fps_num : Int, fps_den : Int) -> Int {
   }
 }
 
+/// Checked exact count of frames `f >= 0` whose rounded start timestamp `frame_time_ns(f)`
+/// lies strictly inside `[0, duration_ns)`. Returns `Err` when the count exceeds Int32 range.
+pub fn checked_total_frames(duration_ns : Int64, fps_num : Int, fps_den : Int) -> Result[Int, String] {
+  if fps_num <= 0 || fps_den <= 0 {
+    return Err("total_frames: fps_num and fps_den must be positive")
+  }
+  if duration_ns <= 0L {
+    return Ok(0)
+  }
+  let last_inside = checked_frame_index_at(duration_ns - 1L, fps_num, fps_den)?
+  let count_i64 = checked_add_i64(last_inside.to_int64(), 1L)?
+  if count_i64 > 2147483647L {
+    return Err("total_frames: frame count exceeds Int32 range")
+  }
+  Ok(count_i64.to_int())
+}
+
 /// Exact count of frames `f >= 0` whose rounded start timestamp `frame_time_ns(f)`
 /// lies strictly inside `[0, duration_ns)`.
 pub fn total_frames(duration_ns : Int64, fps_num : Int, fps_den : Int) -> Int {
-  if fps_num <= 0 || fps_den <= 0 {
-    panic("total_frames: fps_num and fps_den must be positive")
+  match checked_total_frames(duration_ns, fps_num, fps_den) {
+    Ok(v) => v
+    Err(e) => panic(e)
   }
-  if duration_ns <= 0L {
-    return 0
-  }
-  let last_inside = frame_index_at(duration_ns - 1L, fps_num, fps_den)
-  last_inside + 1
 }
 
 /// Clamp `t_ns` into `[lo_ns, hi_ns]`.

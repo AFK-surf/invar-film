@@ -80,6 +80,8 @@ pub fn BeatGrid::cue_ns(self : BeatGrid, name : String) -> Option[Int64] {
 }
 
 /// Normalized linear progress of `t_ns` inside `[a_ns, b_ns]`, clamped to `[0.0, 1.0]`.
+/// Subtracts in `Int64` first (avoiding `Double` cancellation near `2^53`), falling back
+/// to widened `Double` only when signed subtraction would overflow.
 pub fn phase_between(t_ns : Int64, a_ns : Int64, b_ns : Int64) -> Double {
   if b_ns <= a_ns {
     return if t_ns >= b_ns { 1.0 } else { 0.0 }
@@ -90,10 +92,12 @@ pub fn phase_between(t_ns : Int64, a_ns : Int64, b_ns : Int64) -> Double {
   if t_ns >= b_ns {
     return 1.0
   }
-  let span = b_ns.to_double() - a_ns.to_double()
-  if span <= 0.0 {
-    return 1.0
+  let p = match (checked_add_i64(b_ns, -a_ns), checked_add_i64(t_ns, -a_ns)) {
+    (Ok(span_i), Ok(num_i)) if span_i > 0L => num_i.to_double() / span_i.to_double()
+    _ => {
+      let span = b_ns.to_double() - a_ns.to_double()
+      if span <= 0.0 { 1.0 } else { (t_ns.to_double() - a_ns.to_double()) / span }
+    }
   }
-  let p = (t_ns.to_double() - a_ns.to_double()) / span
   if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
 }

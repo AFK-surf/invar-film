@@ -579,7 +579,8 @@ fn render_at_with_tester(
     spec.holds,
   )
   if !use_blur {
-    settle_tester_frame(t, spec, t_ns, time_sig)
+    let eff_t_ns = canonical_hold_time_ns(t_ns, spec.holds, spec.cuts)
+    settle_tester_frame(t, spec, eff_t_ns, time_sig)
     let frame = capture_scene_rgba(t, spec, pw, ph, cfg)?
     return Ok((frame, shutter_samples > 1))
   }
@@ -739,7 +740,7 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
   }
 
   let is_chunk = !opts.chunk_spec.is_empty()
-  let speed_is_one = (opts.speed - 1.0).abs() <= 1.0e-6
+  let speed_is_one = opts.speed == 1.0
 
   // Validate audio options before opening GPU tester.
   if !opts.audio_out_wav.is_empty() && spec.audio.is_none() {
@@ -756,12 +757,26 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
       return Err("--speed != 1.0 requires --no-audio (refusing to mux original-speed audio with retimed video)")
     }
   }
-  if !opts.audio_out_wav.is_empty() {
-    let wav_norm = film_encode::normalize_path_for_compare(w, opts.audio_out_wav)
-    if wav_norm == film_encode::normalize_path_for_compare(w, opts.out_path) {
-      return Err("--audio-wav refuses to share the same path as --out")
+  // Pre-check canonical output collisions (including every still file in multi-frame export).
+  let planned_outputs : Array[String] = []
+  if target_frames.length() > 0 && !opts.strip_mode {
+    let img_profile = if opts.profile.is_image() { opts.profile } else { film_encode::EncodeProfile::Png }
+    for f in target_frames {
+      let safe_f = if f < 0 { 0 } else if f >= out_total { out_total - 1 } else { f }
+      let out_file = if target_frames.length() == 1 && !opts.beats_mode {
+        opts.out_path
+      } else {
+        strip_ext(opts.out_path) + "_f" + safe_f.to_string() + "." + img_profile.default_ext()
+      }
+      planned_outputs.push(out_file)
     }
+  } else {
+    planned_outputs.push(opts.out_path)
   }
+  if !opts.audio_out_wav.is_empty() {
+    planned_outputs.push(opts.audio_out_wav)
+  }
+  film_encode::check_no_path_collisions(w, [], planned_outputs)?
 
   let time_sig = signals::signal(0L)
   let t = open_film_tester(spec, opts.params, time_sig)?
@@ -886,7 +901,10 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
     match spec.audio {
       Some(gen) => {
         let raw_buf = gen(opts.params)
-        let mr = film_audio::master_loudness(raw_buf, target_lufs=-16.0, ceiling_dbtp=-1.5)
+        let mr = match film_audio::try_master_loudness(raw_buf, target_lufs=-16.0, ceiling_dbtp=-1.5) {
+          Ok(r) => r
+          Err(e) => { t.dispose(keep_glyph_atlas=true); return Err("audio mastering failed: " + e) }
+        }
         audio_lufs = mr.output_lufs
         audio_tp = mr.true_peak_dbtp
         if need_wav_export {
@@ -925,8 +943,8 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
     Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
   }
 
-  let mut prev_hold_idx = -1
-  let mut prev_t_ns = 0L
+  let mut prev_canonical_t_ns = -1L
+  let mut prev_in_hold = false
   let mut has_prev = false
   let mut prev_frame = Bytes::new(0)
   let mut deduped = 0
@@ -935,11 +953,14 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
 
   for f in start_f..<end_f {
     let t_ns = sample_time_for_output_frame_ns(f, spec.fps_num, spec.fps_den, opts.speed)
-    let (skip_gpu, cur_hold_idx) = if has_prev {
-      can_skip_hold_render(prev_hold_idx, prev_t_ns, t_ns, spec.holds, spec.cuts)
-    } else {
-      (false, hold_window_index_at(t_ns, spec.holds))
-    }
+    let in_hold = hold_window_index_at(t_ns, spec.holds) >= 0
+    let canon_t_ns = canonical_hold_time_ns(t_ns, spec.holds, spec.cuts)
+    let skip_gpu =
+      has_prev &&
+      prev_in_hold &&
+      in_hold &&
+      canon_t_ns == prev_canonical_t_ns &&
+      !should_blur_frame(t_ns, source_period_ns, opts.shutter_samples, spec.duration_ns, spec.cuts, spec.holds)
     let out_rgba = if skip_gpu {
       deduped = deduped + 1
       if opts.shutter_samples > 1 {
@@ -953,8 +974,8 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
       }
       if skipped { skips = skips + 1 }
       prev_frame = rgba
-      prev_hold_idx = cur_hold_idx
-      prev_t_ns = t_ns
+      prev_canonical_t_ns = canon_t_ns
+      prev_in_hold = in_hold
       has_prev = true
       rgba
     }
@@ -1030,44 +1051,26 @@ fn first_drive_failure_line(logs : Array[String]) -> String {
   ""
 }
 
-fn alloc_sibling_temp_path(w : World, out_path : String) -> Result[String, String] {
-  let pid = os::pid(w)
-  let tok = match rand::random_hex(w, 8) {
-    Ok(h) => h
-    Err(_) => "tmp"
+fn parent_dir_of(path : String) -> String {
+  let mut last_slash = -1
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 47 {
+      last_slash = i
+    }
   }
-  Ok(out_path + ".invar-film-tmp-" + pid.to_string() + "-" + tok)
+  if last_slash < 0 {
+    "."
+  } else if last_slash == 0 {
+    "/"
+  } else {
+    path.slice(0, last_slash)
+  }
 }
 
-/// Render a stateful interactive app purely via `ui::Tester::tree` + `ui::Tester::film`
-/// + `capture_raw_rgba` + `film_encode::VideoWriter` (zero system `ffmpeg` / `libx264`).
-/// Calls `t.set_frame_period(1000.0 / fps)`, captures frame 0 before the first drive step,
-/// writes to an exclusive sibling temp file, and atomically renames to `out_path` only on success.
-pub fn run_app_film(
-  w : World,
-  app : AppSpec,
-  script : String,
-  out_path : String,
-  fps : Int = 60,
-  max_frames : Int = 1800,
-  profile : film_encode::EncodeProfile = film_encode::EncodeProfile::High,
-  prepare : String = "",
-) -> Result[RenderReport, String] {
-  if fps <= 0 {
-    return Err("fps must be positive")
-  }
-  if max_frames <= 0 {
-    return Err("max_frames must be positive")
-  }
-  let pw = checked_pixel_dim(app.width, app.scale, "width")?
-  let ph = checked_pixel_dim(app.height, app.scale, "height")?
-  let _ = checked_rgba_len(pw, ph)?
+fn open_app_tester(app : AppSpec, fps : Int) -> Result[ui::Tester, String] {
   if !host::init_offscreen(app.width, app.height, app.scale) {
     return Err("failed to initialize GPU offscreen backend")
   }
-  ensure_parent_dir(w, out_path)?
-  let tmp_path = alloc_sibling_temp_path(w, out_path)?
-
   let font_err : signals::Ref[Option[String]] = signals::ref_new(None)
   let run_begun = fn() {
     patch_native_host_for_offscreen(hostapi::host())
@@ -1141,12 +1144,50 @@ pub fn run_app_film(
   if app.font_scale > 0.0 && (app.font_scale - 1.0).abs() > 1.0e-6 {
     t.set_font_scale(app.font_scale)
   }
+  Ok(t)
+}
+
+/// Render a stateful interactive app purely via `ui::Tester::tree` + `ui::Tester::film`
+/// + `capture_raw_rgba` + `film_encode::VideoWriter` (zero system `ffmpeg` / `libx264`).
+/// Calls `t.set_frame_period(1000.0 / fps)`, captures frame 0 before the first drive step,
+/// writes inside an exclusive sibling temp directory, and atomically renames to `out_path` only on success.
+pub fn run_app_film(
+  w : World,
+  app : AppSpec,
+  script : String,
+  out_path : String,
+  fps : Int = 60,
+  max_frames : Int = 1800,
+  profile : film_encode::EncodeProfile = film_encode::EncodeProfile::High,
+  prepare : String = "",
+) -> Result[RenderReport, String] {
+  if fps <= 0 {
+    return Err("fps must be positive")
+  }
+  if max_frames <= 0 {
+    return Err("max_frames must be positive")
+  }
+  let pw = checked_pixel_dim(app.width, app.scale, "width")?
+  let ph = checked_pixel_dim(app.height, app.scale, "height")?
+  let _ = checked_rgba_len(pw, ph)?
+  ensure_parent_dir(w, out_path)?
+  let tmp_dir = film_encode::make_temp_dir_in(w, parent_dir_of(out_path), "app")?
+  let tmp_path = tmp_dir + "/video." + profile.default_ext()
+
+  let t = match open_app_tester(app, fps) {
+    Ok(v) => v
+    Err(e) => {
+      let _ = fs::remove_dir(w, tmp_dir)
+      return Err(e)
+    }
+  }
   if !prepare.is_empty() {
     let setup = t.drive(prepare, max=max_frames)
     if !drive_logs_passed(setup) {
       let detail = first_drive_failure_line(setup)
       let _ = t.film_frame("", 0)
       t.dispose(keep_glyph_atlas=true)
+      let _ = fs::remove_dir(w, tmp_dir)
       return Err("app film prepare script failed for " + app.id + (if detail.is_empty() { "" } else { ": " + detail }))
     }
   }
@@ -1155,6 +1196,7 @@ pub fn run_app_film(
     Ok(v) => v
     Err(e) => {
       let _ = fs::remove_file(w, tmp_path)
+      let _ = fs::remove_dir(w, tmp_dir)
       t.dispose(keep_glyph_atlas=true)
       return Err(e)
     }
@@ -1214,8 +1256,9 @@ pub fn run_app_film(
   if !ok {
     wr.close()
     t.dispose(keep_glyph_atlas=true)
-    // Only remove our exclusive temp file; never delete an existing `out_path`.
+    // Only remove our exclusive temp file & directory; never delete an existing `out_path`.
     let _ = fs::remove_file(w, tmp_path)
+    let _ = fs::remove_dir(w, tmp_dir)
     if !cap_err.v.is_empty() {
       return Err("app film capture failed for " + app.id + ": " + cap_err.v)
     }
@@ -1229,15 +1272,19 @@ pub fn run_app_film(
     Ok(()) => ()
     Err(e) => {
       let _ = fs::remove_file(w, tmp_path)
+      let _ = fs::remove_dir(w, tmp_dir)
       t.dispose(keep_glyph_atlas=true)
       return Err(e)
     }
   }
   t.dispose(keep_glyph_atlas=true)
   match fs::rename(w, tmp_path, out_path) {
-    Ok(()) => ()
+    Ok(()) => {
+      let _ = fs::remove_dir(w, tmp_dir)
+    }
     Err(_) => {
       let _ = fs::remove_file(w, tmp_path)
+      let _ = fs::remove_dir(w, tmp_dir)
       return Err("failed to rename temp video to " + out_path)
     }
   }
@@ -1256,7 +1303,9 @@ pub fn run_app_film(
   })
 }
 
-/// Capture selected frames of a stateful `AppSpec` as PNG/WebP stills.
+/// Capture selected frames of a stateful `AppSpec` as PNG/WebP stills by advancing
+/// a SINGLE `t.film(...)` timeline so frame ordering (`--at f6,f0` vs `--at f0,f6`)
+/// never replays prefixes on mutated app state and matches `run_app_film` byte-for-byte.
 pub fn run_app_stills(
   w : World,
   app : AppSpec,
@@ -1278,54 +1327,29 @@ pub fn run_app_stills(
   let pw = checked_pixel_dim(app.width, app.scale, "width")?
   let ph = checked_pixel_dim(app.height, app.scale, "height")?
   let _ = checked_rgba_len(pw, ph)?
-  if !host::init_offscreen(app.width, app.height, app.scale) {
-    return Err("failed to initialize GPU offscreen backend")
-  }
-  let font_err : signals::Ref[Option[String]] = signals::ref_new(None)
-  let run_begun = fn() {
-    patch_native_host_for_offscreen(hostapi::host())
-    ui_svg::enable()
-    match app.install_fonts {
-      Some(f) => match f() { Ok(()) => (), Err(e) => { font_err.v = Some(e) } }
-      None => ()
+
+  let req_frames : Array[Int] = []
+  let planned_outputs : Array[String] = []
+  let mut max_req = 0
+  for f in frames {
+    let sf = if f < 0 { 0 } else { f }
+    req_frames.push(sf)
+    if sf > max_req {
+      max_req = sf
     }
-    if font_err.v.is_none() {
-      match check_required_glyphs(app.required_glyphs) {
-        Ok(()) => ()
-        Err(e) => { font_err.v = Some(e) }
-      }
+    let out_file = if frames.length() == 1 {
+      out_path
+    } else {
+      strip_ext(out_path) + "_f" + sf.to_string() + "." + img_profile.default_ext()
     }
+    planned_outputs.push(out_file)
   }
-  let t = ui::Tester::tree(
-    app.build,
-    w=app.width,
-    h=app.height,
-    scale=app.scale,
-    dark=app.dark,
-    nav_able=app.nav_able,
-    window_inset=false,
-    window_corner=0.0,
-    corners_held=false,
-    unnamed_press_held=false,
-    unseen_press_held=false,
-    effect_in_view_held=false,
-    untracked_read_held=false,
-    fanout_limit=0,
-    keep_glyph_atlas=true,
-    keep_app_fonts=true,
-    begun=run_begun,
-  )
-  match font_err.v {
-    Some(e) => { t.dispose(keep_glyph_atlas=true); return Err("font setup failed for " + app.id + ": " + e) }
-    None => ()
+  film_encode::check_no_path_collisions(w, [], planned_outputs)?
+  if max_req + 1 > max_frames {
+    return Err("requested frame " + max_req.to_string() + " exceeds max_frames=" + max_frames.to_string())
   }
-  t.check_looks(false)
-  t.corners_look(false)
-  t.set_rows_on_pixels(true)
-  t.set_frame_period(1000.0 / fps.to_double())
-  if app.font_scale > 0.0 && (app.font_scale - 1.0).abs() > 1.0e-6 {
-    t.set_font_scale(app.font_scale)
-  }
+
+  let t = open_app_tester(app, fps)?
   if !prepare.is_empty() {
     let setup = t.drive(prepare, max=max_frames)
     if !drive_logs_passed(setup) {
@@ -1335,37 +1359,109 @@ pub fn run_app_stills(
     }
   }
   let cfg = capture_config(clear_r=app.clear_r, clear_g=app.clear_g, clear_b=app.clear_b, transparent=false)
-  let written : Array[String] = []
-  for f in frames {
-    let safe_f = if f < 0 { 0 } else { f }
-    let (ok_f, _logs) = t.film_frame(script, safe_f, max=max_frames)
-    if !ok_f {
+  let captured_idx : Array[Int] = []
+  let captured_buf : Array[Bytes] = []
+  let last_rgba = signals::ref_new(Bytes::new(0))
+  let has_drawn = signals::ref_new(false)
+  let cap_err = signals::ref_new("")
+
+  let want_frame = fn(k : Int) -> Bool {
+    for rf in req_frames {
+      if rf == k {
+        return true
+      }
+    }
+    false
+  }
+  let has_captured = fn(k : Int) -> Bool {
+    for idx in captured_idx {
+      if idx == k {
+        return true
+      }
+    }
+    false
+  }
+
+  let draw_frame = fn(tt : ui::Tester) -> Bool {
+    match capture_raw_rgba(tt, app.width, app.height, app.scale, pw, ph, cfg) {
+      Ok(rgba) => {
+        last_rgba.v = rgba
+        has_drawn.v = true
+        true
+      }
+      Err(e) => {
+        cap_err.v = e
+        false
+      }
+    }
+  }
+  let put_frame = fn(k : Int) -> Bool {
+    if !has_drawn.v {
+      cap_err.v = "put called before first frame was drawn"
+      return false
+    }
+    if want_frame(k) && !has_captured(k) {
+      captured_idx.push(k)
+      captured_buf.push(last_rgba.v)
+    }
+    true
+  }
+
+  if script.is_empty() {
+    t.frame_at(0.0)
+    if !(draw_frame(t) && put_frame(0)) {
       t.dispose(keep_glyph_atlas=true)
-      return Err("failed to reach app frame " + safe_f.to_string())
+      return Err("app stills capture failed for " + app.id + ": " + cap_err.v)
     }
-    let rgba = match capture_raw_rgba(t, app.width, app.height, app.scale, pw, ph, cfg) {
-      Ok(b) => b
-      Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
+  } else {
+    let run = t.film(script, fps=fps.to_double(), max=max_req + 1, draw=draw_frame, put=put_frame)
+    let passed = match run.failure {
+      Some(_) => false
+      None => drive_logs_passed(run.logs)
     }
-    let out_file = if frames.length() == 1 {
-      out_path
-    } else {
-      strip_ext(out_path) + "_f" + safe_f.to_string() + "." + img_profile.default_ext()
+    // Note: stopping early at `max_req + 1` may fail `max` when script is longer than `max_req`;
+    // only fail if we did not capture all requested frames or if a real error occurred.
+    let mut missing = ""
+    for rf in req_frames {
+      if !has_captured(rf) {
+        missing = if missing.is_empty() { rf.to_string() } else { missing + ", " + rf.to_string() }
+      }
     }
-    match ensure_parent_dir(w, out_file) {
-      Ok(()) => ()
-      Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
+    if !cap_err.v.is_empty() {
+      let _ = t.film_frame("", 0)
+      t.dispose(keep_glyph_atlas=true)
+      return Err("app stills capture failed for " + app.id + ": " + cap_err.v)
     }
-    let encoded = match film_encode::encode_still_bytes(pw, ph, rgba, img_profile) {
-      Ok(b) => b
-      Err(e) => { t.dispose(keep_glyph_atlas=true); return Err(e) }
-    }
-    match fs::write_file(w, out_file, encoded) {
-      Ok(()) => written.push(out_file)
-      Err(_) => { t.dispose(keep_glyph_atlas=true); return Err("failed to write app still: " + out_file) }
+    if !missing.is_empty() {
+      let _ = t.film_frame("", 0)
+      t.dispose(keep_glyph_atlas=true)
+      let detail = first_drive_failure_line(run.logs)
+      return Err("failed to reach app frame(s) " + missing + (if !passed && !detail.is_empty() { ": " + detail } else { "" }))
     }
   }
   t.dispose(keep_glyph_atlas=true)
+
+  let written : Array[String] = []
+  for idx in 0..<req_frames.length() {
+    let sf = req_frames[idx]
+    let mut found_idx = -1
+    for j in 0..<captured_idx.length() {
+      if captured_idx[j] == sf {
+        found_idx = j
+        break
+      }
+    }
+    if found_idx < 0 {
+      return Err("missing captured RGBA for app frame " + sf.to_string())
+    }
+    let out_file = planned_outputs[idx]
+    ensure_parent_dir(w, out_file)?
+    let encoded = film_encode::encode_still_bytes(pw, ph, captured_buf[found_idx], img_profile)?
+    match fs::write_file(w, out_file, encoded) {
+      Ok(()) => written.push(out_file)
+      Err(_) => return Err("failed to write app still: " + out_file)
+    }
+  }
   Ok(RenderReport::{
     out_path: written[0],
     written_files: written,
