@@ -16,7 +16,7 @@ fn template_pion_toml(template : String) -> String {
     "film_host = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
     "film_stage = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_stage\" }\n" +
     "film_verify = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_verify\" }\n" +
-    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/view\" }\n" +
+    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"01604745d041e13651c76563a17e844abac3f202\", subdir = \"packages/view\" }\n" +
     "fs = { std = true }\n" +
     "\n" +
     "[native]\n" +
@@ -39,7 +39,7 @@ fn template_pion_toml(template : String) -> String {
     "film_host = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
     "film_stage = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_stage\" }\n" +
     "film_verify = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_verify\" }\n" +
-    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/view\" }\n" +
+    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"01604745d041e13651c76563a17e844abac3f202\", subdir = \"packages/view\" }\n" +
     "fs = { std = true }\n" +
     "\n" +
     "[native]\n" +
@@ -62,7 +62,7 @@ fn template_pion_toml(template : String) -> String {
     "film_host = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
     "film_stage = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_stage\" }\n" +
     "film_verify = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_verify\" }\n" +
-    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/view\" }\n" +
+    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"01604745d041e13651c76563a17e844abac3f202\", subdir = \"packages/view\" }\n" +
     "fs = { std = true }\n" +
     "\n" +
     "[native]\n" +
@@ -85,7 +85,7 @@ fn template_pion_toml(template : String) -> String {
     "film_host = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
     "film_stage = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_stage\" }\n" +
     "film_verify = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_verify\" }\n" +
-    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/view\" }\n" +
+    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"01604745d041e13651c76563a17e844abac3f202\", subdir = \"packages/view\" }\n" +
     "fs = { std = true }\n" +
     "\n" +
     "[native]\n" +
@@ -106,7 +106,7 @@ fn template_pion_toml(template : String) -> String {
     "film_audio = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_audio\" }\n" +
     "film_encode = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_encode\" }\n" +
     "film_host = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
-    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/view\" }\n" +
+    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"01604745d041e13651c76563a17e844abac3f202\", subdir = \"packages/view\" }\n" +
     "fs = { std = true }\n" +
     "\n" +
     "[native]\n" +
@@ -131,16 +131,16 @@ fn template_pion_toml(template : String) -> String {
     "film_verify = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_verify\" }\n" +
     "film_3d = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_3d\" }\n" +
     "threep = { workspace = true }\n" +
-    "hostapi = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/hostapi\" }\n" +
-    "paint = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/paint\" }\n" +
-    "ui_svg = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/ui_svg\" }\n" +
-    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/view\" }\n" +
+    "hostapi = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"01604745d041e13651c76563a17e844abac3f202\", subdir = \"packages/hostapi\" }\n" +
+    "paint = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"01604745d041e13651c76563a17e844abac3f202\", subdir = \"packages/paint\" }\n" +
+    "ui_svg = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"01604745d041e13651c76563a17e844abac3f202\", subdir = \"packages/ui_svg\" }\n" +
+    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"01604745d041e13651c76563a17e844abac3f202\", subdir = \"packages/view\" }\n" +
     "fs = { std = true }\n" +
     "\n" +
     "[workspace.dependencies]\n" +
     "chisel = { git = \"https://github.com/AFK-surf/pion-packages.git\", tag = \"chisel-v0.1.0\", subdir = \"packages/chisel\" }\n" +
-    "threep = { git = \"https://github.com/AFK-surf/pion-packages.git\", tag = \"threep-v0.1.0\", subdir = \"packages/threep\" }\n" +
-    "threep_gpu = { git = \"https://github.com/AFK-surf/pion-native.git\", tag = \"threep_gpu-v0.1.1\", subdir = \"packages/threep_gpu\" }\n" +
+    "threep = { git = \"https://github.com/AFK-surf/pion-packages.git\", tag = \"threep-v0.1.1\", subdir = \"packages/threep\" }\n" +
+    "threep_gpu = { git = \"https://github.com/AFK-surf/pion-native.git\", tag = \"threep_gpu-v0.1.3\", subdir = \"packages/threep_gpu\" }\n" +
     "\n" +
     "[native]\n" +
     "allow_deps = [\"film_host\", \"film_stage\", \"film_verify\", \"film_3d\", \"film\", \"halt\", \"host\", \"hostapi\", \"ffmpeg\", \"gpu\"]\n" +
