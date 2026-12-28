@@ -1,0 +1,599 @@
+// Pure-Pion reference enhancer worker implementing NDJSON v1 + SharedMap over stdio.
+// Serves both as a real cross-process test harness and a ~80-line protocol example.
+// Modes: passthrough, upscale2x, interp2x, temporal_ema, non_det, opaque_only, delay2.
+
+import "film_core"
+import "fs"
+import "json"
+import "os"
+import "rand"
+
+struct StdinLineReader {
+  buf : Array[Byte]
+  mut head : Int
+}
+
+fn StdinLineReader::new() -> StdinLineReader {
+  StdinLineReader::{ buf: [], head: 0 }
+}
+
+fn StdinLineReader::read_line(self : StdinLineReader, w : World) -> Result[Option[String], String] {
+  while true {
+    let n = self.buf.length()
+    let mut i = self.head
+    while i < n {
+      if (self.buf[i].to_int() & 0xFF) == 10 {
+        let mut end = i
+        if end > self.head && (self.buf[end - 1].to_int() & 0xFF) == 13 {
+          end = end - 1
+        }
+        let len = end - self.head
+        let out = Bytes::new(len)
+        for j in 0..<len {
+          out[j] = self.buf[self.head + j]
+        }
+        self.head = i + 1
+        if self.head >= self.buf.length() {
+          self.buf.clear()
+          self.head = 0
+        } else if self.head >= 4096 {
+          let kept : Array[Byte] = []
+          for k in self.head..<self.buf.length() { kept.push(self.buf[k]) }
+          self.buf.clear()
+          for b in kept { self.buf.push(b) }
+          self.head = 0
+        }
+        return Ok(Some(out.to_string()))
+      }
+      i = i + 1
+    }
+    match os::stdin_read(w, 65536) {
+      Ok(Some(chunk)) => {
+        for j in 0..<chunk.length() {
+          self.buf.push(chunk[j])
+        }
+      }
+      Ok(None) => {
+        if self.head < self.buf.length() {
+          let len = self.buf.length() - self.head
+          let out = Bytes::new(len)
+          for j in 0..<len { out[j] = self.buf[self.head + j] }
+          self.buf.clear()
+          self.head = 0
+          return Ok(Some(out.to_string()))
+        }
+        return Ok(None)
+      }
+      Err(e) => return Err("stdin read failed: " + e.to_string())
+    }
+  }
+  Ok(None)
+}
+
+fn write_stdout_line(w : World, line : String) -> Result[Unit, String] {
+  match os::stdout_write_str(w, line + "\n") {
+    Ok(()) => Ok(())
+    Err(e) => Err("stdout write failed: " + e.to_string())
+  }
+}
+
+fn clamp_byte(v : Int) -> Byte {
+  (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_byte()
+}
+
+fn bilinear_upscale_rgba(src : Bytes, sw : Int, sh : Int, dw : Int, dh : Int) -> Bytes {
+  let out = Bytes::new(dw * dh * 4)
+  for dy in 0..<dh {
+    let gy = if dh <= 1 || sh <= 1 {
+      0.0
+    } else {
+      (dy.to_double() + 0.5) * sh.to_double() / dh.to_double() - 0.5
+    }
+    let cy = if gy < 0.0 { 0.0 } else if gy > (sh - 1).to_double() { (sh - 1).to_double() } else { gy }
+    let y0 = cy.to_int()
+    let y1 = if y0 + 1 < sh { y0 + 1 } else { sh - 1 }
+    let fy = cy - y0.to_double()
+    let iy = 1.0 - fy
+    for dx in 0..<dw {
+      let gx = if dw <= 1 || sw <= 1 {
+        0.0
+      } else {
+        (dx.to_double() + 0.5) * sw.to_double() / dw.to_double() - 0.5
+      }
+      let cx = if gx < 0.0 { 0.0 } else if gx > (sw - 1).to_double() { (sw - 1).to_double() } else { gx }
+      let x0 = cx.to_int()
+      let x1 = if x0 + 1 < sw { x0 + 1 } else { sw - 1 }
+      let fx = cx - x0.to_double()
+      let ix = 1.0 - fx
+      let p00 = (y0 * sw + x0) * 4
+      let p10 = (y0 * sw + x1) * 4
+      let p01 = (y1 * sw + x0) * 4
+      let p11 = (y1 * sw + x1) * 4
+      let w00 = ix * iy
+      let w10 = fx * iy
+      let w01 = ix * fy
+      let w11 = fx * fy
+      let a00 = (src[p00 + 3].to_int() & 0xFF).to_double()
+      let a10 = (src[p10 + 3].to_int() & 0xFF).to_double()
+      let a01 = (src[p01 + 3].to_int() & 0xFF).to_double()
+      let a11 = (src[p11 + 3].to_int() & 0xFF).to_double()
+      let wa00 = w00 * a00
+      let wa10 = w10 * a10
+      let wa01 = w01 * a01
+      let wa11 = w11 * a11
+      let sum_a = wa00 + wa10 + wa01 + wa11
+      let dst = (dy * dw + dx) * 4
+      if sum_a <= 1.0e-9 {
+        out[dst] = b'\x00'
+        out[dst + 1] = b'\x00'
+        out[dst + 2] = b'\x00'
+        out[dst + 3] = b'\x00'
+      } else {
+        for c in 0..<3 {
+          let num = (src[p00 + c].to_int() & 0xFF).to_double() * wa00 +
+            (src[p10 + c].to_int() & 0xFF).to_double() * wa10 +
+            (src[p01 + c].to_int() & 0xFF).to_double() * wa01 +
+            (src[p11 + c].to_int() & 0xFF).to_double() * wa11
+          out[dst + c] = clamp_byte((num / sum_a + 0.5).to_int())
+        }
+        out[dst + 3] = clamp_byte((sum_a + 0.5).to_int())
+      }
+    }
+  }
+  out
+}
+
+fn lerp_rgba_mid(a : Bytes, b : Bytes) -> Bytes {
+  let n = a.length()
+  let out = Bytes::new(n)
+  let mut i = 0
+  while i + 3 < n {
+    let aa = a[i + 3].to_int() & 0xFF
+    let ba = b[i + 3].to_int() & 0xFF
+    let sum_a = aa + ba
+    if sum_a == 0 {
+      out[i] = b'\x00'
+      out[i + 1] = b'\x00'
+      out[i + 2] = b'\x00'
+      out[i + 3] = b'\x00'
+    } else {
+      let half = sum_a / 2
+      for c in 0..<3 {
+        let av = a[i + c].to_int() & 0xFF
+        let bv = b[i + c].to_int() & 0xFF
+        out[i + c] = clamp_byte((av * aa + bv * ba + half) / sum_a)
+      }
+      out[i + 3] = clamp_byte((sum_a + 1) / 2)
+    }
+    i = i + 4
+  }
+  out
+}
+
+fn average_window_rgba(window : Array[Bytes], byte_len : Int) -> Bytes {
+  let count = window.length()
+  let out = Bytes::new(byte_len)
+  let half_cnt = count / 2
+  let mut i = 0
+  while i + 3 < byte_len {
+    let mut sum_a = 0
+    let mut sum_r = 0
+    let mut sum_g = 0
+    let mut sum_b = 0
+    for f in window {
+      let fa = f[i + 3].to_int() & 0xFF
+      sum_a = sum_a + fa
+      sum_r = sum_r + (f[i].to_int() & 0xFF) * fa
+      sum_g = sum_g + (f[i + 1].to_int() & 0xFF) * fa
+      sum_b = sum_b + (f[i + 2].to_int() & 0xFF) * fa
+    }
+    if sum_a == 0 {
+      out[i] = b'\x00'
+      out[i + 1] = b'\x00'
+      out[i + 2] = b'\x00'
+      out[i + 3] = b'\x00'
+    } else {
+      let half_a = sum_a / 2
+      out[i] = clamp_byte((sum_r + half_a) / sum_a)
+      out[i + 1] = clamp_byte((sum_g + half_a) / sum_a)
+      out[i + 2] = clamp_byte((sum_b + half_a) / sum_a)
+      out[i + 3] = clamp_byte((sum_a + half_cnt) / count)
+    }
+    i = i + 4
+  }
+  out
+}
+
+fn perturb_non_det(src : Bytes, seed : Int64) -> Bytes {
+  let out = Bytes::new(src.length())
+  src.blit_to(out, 0, 0, src.length())
+  let px_count = src.length() / 4
+  if px_count <= 0 {
+    return out
+  }
+  // Flip at most 1 LSB on a bounded subset of pixels seeded by process entropy.
+  // Keeps PSNR > 60 dB and SSIM > 0.9999; tiny inputs may collide by chance, so
+  // protocol checks rely on `caps.deterministic` rather than assuming every pair differs.
+  let flips = if px_count < 64 { px_count } else { 64 }
+  let base = if seed < 0L { -seed } else { seed }
+  for k in 0..<flips {
+    let idx = ((base + k.to_int64() * 7919L) % px_count.to_int64()).to_int()
+    let off = idx * 4
+    let ch = ((base + k.to_int64()) % 3L).to_int()
+    let v = out[off + ch].to_int() & 0xFF
+    out[off + ch] = (if v >= 255 { 254 } else { v + 1 }).to_byte()
+  }
+  out
+}
+
+fn describe_json_for_mode(mode : String) -> Result[String, String] {
+  if mode == "passthrough" {
+    Ok("{\"ok\":true,\"protocol\":1,\"name\":\"ref-passthrough\",\"kinds\":[\"passthrough\"],\"scale\":1.0,\"fps_mult\":1,\"warmup\":0,\"lookahead\":0,\"pixel_format\":\"rgba8\",\"aovs\":[\"color_rgba8\"],\"deterministic\":true,\"preserves_alpha\":true}")
+  } else if mode == "upscale2x" {
+    Ok("{\"ok\":true,\"protocol\":1,\"name\":\"ref-upscale2x\",\"kinds\":[\"upscale\"],\"scale\":2.0,\"fps_mult\":1,\"warmup\":0,\"lookahead\":0,\"pixel_format\":\"rgba8\",\"aovs\":[\"color_rgba8\"],\"deterministic\":true,\"preserves_alpha\":true}")
+  } else if mode == "interp2x" {
+    Ok("{\"ok\":true,\"protocol\":1,\"name\":\"ref-interp2x\",\"kinds\":[\"frame_gen\"],\"scale\":1.0,\"fps_mult\":2,\"warmup\":0,\"lookahead\":1,\"pixel_format\":\"rgba8\",\"aovs\":[\"color_rgba8\"],\"deterministic\":true,\"preserves_alpha\":true}")
+  } else if mode == "temporal_ema" {
+    Ok("{\"ok\":true,\"protocol\":1,\"name\":\"ref-temporal-ema\",\"kinds\":[\"denoise\"],\"scale\":1.0,\"fps_mult\":1,\"warmup\":4,\"lookahead\":0,\"pixel_format\":\"rgba8\",\"aovs\":[\"color_rgba8\"],\"deterministic\":true,\"preserves_alpha\":true}")
+  } else if mode == "non_det" {
+    Ok("{\"ok\":true,\"protocol\":1,\"name\":\"ref-non-det\",\"kinds\":[\"denoise\"],\"scale\":1.0,\"fps_mult\":1,\"warmup\":0,\"lookahead\":0,\"pixel_format\":\"rgba8\",\"aovs\":[\"color_rgba8\"],\"deterministic\":false,\"preserves_alpha\":true}")
+  } else if mode == "opaque_only" {
+    Ok("{\"ok\":true,\"protocol\":1,\"name\":\"ref-opaque-only\",\"kinds\":[\"passthrough\"],\"scale\":1.0,\"fps_mult\":1,\"warmup\":0,\"lookahead\":0,\"pixel_format\":\"rgba8\",\"aovs\":[\"color_rgba8\"],\"deterministic\":true,\"preserves_alpha\":false}")
+  } else if mode == "delay2" {
+    Ok("{\"ok\":true,\"protocol\":1,\"name\":\"ref-delay2\",\"kinds\":[\"denoise\"],\"scale\":1.0,\"fps_mult\":1,\"warmup\":0,\"lookahead\":2,\"pixel_format\":\"rgba8\",\"aovs\":[\"color_rgba8\"],\"deterministic\":true,\"preserves_alpha\":true}")
+  } else {
+    Err("unknown reference worker mode '" + mode + "' (expected passthrough|upscale2x|interp2x|temporal_ema|non_det|opaque_only|delay2)")
+  }
+}
+
+fn j_int_arr(fs : Array[json::JsonField], key : String, ctx : String) -> Result[Array[Int], String] {
+  match json_field_get(fs, key) {
+    Some(JArr(items)) => {
+      let out : Array[Int] = []
+      for item in items {
+        match item {
+          JInt(i) if i >= -2147483648L && i <= 2147483647L => out.push(i.to_int())
+          _ => return Err(ctx + ": '" + key + "' must be an array of integers")
+        }
+      }
+      Ok(out)
+    }
+    _ => Err(ctx + ": missing integer array '" + key + "'")
+  }
+}
+
+fn format_emitted_item(slot : Int, frame_index : Int, time_ns : Int64) -> String {
+  "{\"shm\":" + slot.to_string() + ",\"frame\":" + frame_index.to_string() + ",\"time_ns\":" + time_ns.to_string() + "}"
+}
+
+/// Run the pure-Pion reference NDJSON v1 + SharedMap worker over stdin/stdout.
+pub fn run_reference_worker_stdio(w : World, mode : String) -> Int {
+  let desc = match describe_json_for_mode(mode) {
+    Ok(d) => d
+    Err(e) => {
+      let _ = os::stderr_write_str(w, "error: " + e + "\n")
+      return 1
+    }
+  }
+  let rand_seed = match rand::random_u64(w) {
+    Ok(u) => (u.to_int64() ^ (os::pid(w).to_int64() << 16))
+    Err(_) => os::pid(w).to_int64()
+  }
+  let reader = StdinLineReader::new()
+  let mut shm_file : Option[fs::File] = None
+  let mut shm_map : Option[fs::SharedMap] = None
+  let mut in_slot_bytes = 0
+  let mut in_offset = 0
+  let mut out_slot_bytes = 0
+  let mut out_offset = 0
+  let mut render_w = 0
+  let mut render_h = 0
+  let mut out_w = 0
+  let mut out_h = 0
+  let mut fps_num = 30
+  let mut fps_den = 1
+  let mut speed = 1.0
+  let mut step_period_val = 0L
+
+  // Mode state
+  let mut has_prev = false
+  let mut prev_frame_idx = 0
+  let mut prev_time_ns = 0L
+  let mut prev_rgba = Bytes::new(0)
+  let mut last_dt_ns = 0L
+  let history : Array[Bytes] = []
+  let delay_q : Array[(Int, Int64, Bytes)] = []
+
+  let cleanup = fn() {
+    match shm_map {
+      Some(m) => { let _ = fs::unmap(w, m); shm_map = None }
+      None => ()
+    }
+    match shm_file {
+      Some(f) => { let _ = fs::close(w, f); shm_file = None }
+      None => ()
+    }
+  }
+
+  let fail_reply = fn(msg : String) {
+    let _ = write_stdout_line(w, "{\"ok\":false,\"error\":" + json_esc_str(msg) + "}")
+  }
+
+  while true {
+    let line = match reader.read_line(w) {
+      Ok(Some(l)) => l
+      Ok(None) => break
+      Err(e) => {
+        let _ = os::stderr_write_str(w, "worker error: " + e + "\n")
+        cleanup()
+        return 1
+      }
+    }
+    if line.trim().is_empty() {
+      continue
+    }
+    let fs = match json_req_obj(line, "worker") {
+      Ok(f) => f
+      Err(e) => { fail_reply(e); continue }
+    }
+    let op = match json_req_str(fs, "op", "worker") {
+      Ok(s) => s
+      Err(e) => { fail_reply(e); continue }
+    }
+    if op == "describe" {
+      let _ = write_stdout_line(w, desc)
+    } else if op == "init" {
+      cleanup()
+      let shm_path = match json_req_str(fs, "shm_path", "init") {
+        Ok(s) => s
+        Err(e) => { fail_reply(e); continue }
+      }
+      let total_bytes = match json_req_i64(fs, "total_bytes", "init") {
+        Ok(v) if v > 0L && v <= max_shm_bytes => v.to_int()
+        _ => { fail_reply("init: invalid total_bytes"); continue }
+      }
+      in_slot_bytes = match json_req_int(fs, "in_slot_bytes", "init") {
+        Ok(v) if v > 0 => v
+        _ => { fail_reply("init: invalid in_slot_bytes"); continue }
+      }
+      in_offset = match json_req_int(fs, "in_offset", "init") {
+        Ok(v) if v >= 0 => v
+        _ => { fail_reply("init: invalid in_offset"); continue }
+      }
+      out_slot_bytes = match json_req_int(fs, "out_slot_bytes", "init") {
+        Ok(v) if v > 0 => v
+        _ => { fail_reply("init: invalid out_slot_bytes"); continue }
+      }
+      out_offset = match json_req_int(fs, "out_offset", "init") {
+        Ok(v) if v >= 0 => v
+        _ => { fail_reply("init: invalid out_offset"); continue }
+      }
+      let rwh = match j_int_arr(fs, "render_wh", "init") {
+        Ok(a) if a.length() == 2 && a[0] > 0 && a[1] > 0 => a
+        _ => { fail_reply("init: invalid render_wh"); continue }
+      }
+      let owh = match j_int_arr(fs, "out_wh", "init") {
+        Ok(a) if a.length() == 2 && a[0] > 0 && a[1] > 0 => a
+        _ => { fail_reply("init: invalid out_wh"); continue }
+      }
+      render_w = rwh[0]; render_h = rwh[1]
+      out_w = owh[0]; out_h = owh[1]
+      fps_num = match json_field_get(fs, "fps_num") {
+        Some(JInt(i)) if i > 0L => i.to_int()
+        _ => 30
+      }
+      fps_den = match json_field_get(fs, "fps_den") {
+        Some(JInt(i)) if i > 0L => i.to_int()
+        _ => 1
+      }
+      speed = match json_field_get(fs, "speed") {
+        Some(JInt(i)) if i > 0L => i.to_double()
+        Some(JFloat(d)) if film_core::is_finite(d) && d > 0.0 => d
+        _ => 1.0
+      }
+      step_period_val = match json_field_get(fs, "step_period_ns") {
+        Some(JInt(i)) if i > 0L => i
+        _ => match step_period_ns(fps_num, fps_den, speed) {
+          Ok(v) => v
+          Err(_) => film_core::frame_time_ns(1, fps_num, fps_den)
+        }
+      }
+      let opts = fs::OpenOptions::{ ..fs::open_options(), read: true, write: true, nofollow: true }
+      let f = match fs::open(w, shm_path, opts) {
+        Ok(file) => file
+        Err(e) => { fail_reply("init: open shm failed: " + e.to_string()); continue }
+      }
+      let m = match fs::map_shared(w, f, 0L, total_bytes) {
+        Ok(mp) => mp
+        Err(e) => { let _ = fs::close(w, f); fail_reply("init: map_shared failed: " + e.to_string()); continue }
+      }
+      shm_file = Some(f)
+      shm_map = Some(m)
+      has_prev = false
+      prev_rgba = Bytes::new(0)
+      last_dt_ns = step_period_val
+      history.clear()
+      delay_q.clear()
+      let _ = write_stdout_line(w, "{\"ok\":true}")
+    } else if op == "process" {
+      let m = match shm_map {
+        Some(mp) => mp
+        None => { fail_reply("process: worker not initialized"); continue }
+      }
+      let shm_in = match json_req_int(fs, "shm_in", "process") {
+        Ok(v) => v
+        Err(e) => { fail_reply(e); continue }
+      }
+      let shm_out = match j_int_arr(fs, "shm_out", "process") {
+        Ok(a) if a.length() >= 1 => a
+        _ => { fail_reply("process: invalid shm_out"); continue }
+      }
+      let frame_idx = match json_req_int(fs, "frame", "process") {
+        Ok(v) => v
+        Err(e) => { fail_reply(e); continue }
+      }
+      let time_ns = match json_req_i64(fs, "time_ns", "process") {
+        Ok(v) => v
+        Err(e) => { fail_reply(e); continue }
+      }
+      let dt_ns = match json_field_get(fs, "dt_ns") {
+        Some(JInt(v)) => v
+        _ => 0L
+      }
+      let reset = match json_opt_bool(fs, "reset") {
+        Some(b) => b
+        None => false
+      }
+      let in_len = render_w * render_h * 4
+      let out_len = out_w * out_h * 4
+      let src = Bytes::new(in_len)
+      fs::memory_barrier()
+      fs::map_read(w, m, in_offset + shm_in * in_slot_bytes, src, 0, in_len)
+
+      if mode == "passthrough" || mode == "opaque_only" {
+        fs::map_write(w, m, out_offset + shm_out[0] * out_slot_bytes, src, 0, out_len)
+        fs::memory_barrier()
+        let _ = write_stdout_line(w, "{\"ok\":true,\"emitted\":[" + format_emitted_item(shm_out[0], frame_idx, time_ns) + "],\"ms\":0.1}")
+      } else if mode == "upscale2x" {
+        let up = bilinear_upscale_rgba(src, render_w, render_h, out_w, out_h)
+        fs::map_write(w, m, out_offset + shm_out[0] * out_slot_bytes, up, 0, out_len)
+        fs::memory_barrier()
+        let _ = write_stdout_line(w, "{\"ok\":true,\"emitted\":[" + format_emitted_item(shm_out[0], frame_idx, time_ns) + "],\"ms\":0.2}")
+      } else if mode == "temporal_ema" {
+        if reset {
+          history.clear()
+        }
+        history.push(src)
+        while history.length() > 4 {
+          let kept : Array[Bytes] = []
+          for k in 1..<history.length() { kept.push(history[k]) }
+          history.clear()
+          for item in kept { history.push(item) }
+        }
+        let avg = average_window_rgba(history, out_len)
+        fs::map_write(w, m, out_offset + shm_out[0] * out_slot_bytes, avg, 0, out_len)
+        fs::memory_barrier()
+        let _ = write_stdout_line(w, "{\"ok\":true,\"emitted\":[" + format_emitted_item(shm_out[0], frame_idx, time_ns) + "],\"ms\":0.2}")
+      } else if mode == "non_det" {
+        let perturbed = perturb_non_det(src, rand_seed + frame_idx.to_int64() * 31L)
+        fs::map_write(w, m, out_offset + shm_out[0] * out_slot_bytes, perturbed, 0, out_len)
+        fs::memory_barrier()
+        let _ = write_stdout_line(w, "{\"ok\":true,\"emitted\":[" + format_emitted_item(shm_out[0], frame_idx, time_ns) + "],\"ms\":0.1}")
+      } else if mode == "delay2" {
+        if reset && delay_q.length() > 0 {
+          fail_reply("delay2: flush buffered frames before reset")
+          continue
+        }
+        delay_q.push((frame_idx, time_ns, src))
+        if delay_q.length() > 2 {
+          let (ef_idx, ef_t, ef_px) = delay_q[0]
+          let rest : Array[(Int, Int64, Bytes)] = []
+          for k in 1..<delay_q.length() { rest.push(delay_q[k]) }
+          delay_q.clear()
+          for item in rest { delay_q.push(item) }
+          fs::map_write(w, m, out_offset + shm_out[0] * out_slot_bytes, ef_px, 0, out_len)
+          fs::memory_barrier()
+          let _ = write_stdout_line(w, "{\"ok\":true,\"emitted\":[" + format_emitted_item(shm_out[0], ef_idx, ef_t) + "],\"ms\":0.1}")
+        } else {
+          let _ = write_stdout_line(w, "{\"ok\":true,\"emitted\":[],\"ms\":0.1}")
+        }
+      } else if mode == "interp2x" {
+        if shm_out.length() < 2 {
+          fail_reply("interp2x requires at least 2 shm_out slots")
+          continue
+        }
+        if !has_prev {
+          has_prev = true
+          prev_frame_idx = frame_idx
+          prev_time_ns = time_ns
+          prev_rgba = src
+          if dt_ns > 0L { last_dt_ns = dt_ns }
+          let _ = write_stdout_line(w, "{\"ok\":true,\"emitted\":[],\"ms\":0.1}")
+        } else if reset {
+          let mid_t = match subframe_time_ns(prev_frame_idx, 1, fps_num, fps_den, 2, speed) {
+            Ok(t) if t > prev_time_ns => t
+            _ => prev_time_ns + last_dt_ns / 2L
+          }
+          fs::map_write(w, m, out_offset + shm_out[0] * out_slot_bytes, prev_rgba, 0, out_len)
+          fs::map_write(w, m, out_offset + shm_out[1] * out_slot_bytes, prev_rgba, 0, out_len)
+          fs::memory_barrier()
+          let emitted = format_emitted_item(shm_out[0], prev_frame_idx, prev_time_ns) + "," +
+            format_emitted_item(shm_out[1], prev_frame_idx, mid_t)
+          prev_frame_idx = frame_idx
+          prev_time_ns = time_ns
+          prev_rgba = src
+          if dt_ns > 0L { last_dt_ns = dt_ns }
+          let _ = write_stdout_line(w, "{\"ok\":true,\"emitted\":[" + emitted + "],\"ms\":0.1}")
+        } else {
+          let mid = lerp_rgba_mid(prev_rgba, src)
+          let mid_t = match subframe_time_ns(prev_frame_idx, 1, fps_num, fps_den, 2, speed) {
+            Ok(t) if t > prev_time_ns && t < time_ns => t
+            _ => prev_time_ns + (time_ns - prev_time_ns) / 2L
+          }
+          fs::map_write(w, m, out_offset + shm_out[0] * out_slot_bytes, prev_rgba, 0, out_len)
+          fs::map_write(w, m, out_offset + shm_out[1] * out_slot_bytes, mid, 0, out_len)
+          fs::memory_barrier()
+          let emitted = format_emitted_item(shm_out[0], prev_frame_idx, prev_time_ns) + "," +
+            format_emitted_item(shm_out[1], prev_frame_idx, mid_t)
+          prev_frame_idx = frame_idx
+          prev_time_ns = time_ns
+          prev_rgba = src
+          if dt_ns > 0L { last_dt_ns = dt_ns }
+          let _ = write_stdout_line(w, "{\"ok\":true,\"emitted\":[" + emitted + "],\"ms\":0.2}")
+        }
+      }
+    } else if op == "flush" {
+      let m = match shm_map {
+        Some(mp) => mp
+        None => { fail_reply("flush: worker not initialized"); continue }
+      }
+      let shm_out = match j_int_arr(fs, "shm_out", "flush") {
+        Ok(a) => a
+        Err(e) => { fail_reply(e); continue }
+      }
+      if mode == "delay2" && delay_q.length() > 0 {
+        if shm_out.length() < 1 {
+          fail_reply("flush: delay2 requires 1 shm_out slot")
+          continue
+        }
+        let out_len = out_w * out_h * 4
+        let (ef_idx, ef_t, ef_px) = delay_q[0]
+        let rest : Array[(Int, Int64, Bytes)] = []
+        for k in 1..<delay_q.length() { rest.push(delay_q[k]) }
+        delay_q.clear()
+        for item in rest { delay_q.push(item) }
+        fs::map_write(w, m, out_offset + shm_out[0] * out_slot_bytes, ef_px, 0, out_len)
+        fs::memory_barrier()
+        let _ = write_stdout_line(w, "{\"ok\":true,\"emitted\":[" + format_emitted_item(shm_out[0], ef_idx, ef_t) + "],\"ms\":0.1}")
+      } else if mode == "interp2x" && has_prev {
+        if shm_out.length() < 2 {
+          fail_reply("flush: interp2x requires 2 shm_out slots")
+          continue
+        }
+        let out_len = out_w * out_h * 4
+        let mid_t = match subframe_time_ns(prev_frame_idx, 1, fps_num, fps_den, 2, speed) {
+          Ok(t) if t > prev_time_ns => t
+          _ => prev_time_ns + last_dt_ns / 2L
+        }
+        fs::map_write(w, m, out_offset + shm_out[0] * out_slot_bytes, prev_rgba, 0, out_len)
+        fs::map_write(w, m, out_offset + shm_out[1] * out_slot_bytes, prev_rgba, 0, out_len)
+        fs::memory_barrier()
+        let emitted = format_emitted_item(shm_out[0], prev_frame_idx, prev_time_ns) + "," +
+          format_emitted_item(shm_out[1], prev_frame_idx, mid_t)
+        has_prev = false
+        prev_rgba = Bytes::new(0)
+        let _ = write_stdout_line(w, "{\"ok\":true,\"emitted\":[" + emitted + "],\"ms\":0.1}")
+      } else {
+        let _ = write_stdout_line(w, "{\"ok\":true,\"emitted\":[],\"ms\":0.0}")
+      }
+    } else if op == "shutdown" {
+      cleanup()
+      let _ = write_stdout_line(w, "{\"ok\":true}")
+      return 0
+    } else {
+      fail_reply("unknown op '" + op + "'")
+    }
+  }
+  cleanup()
+  0
+}

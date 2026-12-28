@@ -2,6 +2,7 @@
 
 import "film_core"
 import "film_encode"
+import "film_enhance"
 import "fs"
 import "signals"
 import "ui"
@@ -1523,5 +1524,238 @@ test "render_film passes identical effective_params (with transparent) to build 
   for v in seen_build { assert(!v, "opaque build must see is_transparent() == false") }
   assert(!seen_audio[0], "opaque audio must see is_transparent() == false")
   let _ = fs::remove_file(w, opq_mov)
+  let _ = fs::remove_dir(w, dir)
+}
+
+test "Track3D enhance target fails closed when no Track3DDriver is provided" (w : World) {
+  let spec = FilmSpec::{
+    id: "enh_gate",
+    title: "enh gate",
+    width: 64.0,
+    height: 64.0,
+    scale: 1.0,
+    fps_num: 30,
+    fps_den: 1,
+    duration_ns: film_core::frame_time_ns(4, 30, 1),
+    dark: true,
+    clear_r: 0.0,
+    clear_g: 0.0,
+    clear_b: 0.0,
+    grid: film_core::BeatGrid::new(120.0),
+    cuts: [],
+    holds: [],
+    param_specs: [],
+    build: fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+      let _ = root.w(64.0).h(64.0).bg(0x112233FFL)
+    },
+    install_fonts: None,
+    required_glyphs: "",
+    audio: None,
+  }
+  let dir = match film_encode::make_temp_dir_in(w, fs::temp_dir(w), "enh_gate") {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
+  let out_mp4 = dir + "/out.mp4"
+  let base_params = match film_core::resolve_params([], [], "") {
+    Ok(p) => p
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, e); return }
+  }
+  // 3d-only without --enhancer fails closed
+  match render_film(w, spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::High, out_mp4, base_params),
+    enhance_target: film_enhance::EnhanceTarget::Track3D,
+  }) {
+    Ok(_) => assert(false, "expected Track3D without enhancer to fail")
+    Err(e) => assert(e.contains("requires --enhancer"), "unexpected error: " + e)
+  }
+  // 3d-only with --enhancer but no driver fails closed
+  match render_film(w, spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::High, out_mp4, base_params),
+    enhancer_cmd: [dir + "/missing-worker"],
+    enhance_target: film_enhance::EnhanceTarget::Track3D,
+  }) {
+    Ok(_) => assert(false, "expected Track3D without driver to fail")
+    Err(e) => assert(e.contains("Track3DDriver"), "unexpected error: " + e)
+  }
+  let _ = fs::remove_dir(w, dir)
+}
+
+test "render_film rejects invalid combos and preserves pre-existing outputs on failure" (w : World) {
+  let spec = FilmSpec::{
+    id: "enh_atomic",
+    title: "enh atomic",
+    width: 64.0,
+    height: 64.0,
+    scale: 1.0,
+    fps_num: 30,
+    fps_den: 1,
+    duration_ns: film_core::frame_time_ns(4, 30, 1),
+    dark: true,
+    clear_r: 0.0,
+    clear_g: 0.0,
+    clear_b: 0.0,
+    grid: film_core::BeatGrid::new(120.0),
+    cuts: [],
+    holds: [],
+    param_specs: [],
+    build: fn(root : view::View, _t : Int64, _p : film_core::ParamValues) {
+      let _ = root.w(64.0).h(64.0).bg(0x112233FFL)
+    },
+    install_fonts: None,
+    required_glyphs: "",
+    audio: Some(fn(_p : film_core::ParamValues) {
+      film_audio::AudioBuffer::silence(film_core::frame_time_ns(4, 30, 1))
+    }),
+  }
+  let dir = match film_encode::make_temp_dir_in(w, fs::temp_dir(w), "enh_atomic") {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
+  let out_mp4 = dir + "/existing.mp4"
+  let out_wav = dir + "/existing.wav"
+  let out_png = dir + "/existing.png"
+  let worker_exe = dir + "/worker_sentinel"
+  let mp4_sentinel = "EXISTING-MP4-BYTES".to_bytes()
+  let wav_sentinel = "EXISTING-WAV-BYTES".to_bytes()
+  let png_sentinel = "EXISTING-PNG-BYTES".to_bytes()
+  let worker_sentinel = "EXISTING-WORKER-BYTES".to_bytes()
+  assert(fs::write_file(w, out_mp4, mp4_sentinel).is_ok())
+  assert(fs::write_file(w, out_wav, wav_sentinel).is_ok())
+  assert(fs::write_file(w, out_png, png_sentinel).is_ok())
+  assert(fs::write_file(w, worker_exe, worker_sentinel).is_ok())
+  let base_params = match film_core::resolve_params([], [], "") {
+    Ok(p) => p
+    Err(e) => { assert(false, e); return }
+  }
+  let dummy_driver = Track3DDriver::{
+    attach: fn(_w, _s, _rw, _rh, _dw, _dh, _tr) { Ok(()) },
+    step_frame: fn(_w, _st, _t, _reuse) { Err("boom") },
+    flush_once: fn(_w) { Ok([]) },
+    upload_subframe: fn(_slot) { Ok(()) },
+    detach: fn() { Ok(()) },
+  }
+
+  // 1) --strip + --enhancer rejected for FullFrame
+  match render_film(w, spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::Png, out_png, base_params),
+    strip_mode: true,
+    enhancer_cmd: [worker_exe],
+  }) {
+    Ok(_) => assert(false, "expected --strip + --enhancer to fail")
+    Err(e) => assert(e.contains("--strip"), "unexpected error: " + e)
+  }
+  assert(fs::read_file(w, out_png) == Ok(png_sentinel), "existing PNG must remain intact")
+
+  // 2) 3d-only + --shutter > 1 rejected before touching existing MP4 or WAV
+  match render_film(w, spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::High, out_mp4, base_params),
+    shutter_samples: 2,
+    audio_out_wav: out_wav,
+    enhancer_cmd: [worker_exe],
+    enhance_target: film_enhance::EnhanceTarget::Track3D,
+    track3d_driver: Some(dummy_driver),
+  }) {
+    Ok(_) => assert(false, "expected 3d-only + shutter > 1 to fail")
+    Err(e) => assert(e.contains("shutter"), "unexpected error: " + e)
+  }
+  assert(fs::read_file(w, out_mp4) == Ok(mp4_sentinel), "existing MP4 must remain intact")
+  assert(fs::read_file(w, out_wav) == Ok(wav_sentinel), "existing WAV must remain intact")
+
+  // 3) Output path colliding with explicit worker file rejected
+  match render_film(w, spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::High, worker_exe, base_params),
+    enhancer_cmd: [worker_exe],
+  }) {
+    Ok(_) => assert(false, "expected output colliding with worker executable to fail")
+    Err(e) => assert(e.contains("collision") || e.contains("input"), "unexpected error: " + e)
+  }
+  assert(fs::read_file(w, worker_exe) == Ok(worker_sentinel), "worker file must remain intact")
+
+  // 4) Bad chunk spec rejected before touching existing MP4 or WAV
+  match render_film(w, spec, RenderOptions::{
+    ..default_render_options(film_encode::EncodeProfile::High, out_mp4, base_params),
+    chunk_spec: "9/2",
+    audio_out_wav: out_wav,
+  }) {
+    Ok(_) => assert(false, "expected invalid chunk_spec to fail")
+    Err(_) => ()
+  }
+  assert(fs::read_file(w, out_mp4) == Ok(mp4_sentinel), "existing MP4 must remain intact after bad chunk")
+  assert(fs::read_file(w, out_wav) == Ok(wav_sentinel), "existing WAV must remain intact after bad chunk")
+
+  // 5) P2-3: checked_pixel_dim allows exact 32768 and rejects 32769
+  assert(checked_pixel_dim(32768.0, 1.0, "width") == Ok(32768))
+  assert(checked_pixel_dim(32769.0, 1.0, "width").is_err())
+
+  // 6) P0-1 & P1-1: detach error and shutdown exit 17 must NOT replace existing MKV/WAV/PNG
+  let mock_ok = dir + "/mock_ok.sh"
+  let mock_exit17 = dir + "/mock_exit17.sh"
+  let sh_common =
+    "#!/bin/sh\n" +
+    "while IFS= read -r line; do\n" +
+    "  case \"$line\" in\n" +
+    "    *'\"op\":\"describe\"'*)\n" +
+    "      printf '{\"ok\":true,\"protocol\":1,\"name\":\"m\",\"kinds\":[\"passthrough\"],\"scale\":1.0,\"fps_mult\":1,\"warmup\":0,\"lookahead\":0,\"pixel_format\":\"rgba8\",\"aovs\":[\"color_rgba8\"],\"deterministic\":true,\"preserves_alpha\":true}\\n'\n" +
+    "      ;;\n" +
+    "    *'\"op\":\"init\"'*) printf '{\"ok\":true}\\n' ;;\n" +
+    "    *'\"op\":\"process\"'*)\n" +
+    "      f=$(printf '%s' \"$line\" | sed -n 's/.*\"frame\":\\([0-9]*\\).*/\\1/p')\n" +
+    "      t=$(printf '%s' \"$line\" | sed -n 's/.*\"time_ns\":\\([0-9]*\\).*/\\1/p')\n" +
+    "      printf '{\"ok\":true,\"emitted\":[{\"shm\":0,\"frame\":%s,\"time_ns\":%s}]}\\n' \"$f\" \"$t\"\n" +
+    "      ;;\n" +
+    "    *'\"op\":\"flush\"'*) printf '{\"ok\":true,\"emitted\":[]}\\n' ;;\n"
+  let sh_ok = sh_common + "    *'\"op\":\"shutdown\"'*) printf '{\"ok\":true}\\n'; exit 0 ;;\n  esac\ndone\n"
+  let sh_17 = sh_common + "    *'\"op\":\"shutdown\"'*) printf '{\"ok\":true}\\n'; exit 17 ;;\n  esac\ndone\n"
+  if fs::write_file(w, mock_ok, sh_ok.to_bytes()).is_ok() && fs::set_permissions(w, mock_ok, 493).is_ok() &&
+     fs::write_file(w, mock_exit17, sh_17.to_bytes()).is_ok() && fs::set_permissions(w, mock_exit17, 493).is_ok() {
+    let fail_detach_driver = Track3DDriver::{
+      attach: fn(_w, _s, _rw, _rh, _dw, _dh, _tr) { Ok(()) },
+      step_frame: fn(_w, st, _t, _reuse) { Ok([(st.src_frame, st.time_ns)]) },
+      flush_once: fn(_w) { Ok([]) },
+      upload_subframe: fn(_slot) { Ok(()) },
+      detach: fn() { Err("simulated detach failure") },
+    }
+    match render_film(w, spec, RenderOptions::{
+      ..default_render_options(film_encode::EncodeProfile::Lossless, out_mp4, base_params),
+      audio_out_wav: out_wav,
+      enhancer_cmd: [mock_ok],
+      enhance_target: film_enhance::EnhanceTarget::Track3D,
+      track3d_driver: Some(fail_detach_driver),
+    }) {
+      Ok(_) => assert(false, "expected detach failure to fail 3d-only video render")
+      Err(e) => assert(e.contains("detach"), "unexpected detach error: " + e)
+    }
+    assert(fs::read_file(w, out_mp4) == Ok(mp4_sentinel), "existing MKV must remain intact on detach error")
+    assert(fs::read_file(w, out_wav) == Ok(wav_sentinel), "existing WAV must remain intact on detach error")
+
+    match render_film(w, spec, RenderOptions::{
+      ..default_render_options(film_encode::EncodeProfile::Lossless, out_mp4, base_params),
+      audio_out_wav: out_wav,
+      enhancer_cmd: [mock_exit17],
+    }) {
+      Ok(_) => assert(false, "expected worker exit 17 to fail render_film")
+      Err(e) => assert(e.contains("exit code 17"), "unexpected exit17 error: " + e)
+    }
+    assert(fs::read_file(w, out_mp4) == Ok(mp4_sentinel), "existing MKV must remain intact on exit 17")
+    assert(fs::read_file(w, out_wav) == Ok(wav_sentinel), "existing WAV must remain intact on exit 17")
+
+    match render_film(w, spec, RenderOptions::{
+      ..default_render_options(film_encode::EncodeProfile::Png, out_png, base_params),
+      stills_frames: [0],
+      enhancer_cmd: [mock_exit17],
+    }) {
+      Ok(_) => assert(false, "expected worker exit 17 to fail still render_film")
+      Err(e) => assert(e.contains("exit code 17"), "unexpected still exit17 error: " + e)
+    }
+    assert(fs::read_file(w, out_png) == Ok(png_sentinel), "existing PNG must remain intact on exit 17")
+    let _ = fs::remove_file(w, mock_ok)
+    let _ = fs::remove_file(w, mock_exit17)
+  }
+
+  let _ = fs::remove_file(w, out_mp4)
+  let _ = fs::remove_file(w, out_wav)
+  let _ = fs::remove_file(w, out_png)
+  let _ = fs::remove_file(w, worker_exe)
   let _ = fs::remove_dir(w, dir)
 }

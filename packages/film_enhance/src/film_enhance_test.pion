@@ -1,0 +1,418 @@
+// Unit tests for `film_enhance`: capability validation, halo cut-clamping scheduler,
+// SharedMap frame ring roundtrip & cleanup, protocol parsing, and error-path worker cleanup.
+
+import "film_core"
+import "fs"
+
+fn mk_caps(
+  scale : Double = 1.0,
+  fps_mult : Int = 1,
+  warmup : Int = 0,
+  lookahead : Int = 0,
+  pf : PixelFormat = PixelFormat::Rgba8,
+  aovs : Array[String] = ["color_rgba8"],
+  kinds : Array[String] = ["passthrough"],
+  deterministic : Bool = true,
+  preserves_alpha : Bool = true,
+  protocol_version : Int = 1,
+) -> EnhancerCaps {
+  EnhancerCaps::{
+    name: "test-worker",
+    protocol_version,
+    kinds,
+    scale,
+    fps_mult,
+    warmup_frames: warmup,
+    lookahead_frames: lookahead,
+    pixel_format: pf,
+    required_aovs: aovs,
+    deterministic,
+    preserves_alpha,
+  }
+}
+
+test "validate_caps accepts valid Phase 1 caps and rejects unsupported formats, AOVs, and bounds" {
+  assert(validate_caps(mk_caps()).is_ok())
+  assert(validate_caps(mk_caps(scale=2.0, fps_mult=2, warmup=4, lookahead=1, kinds=["upscale", "frame_gen"])).is_ok())
+  assert(validate_caps(mk_caps(protocol_version=2)).is_err())
+  assert(validate_caps(mk_caps(scale=0.0)).is_err())
+  assert(validate_caps(mk_caps(scale=9.0)).is_err())
+  assert(validate_caps(mk_caps(fps_mult=0)).is_err())
+  assert(validate_caps(mk_caps(fps_mult=9)).is_err())
+  assert(validate_caps(mk_caps(warmup=121)).is_err())
+  assert(validate_caps(mk_caps(lookahead=33)).is_err())
+  assert(validate_caps(mk_caps(pf=PixelFormat::Rgba16f)).is_err())
+  assert(validate_caps(mk_caps(aovs=["color_rgba8", "motion_rg16f"])).is_err())
+  assert(validate_caps(mk_caps(aovs=["depth_d32f"])).is_err())
+}
+
+test "validate_enhancer_shutter and validate_enhancer_transparent fail closed" {
+  let fg = mk_caps(fps_mult=2, kinds=["frame_gen"])
+  assert(validate_enhancer_shutter(fg, 1).is_ok())
+  assert(validate_enhancer_shutter(fg, 5).is_err())
+  let fg_kind_only = mk_caps(fps_mult=1, kinds=["frame_gen"])
+  assert(validate_enhancer_shutter(fg_kind_only, 3).is_err())
+  let up = mk_caps(scale=2.0, fps_mult=1, kinds=["upscale"])
+  assert(validate_enhancer_shutter(up, 5).is_ok())
+
+  let opaque = mk_caps(preserves_alpha=false)
+  assert(validate_enhancer_transparent(opaque, false).is_ok())
+  assert(validate_enhancer_transparent(opaque, true).is_err())
+  assert(validate_enhancer_transparent(up, true).is_ok())
+}
+
+test "compute_halo_plan extends warmup/lookahead and clamps strictly at zero-width and interval cuts" {
+  // No cuts: chunk [10, 20) of 30 frames with warmup=4, lookahead=2 -> [6, 22)
+  let p = match compute_halo_plan(30, 10, 20, 4, 2, 30, 1, 1.0, []) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  assert(p.render_start == 6 && p.render_end == 22 && p.steps.length() == 16)
+  assert(p.steps[0].is_warmup && !p.steps[0].is_lookahead && p.steps[0].reset_history)
+  assert(!p.steps[4].is_warmup && !p.steps[4].is_lookahead && !p.steps[4].reset_history)
+  assert(p.steps[14].is_lookahead && !p.steps[14].is_warmup)
+
+  // Point cut right at frame 9 (300ms at 30fps): warmup from 10 stops at frame 9 (never pulls 8!)
+  let cut_t9 = film_core::frame_time_ns(9, 30, 1)
+  // Point cut right at frame 21 (700ms at 30fps): lookahead from 20 stops at 21 (pulls 20, not 21!)
+  let cut_t21 = film_core::frame_time_ns(21, 30, 1)
+  let cuts = [
+    film_core::cut_window(cut_t9, cut_t9, "shot_b"),
+    film_core::cut_window(cut_t21, cut_t21, "shot_c"),
+  ]
+  let pc = match compute_halo_plan(30, 10, 20, 4, 4, 30, 1, 1.0, cuts) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  assert(pc.render_start == 9, "expected render_start clamped to 9, got " + pc.render_start.to_string())
+  assert(pc.render_end == 21, "expected render_end clamped to 21, got " + pc.render_end.to_string())
+  assert(pc.steps[0].src_frame == 9 && pc.steps[0].is_warmup && pc.steps[0].reset_history)
+
+  // Internal cut at frame 15 marks reset_history=true and is_cut=true
+  let cut_t15 = film_core::frame_time_ns(15, 30, 1)
+  let pi = match compute_halo_plan(30, 10, 20, 4, 2, 30, 1, 1.0, [film_core::cut_window(cut_t15, cut_t15, "mid")]) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  let mut saw_mid_cut = false
+  for st in pi.steps {
+    if st.src_frame == 15 {
+      assert(st.is_cut && st.reset_history && !st.is_warmup && !st.is_lookahead)
+      saw_mid_cut = true
+    }
+  }
+  assert(saw_mid_cut)
+
+  // Interval cut [8, 10) blocks warmup from pulling 8 or 9
+  let c_start = film_core::frame_time_ns(8, 30, 1)
+  let c_end = film_core::frame_time_ns(10, 30, 1)
+  let piv = match compute_halo_plan(30, 10, 20, 4, 2, 30, 1, 1.0, [film_core::cut_window(c_start, c_end, "iv")]) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  assert(piv.render_start == 10, "interval cut must clamp warmup to chunk_start=10, got " + piv.render_start.to_string())
+}
+
+test "ShmRing aligns to 64 bytes, roundtrips data, enforces size cap, and cleans up files" (w : World) {
+  assert(align_up_64(0L) == Ok(0L))
+  assert(align_up_64(1L) == Ok(64L))
+  assert(align_up_64(64L) == Ok(64L))
+  assert(align_up_64(65L) == Ok(128L))
+
+  // Exceeding 512 MiB must fail cleanly
+  assert(ShmRing::create(w, 1, 600000000L, 1, 64L).is_err())
+
+  let ring = match ShmRing::create(w, 1, 100L, 2, 100L) {
+    Ok(r) => r
+    Err(e) => { assert(false, e); return }
+  }
+  assert(ring.in_slot_bytes == 128L && ring.out_slot_bytes == 128L)
+  assert(ring.total_bytes == 384L)
+  let path = ring.path
+  let sample = Bytes::new(100)
+  for i in 0..<100 { sample[i] = ((i * 7 + 3) & 0xFF).to_byte() }
+  assert(ring.write_in_slot(w, 0, sample).is_ok())
+  assert(ring.write_in_slot(w, 1, sample).is_err())
+  let read_back = match ring.read_out_slot(w, 0, 100) {
+    Ok(b) => b
+    Err(e) => { ring.close(w); assert(false, e); return }
+  }
+  assert(read_back.length() == 100)
+  ring.close(w)
+  // Idempotent close
+  ring.close(w)
+  match fs::try_stat(w, path) {
+    Ok(None) => ()
+    _ => assert(false, "ShmRing::close must unlink backing file")
+  }
+}
+
+test "compute_halo_plan preserves is_cut=true at chunk start when f > 0 lands on a cut" {
+  let cut_t10 = film_core::frame_time_ns(10, 30, 1)
+  let p = match compute_halo_plan(20, 10, 15, 4, 0, 30, 1, 1.0, [film_core::cut_window(cut_t10, cut_t10, "chunk_cut")]) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  assert(p.render_start == 10 && p.steps.length() == 5)
+  assert(p.steps[0].src_frame == 10 && p.steps[0].is_cut && p.steps[0].reset_history)
+  // Frame 0 can never have is_cut=true from a missing previous frame
+  let p0 = match compute_halo_plan(20, 0, 5, 0, 0, 30, 1, 1.0, [film_core::cut_window(0L, 0L, "zero")]) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  assert(!p0.steps[0].is_cut && p0.steps[0].reset_history)
+}
+
+test "scale_dim and inverse_scale_dim allow exact 32768 after rounding" {
+  assert(scale_dim(16384, 2.0) == Ok(32768))
+  assert(inverse_scale_dim(32768, 1.0) == Ok(32768))
+  assert(scale_dim(16385, 2.0).is_err())
+  assert(inverse_scale_dim(32769, 1.0).is_err())
+}
+
+test "EmitOrderTracker enforces order, completeness, and monotonic subframe timestamps" {
+  let tr = match EmitOrderTracker::new(4, 7, 5, 7, 2, 30, 1, 0.5) {
+    Ok(v) => v
+    Err(e) => { assert(false, e); return }
+  }
+  assert(tr.accept(4, 66666667L).is_ok())
+  assert(tr.accept(4, 75000000L).is_ok())
+  // Non-monotonic timestamp for next frame rejected
+  assert(tr.accept(5, 75000000L).is_err())
+  let r5a = tr.accept(5, 83333333L)
+  match r5a {
+    Ok((in_chunk, sub, canon_t)) => assert(in_chunk && sub == 0 && canon_t == 83333333L)
+    Err(e) => assert(false, e)
+  }
+  // Skipping subframe 1 to frame 6 rejected
+  assert(tr.accept(6, 100000000L).is_err())
+  // Duplicate frame 5 at subframe 1 with strictly greater timestamp accepted
+  match tr.accept(5, 91666667L) {
+    Ok((in_chunk, sub, canon_t)) => assert(in_chunk && sub == 1 && canon_t == 91666667L)
+    Err(e) => assert(false, e)
+  }
+  assert(tr.verify_up_to(6).is_ok())
+  assert(tr.finish().is_err())
+  assert(tr.accept(6, 100000000L).is_ok())
+  assert(tr.accept(6, 108333333L).is_ok())
+  assert(tr.finish().is_ok())
+  // Extra frame after render_end rejected
+  assert(tr.accept(7, 116666667L).is_err())
+}
+
+test "EnhancerSession fails cleanly with stderr tail on bad JSON or missing worker" (w : World) {
+  let missing_path = fs::temp_dir(w) + "/invar-film-missing-worker-check"
+  assert(EnhancerSession::start(w, [missing_path]).is_err())
+  let bad = EnhancerSession::start(w, ["env", "sh", "-c", "echo boom >&2; echo 'not-json'"], timeout_ms=2000)
+  match bad {
+    Ok(s) => { s.close(w); assert(false, "expected invalid JSON handshake failure") }
+    Err(e) => assert(e.contains("invalid JSON") && e.contains("boom"), "expected stderr tail in error: " + e)
+  }
+  let timeout_res = EnhancerSession::start(w, ["env", "sh", "-c", "sleep 5"], timeout_ms=250)
+  match timeout_res {
+    Ok(s) => { s.close(w); assert(false, "expected timeout failure") }
+    Err(e) => assert(e.contains("timed out"), "expected timeout error: " + e)
+  }
+}
+
+test "read_stderr_tail seeks to last 2 KiB and preserves UTF-8 boundary" (w : World) {
+  let dir = match create_log_tmp_dir(w) {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
+  let p = dir + "/big.stderr"
+  let sb = StringBuilder::new()
+  sb.write_string("HEAD_MARKER_")
+  for _ in 0..<2600 {
+    sb.write_string("a")
+  }
+  sb.write_string("éTAIL_MARKER")
+  match fs::write_file(w, p, sb.to_string().to_bytes()) {
+    Ok(()) => ()
+    Err(e) => { let _ = fs::remove_dir(w, dir); assert(false, e.to_string()); return }
+  }
+  let tail = read_stderr_tail(w, p)
+  let _ = fs::remove_file(w, p)
+  let _ = fs::remove_dir(w, dir)
+  assert(!tail.contains("HEAD_MARKER"), "tail should not include prefix beyond 2 KiB")
+  assert(tail.contains("TAIL_MARKER"), "tail should preserve end marker: " + tail)
+}
+
+test "bilinear_upscale_rgba, lerp_rgba_mid, average_window_rgba, and perturb_non_det are alpha-weighted" {
+  // Alpha-weighted midpoint between opaque red (255,0,0,255) and transparent black (0,0,0,0)
+  let px_red = Bytes::new(4)
+  px_red[0] = b'\xff'; px_red[3] = b'\xff'
+  let px_zero = Bytes::new(4)
+  let mid = lerp_rgba_mid(px_red, px_zero)
+  assert((mid[0].to_int() & 0xFF) == 255 && (mid[1].to_int() & 0xFF) == 0 && (mid[2].to_int() & 0xFF) == 0 && (mid[3].to_int() & 0xFF) == 128,
+    "lerp_rgba_mid must keep straight RGB=255 at A=128")
+  let mid_zero = lerp_rgba_mid(px_zero, px_zero)
+  assert((mid_zero[0].to_int() & 0xFF) == 0 && (mid_zero[3].to_int() & 0xFF) == 0)
+
+  // Alpha-weighted temporal window average
+  let avg = average_window_rgba([px_red, px_zero], 4)
+  assert((avg[0].to_int() & 0xFF) == 255 && (avg[3].to_int() & 0xFF) == 128,
+    "average_window_rgba must keep straight RGB=255 at A=128")
+
+  // Bilinear upscale: opaque red next to transparent green must not bleed dark or green RGB
+  let src = Bytes::new(2 * 1 * 4)
+  src[0] = b'\xff'; src[3] = b'\xff'
+  src[5] = b'\xff'; src[7] = b'\x00'
+  let up = bilinear_upscale_rgba(src, 2, 1, 4, 1)
+  assert(up.length() == 4 * 4)
+  assert((up[0].to_int() & 0xFF) == 255 && (up[3].to_int() & 0xFF) == 255)
+  // Interior samples between red(255) and transparent(0) stay pure red with interpolated alpha
+  assert((up[4].to_int() & 0xFF) == 255 && (up[5].to_int() & 0xFF) == 0 && (up[7].to_int() & 0xFF) == 191)
+  assert((up[8].to_int() & 0xFF) == 255 && (up[9].to_int() & 0xFF) == 0 && (up[11].to_int() & 0xFF) == 64)
+  assert((up[12 + 3].to_int() & 0xFF) == 0 && (up[12 + 1].to_int() & 0xFF) == 0)
+
+  // perturb_non_det changes bounded pixels deterministically for distinct seeds
+  let big = Bytes::new(16 * 16 * 4)
+  let p1 = perturb_non_det(big, 11L)
+  let p2 = perturb_non_det(big, 29L)
+  assert(p1 != big && p2 != big && p1 != p2)
+}
+
+test "ref_worker delay2 drains multiple flush batches and interp2x honors retimed speed=0.5" (w : World) {
+  assert(subframe_time_ns(0, 0, 30, 1, 2, 0.5) == Ok(0L))
+  assert(subframe_time_ns(0, 1, 30, 1, 2, 0.5) == Ok(8333333L))
+  assert(subframe_time_ns(1, 0, 30, 1, 2, 0.5) == Ok(16666667L))
+  assert(subframe_time_ns(1, 1, 30, 1, 2, 0.5) == Ok(25000000L))
+  assert(step_period_ns(30, 1, 0.5) == Ok(16666667L))
+
+  // P1-3: caps_equal compares kinds & required_aovs order-insensitively and catches drift
+  let ca = EnhancerCaps::{
+    name: "w",
+    protocol_version: 1,
+    kinds: ["upscale", "denoise", "upscale"],
+    scale: 2.0,
+    fps_mult: 2,
+    warmup_frames: 1,
+    lookahead_frames: 2,
+    pixel_format: PixelFormat::Rgba8,
+    required_aovs: ["color_rgba8"],
+    deterministic: true,
+    preserves_alpha: true,
+  }
+  let cb = EnhancerCaps::{ ..ca, kinds: ["denoise", "upscale"] }
+  let cc = EnhancerCaps::{ ..ca, kinds: ["frame_gen"] }
+  let cd = EnhancerCaps::{ ..ca, required_aovs: [] }
+  assert(caps_equal(ca, cb))
+  assert(!caps_equal(ca, cc))
+  assert(!caps_equal(ca, cd))
+
+  // P2-4: EmitOrderTracker rejects 1 ms drift and accepts <= 0.1 ms rounding
+  let tr_clk = match EmitOrderTracker::new(0, 2, 0, 2, 1, 30, 1, 1.0) {
+    Ok(t) => t
+    Err(e) => { assert(false, e); return }
+  }
+  assert(tr_clk.accept(0, 50000L).is_ok())
+  assert(tr_clk.accept(1, 33333333L + 1000000L).is_err(), "1 ms worker drift must be rejected")
+
+  // P1-1, P1-2, P1-4: real child-process worker regressions (POSIX)
+  if !os::is_windows() {
+    let dir = match create_log_tmp_dir(w) {
+      Ok(d) => d
+      Err(e) => { assert(false, e); return }
+    }
+    // 1) Bare executable name resolved via PATH is protected by protected_worker_paths
+    let path_bin = dir + "/pf_mock_path_worker"
+    let sh_exit17 =
+      "#!/bin/sh\n" +
+      "while IFS= read -r line; do\n" +
+      "  case \"$line\" in\n" +
+      "    *'\"op\":\"describe\"'*)\n" +
+      "      printf '{\"ok\":true,\"protocol\":1,\"name\":\"exit17\",\"kinds\":[\"passthrough\"],\"scale\":1.0,\"fps_mult\":1,\"warmup\":0,\"lookahead\":0,\"pixel_format\":\"rgba8\",\"aovs\":[\"color_rgba8\"],\"deterministic\":true,\"preserves_alpha\":true}\\n'\n" +
+      "      ;;\n" +
+      "    *'\"op\":\"init\"'*) printf '{\"ok\":true}\\n' ;;\n" +
+      "    *'\"op\":\"flush\"'*) printf '{\"ok\":true,\"emitted\":[]}\\n' ;;\n" +
+      "    *'\"op\":\"shutdown\"'*) echo 'SHUTDOWN_17_DIAG' >&2; printf '{\"ok\":true}\\n'; exit 17 ;;\n" +
+      "  esac\n" +
+      "done\n"
+    assert(fs::write_file(w, path_bin, sh_exit17.to_bytes()).is_ok())
+    assert(fs::set_permissions(w, path_bin, 493).is_ok()) // 0o755
+    let old_path = match os::environ(w) {
+      env => {
+        let mut found = ""
+        for item in env {
+          let (k, v) = item
+          if k == "PATH" { found = v }
+        }
+        found
+      }
+    }
+    let _ = os::env_set(w, "PATH", dir + ":" + old_path)
+    let prot = protected_worker_paths(w, ["pf_mock_path_worker"])
+    let mut saw_resolved = false
+    for p in prot {
+      if p.contains("pf_mock_path_worker") && p.contains(dir) { saw_resolved = true }
+    }
+    assert(saw_resolved, "expected PATH-resolved worker binary in protected_worker_paths")
+    let s17 = match EnhancerSession::start(w, ["pf_mock_path_worker"], timeout_ms=5000) {
+      Ok(s) => s
+      Err(e) => { let _ = os::env_set(w, "PATH", old_path); assert(false, e); return }
+    }
+    let _ = os::env_set(w, "PATH", old_path)
+    match s17.close_checked(w) {
+      Ok(()) => assert(false, "expected non-zero shutdown exit code 17 to fail close_checked")
+      Err(e) => assert(e.contains("exit code 17") && e.contains("SHUTDOWN_17_DIAG"), "unexpected close_checked error: " + e)
+    }
+
+    // 2) lookahead=2, fps_mult=2 draining 4 subframes as 1+1+1+1+[] (5 rounds)
+    let batch_bin = dir + "/pf_mock_batch_worker"
+    let sh_batch =
+      "#!/bin/sh\n" +
+      "q=0\n" +
+      "while IFS= read -r line; do\n" +
+      "  case \"$line\" in\n" +
+      "    *'\"op\":\"describe\"'*)\n" +
+      "      printf '{\"ok\":true,\"protocol\":1,\"name\":\"batch1x4\",\"kinds\":[\"frame_gen\"],\"scale\":1.0,\"fps_mult\":2,\"warmup\":0,\"lookahead\":2,\"pixel_format\":\"rgba8\",\"aovs\":[\"color_rgba8\"],\"deterministic\":true,\"preserves_alpha\":true}\\n'\n" +
+      "      ;;\n" +
+      "    *'\"op\":\"init\"'*) q=0; printf '{\"ok\":true}\\n' ;;\n" +
+      "    *'\"op\":\"process\"'*)\n" +
+      "      printf '{\"ok\":true,\"emitted\":[]}\\n'\n" +
+      "      ;;\n" +
+      "    *'\"op\":\"flush\"'*)\n" +
+      "      if [ \"$q\" -eq 0 ]; then printf '{\"ok\":true,\"emitted\":[{\"shm\":0,\"frame\":0,\"time_ns\":0}]}\\n'; q=1\n" +
+      "      elif [ \"$q\" -eq 1 ]; then printf '{\"ok\":true,\"emitted\":[{\"shm\":0,\"frame\":0,\"time_ns\":16666667}]}\\n'; q=2\n" +
+      "      elif [ \"$q\" -eq 2 ]; then printf '{\"ok\":true,\"emitted\":[{\"shm\":0,\"frame\":1,\"time_ns\":33333333}]}\\n'; q=3\n" +
+      "      elif [ \"$q\" -eq 3 ]; then printf '{\"ok\":true,\"emitted\":[{\"shm\":0,\"frame\":1,\"time_ns\":50000000}]}\\n'; q=4\n" +
+      "      else printf '{\"ok\":true,\"emitted\":[]}\\n'; fi\n" +
+      "      ;;\n" +
+      "    *'\"op\":\"shutdown\"'*) printf '{\"ok\":true}\\n'; exit 0 ;;\n" +
+      "  esac\n" +
+      "done\n"
+    assert(fs::write_file(w, batch_bin, sh_batch.to_bytes()).is_ok())
+    assert(fs::set_permissions(w, batch_bin, 493).is_ok()) // 0o755
+    let sb = match EnhancerSession::start(w, [batch_bin], timeout_ms=5000) {
+      Ok(s) => s
+      Err(e) => { assert(false, e); return }
+    }
+    assert(sb.init(w, 2, 2, 2, 2, 30, 1).is_ok())
+    let tr_b = match EmitOrderTracker::new(0, 2, 0, 2, 2, 30, 1, 1.0) {
+      Ok(t) => t
+      Err(e) => { sb.close(w); assert(false, e); return }
+    }
+    let dummy_px = Bytes::new(16)
+    let g0 = FrameGuide::{ frame_index: 0, time_ns: 0L, dt_ns: 0L, reset_history: true, is_cut: false, is_warmup: false, is_lookahead: false, render_w: 2, render_h: 2, out_w: 2, out_h: 2, exposure: 1.0, jitter_x: 0.0, jitter_y: 0.0, fps_num: 30, fps_den: 1 }
+    let g1 = FrameGuide::{ ..g0, frame_index: 1, time_ns: 33333333L, dt_ns: 33333333L, reset_history: false }
+    assert(sb.process_frame(w, g0, dummy_px).is_ok())
+    assert(sb.process_frame(w, g1, dummy_px).is_ok())
+    let limit = sb.max_flush_rounds(remaining_subframes=tr_b.remaining_subframes())
+    assert(limit == 5, "expected limit=5 for 4 remaining subframes + empty, got " + limit.to_string())
+    let mut got_count = 0
+    match sb.drain_flush_each(w, limit, fn(ef : EmittedFrame) -> Result[Unit, String] {
+      let _ = tr_b.accept(ef.frame_index, ef.time_ns)?
+      got_count = got_count + 1
+      Ok(())
+    }) {
+      Ok(()) => ()
+      Err(e) => { sb.close(w); assert(false, "1+1+1+1+[] drain failed: " + e); return }
+    }
+    assert(got_count == 4 && tr_b.finish().is_ok())
+    assert(sb.close_checked(w).is_ok())
+    let _ = fs::remove_file(w, path_bin)
+    let _ = fs::remove_file(w, batch_bin)
+    let _ = fs::remove_dir(w, dir)
+  }
+}

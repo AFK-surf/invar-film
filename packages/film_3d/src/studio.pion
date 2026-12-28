@@ -4,6 +4,7 @@
 // recursive scene cycle disposal helpers, and stateless `film_stage::Scene3DSlot` mounting.
 
 import "film_core"
+import "film_enhance"
 import "film_stage"
 import "threep"
 import "threep_gpu"
@@ -181,6 +182,28 @@ fn checked_studio_buf_len(w : Int, h : Int) -> Result[Int, String] {
   Ok(bytes.to_int())
 }
 
+/// Attached out-of-process enhancer state for `Studio3D` dual-track 3D/2D rendering.
+/// Decouples internal 3D render resolution (`render_w x render_h`) from the full-resolution
+/// `ShaderTarget` display resolution (`display_w x display_h`), with a bounded subframe cache
+/// for `fps_mult > 1` so subframes reuse enhanced 3D pixels while 2D UI updates natively.
+pub struct StudioEnhancer {
+  pub world : World
+  pub session : film_enhance::EnhancerSession
+  pub render_w : Int
+  pub render_h : Int
+  pub display_w : Int
+  pub display_h : Int
+  pub orig_width : Int
+  pub orig_height : Int
+  pub orig_display_width : Int
+  pub orig_display_height : Int
+  mut last_emitted : Array[film_enhance::EmittedFrame]
+  last_raw : Bytes
+  mut has_last_raw : Bool
+  scratch_straight : Bytes
+  scratch_premul : Bytes
+}
+
 /// Persistent 3D rendering stage reused across frames without reconstructing `WebGLRenderer`
 /// or reallocating readback buffers.
 /// Ownership: `Studio3D` owns its `renderer`, `target`, `post` pipeline, and `ibl_target`.
@@ -191,10 +214,13 @@ pub struct Studio3D {
   pub mut target : ui::ShaderTarget
   pub mut width : Int
   pub mut height : Int
+  pub mut display_width : Int
+  pub mut display_height : Int
   mut raw_buf : Bytes
   mut straight_buf : Bytes
   mut post : Option[StudioPost]
   mut ibl_target : Option[threep::RenderTarget]
+  mut enhancer : Option[StudioEnhancer]
   pub mut clear_alpha : Double
   pub mut clear_hex : Int
   pub mut render_count : Int
@@ -234,10 +260,13 @@ pub fn Studio3D::new(
     target,
     width,
     height,
+    display_width: width,
+    display_height: height,
     raw_buf: Bytes::new(buf_len),
     straight_buf: Bytes::new(buf_len),
     post: None,
     ibl_target: None,
+    enhancer: None,
     clear_alpha,
     clear_hex: clear_color,
     render_count: 0,
@@ -254,7 +283,7 @@ pub fn Studio3D::is_disposed(self : Studio3D) -> Bool {
 /// Reallocates `ShaderTarget` seamlessly when an earlier `Tester::dispose` cleared targets.
 fn Studio3D::ensure_live_target(self : Studio3D) -> Unit {
   if !self.target.is_alive() {
-    self.target = ui::ShaderTarget::new(self.width, self.height)
+    self.target = ui::ShaderTarget::new(self.display_width, self.display_height)
   }
 }
 
@@ -332,11 +361,7 @@ pub fn Studio3D::install_hdr_env(
   Ok(())
 }
 
-/// Resize the persistent renderer, readback buffers, post-processing chain, and upload target.
-pub fn Studio3D::resize(self : Studio3D, width : Int, height : Int) -> Result[Unit, String] {
-  if self.disposed {
-    return Err("Studio3D is disposed")
-  }
+fn Studio3D::resize_internal(self : Studio3D, width : Int, height : Int) -> Result[Unit, String] {
   if width == self.width && height == self.height {
     return Ok(())
   }
@@ -350,12 +375,222 @@ pub fn Studio3D::resize(self : Studio3D, width : Int, height : Int) -> Result[Un
     Some(p) => p.set_size(width, height)
     None => ()
   }
+  Ok(())
+}
+
+/// Resize the persistent renderer, readback buffers, post-processing chain, and upload target.
+/// Refuses external resizes while a `StudioEnhancer` is attached so negotiated session buffers
+/// and render/display dimensions cannot drift apart.
+pub fn Studio3D::resize(self : Studio3D, width : Int, height : Int) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("Studio3D is disposed")
+  }
+  if self.enhancer.is_some() {
+    return Err("Studio3D: cannot resize while an enhancer is attached")
+  }
+  if width == self.width && height == self.height {
+    return Ok(())
+  }
+  self.resize_internal(width, height)?
+  self.display_width = width
+  self.display_height = height
   if self.target.is_alive() {
     self.target.resize(width, height)
   } else {
     self.target = ui::ShaderTarget::new(width, height)
   }
   Ok(())
+}
+
+/// Attach an out-of-process `EnhancerSession` to `Studio3D` for `--enhance-target 3d-only`.
+/// Saves original dimensions, resizes internal 3D rendering to `(render_w, render_h)` while
+/// keeping `self.target` at full display resolution `(display_w, display_h)`, and rolls back
+/// cleanly if resizing fails.
+pub fn Studio3D::attach_enhancer(
+  self : Studio3D,
+  w : World,
+  session : film_enhance::EnhancerSession,
+  render_w : Int,
+  render_h : Int,
+  display_w : Int,
+  display_h : Int,
+  transparent : Bool,
+) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("Studio3D is disposed")
+  }
+  if self.enhancer.is_some() {
+    return Err("Studio3D: enhancer already attached (call detach_enhancer first)")
+  }
+  let in_len = checked_studio_buf_len(render_w, render_h)?
+  let out_len = checked_studio_buf_len(display_w, display_h)?
+  let orig_width = self.width
+  let orig_height = self.height
+  let orig_display_width = self.display_width
+  let orig_display_height = self.display_height
+
+  match self.resize_internal(render_w, render_h) {
+    Ok(()) => ()
+    Err(e) => {
+      let _ = self.resize_internal(orig_width, orig_height)
+      self.display_width = orig_display_width
+      self.display_height = orig_display_height
+      return Err(e)
+    }
+  }
+  self.display_width = display_w
+  self.display_height = display_h
+  if self.target.is_alive() {
+    self.target.resize(display_w, display_h)
+  } else {
+    self.target = ui::ShaderTarget::new(display_w, display_h)
+  }
+  self.enhancer = Some(StudioEnhancer::{
+    world: w,
+    session,
+    render_w,
+    render_h,
+    display_w,
+    display_h,
+    orig_width,
+    orig_height,
+    orig_display_width,
+    orig_display_height,
+    last_emitted: [],
+    last_raw: Bytes::new(in_len),
+    has_last_raw: false,
+    scratch_straight: Bytes::new(in_len),
+    scratch_premul: Bytes::new(out_len),
+  })
+  Ok(())
+}
+
+/// Explicitly render (or reuse cached raw pixels during a `HoldWindow`) one 3D source step,
+/// unpremultiply to straight RGBA8 when any pixel has alpha < 255, submit to the enhancer
+/// worker, and cache the emitted subframe batch. Returns `(frame_index, time_ns)` pairs.
+pub fn Studio3D::step_enhancer(
+  self : Studio3D,
+  scene : threep::Object3D,
+  camera : threep::Object3D,
+  step : film_enhance::HaloStep,
+  reuse_prev_raw : Bool,
+) -> Result[Array[(Int, Int64)], String] {
+  if self.disposed {
+    return Err("Studio3D is disposed")
+  }
+  let enh = match self.enhancer {
+    Some(e) => e
+    None => return Err("Studio3D: no enhancer attached")
+  }
+  let in_bytes = enh.render_w * enh.render_h * 4
+  if !reuse_prev_raw || !enh.has_last_raw {
+    let raw = self.render_premul_into_buffer(scene, camera)?
+    raw.blit_to(enh.last_raw, 0, 0, in_bytes)
+    enh.has_last_raw = true
+  }
+  // Always inspect actual alpha (zero-copy fast path when every pixel is opaque) so
+  // custom translucent 3D tracks on opaque canvases never pass premultiplied RGB to workers.
+  let in_rgba = if unpremultiply_rgba_into(enh.last_raw, enh.scratch_straight, in_bytes) {
+    enh.scratch_straight
+  } else {
+    enh.last_raw
+  }
+  let guide = film_enhance::FrameGuide::{
+    frame_index: step.src_frame,
+    time_ns: step.time_ns,
+    dt_ns: step.dt_ns,
+    reset_history: step.reset_history,
+    is_cut: step.is_cut,
+    is_warmup: step.is_warmup,
+    is_lookahead: step.is_lookahead,
+    render_w: enh.render_w,
+    render_h: enh.render_h,
+    out_w: enh.display_w,
+    out_h: enh.display_h,
+    exposure: 1.0,
+    jitter_x: 0.0,
+    jitter_y: 0.0,
+    fps_num: enh.session.fps_num,
+    fps_den: enh.session.fps_den,
+  }
+  let emitted = enh.session.process_frame(enh.world, guide, in_rgba)?
+  enh.last_emitted = emitted
+  let out : Array[(Int, Int64)] = []
+  for ef in emitted {
+    out.push((ef.frame_index, ef.time_ns))
+  }
+  Ok(out)
+}
+
+/// Flush one batch of buffered lookahead frames from the attached enhancer and cache them.
+pub fn Studio3D::flush_enhancer_once(self : Studio3D, w : World) -> Result[Array[(Int, Int64)], String] {
+  if self.disposed {
+    return Err("Studio3D is disposed")
+  }
+  match self.enhancer {
+    Some(enh) => {
+      let flushed = enh.session.flush(w)?
+      enh.last_emitted = flushed
+      let out : Array[(Int, Int64)] = []
+      for ef in flushed {
+        out.push((ef.frame_index, ef.time_ns))
+      }
+      Ok(out)
+    }
+    None => Ok([])
+  }
+}
+
+/// Upload cached enhanced subframe `slot` (premultiplying when any pixel has alpha < 255)
+/// into `self.target` at full display resolution.
+pub fn Studio3D::upload_enhancer_subframe(self : Studio3D, slot : Int) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("Studio3D is disposed")
+  }
+  let enh = match self.enhancer {
+    Some(e) => e
+    None => return Err("Studio3D: no enhancer attached")
+  }
+  if slot < 0 || slot >= enh.last_emitted.length() {
+    return Err("Studio3D: cached enhancer subframe slot out of bounds: " + slot.to_string())
+  }
+  let straight = enh.last_emitted[slot].rgba
+  let out_bytes = enh.display_w * enh.display_h * 4
+  let upload_buf = if premultiply_rgba_into(straight, enh.scratch_premul, out_bytes) {
+    enh.scratch_premul
+  } else {
+    straight
+  }
+  self.upload_display_rgba(upload_buf, enh.display_w, enh.display_h)
+}
+
+/// Detach any active `StudioEnhancer` and restore original render and display dimensions.
+/// Keeps `self.enhancer` intact if restoring internal dimensions fails so callers can retry
+/// without losing the saved original geometry.
+pub fn Studio3D::detach_enhancer(self : Studio3D) -> Result[Unit, String] {
+  let enh = match self.enhancer {
+    Some(e) => e
+    None => return Ok(())
+  }
+  if self.disposed {
+    self.enhancer = None
+    return Ok(())
+  }
+  self.resize_internal(enh.orig_width, enh.orig_height)?
+  self.display_width = enh.orig_display_width
+  self.display_height = enh.orig_display_height
+  if self.target.is_alive() {
+    self.target.resize(enh.orig_display_width, enh.orig_display_height)
+  } else {
+    self.target = ui::ShaderTarget::new(enh.orig_display_width, enh.orig_display_height)
+  }
+  self.enhancer = None
+  Ok(())
+}
+
+/// True when an enhancer is currently attached for dual-track 3D/2D rendering.
+pub fn Studio3D::has_enhancer(self : Studio3D) -> Bool {
+  self.enhancer.is_some()
 }
 
 /// Render `scene` through `camera` into the reusable premultiplied-RGBA8 buffer without allocating.
@@ -372,7 +607,15 @@ pub fn Studio3D::render_premul_into_buffer(
   if camera.camera() is Some(cam) {
     match cam.kind {
       Perspective => {
-        cam.aspect = self.width.to_double() / self.height.to_double()
+        let aspect_w = match self.enhancer {
+          Some(e) => e.display_w
+          None => self.width
+        }
+        let aspect_h = match self.enhancer {
+          Some(e) => e.display_h
+          None => self.height
+        }
+        cam.aspect = aspect_w.to_double() / aspect_h.to_double()
         cam.update_projection_matrix()
       }
       Orthographic => ()
@@ -432,26 +675,36 @@ pub fn Studio3D::render_rgba(
   Ok(out)
 }
 
-/// Render one frame and upload top-down premultiplied RGBA8 pixels directly to `self.target`
-/// with zero per-frame large buffer allocation. Automatically rebinds a fresh `ShaderTarget`
-/// if a prior `ui::Tester::dispose` retired the old target.
-pub fn Studio3D::render_to_target(
-  self : Studio3D,
-  scene : threep::Object3D,
-  camera : threep::Object3D,
-) -> Result[Unit, String] {
-  let raw = self.render_premul_into_buffer(scene, camera)?
+fn Studio3D::upload_display_rgba(self : Studio3D, pixels : Bytes, w : Int, h : Int) -> Result[Unit, String] {
   self.ensure_live_target()
-  if !self.target.upload_rgba(raw, self.width, self.height) {
+  if !self.target.upload_rgba(pixels, w, h) {
     if !self.target.is_alive() {
-      self.target = ui::ShaderTarget::new(self.width, self.height)
-      if self.target.upload_rgba(raw, self.width, self.height) {
+      self.target = ui::ShaderTarget::new(w, h)
+      if self.target.upload_rgba(pixels, w, h) {
         return Ok(())
       }
     }
     return Err("Studio3D: ShaderTarget::upload_rgba failed (no layer upload hook installed or invalid target)")
   }
   Ok(())
+}
+
+/// Render one frame and upload top-down premultiplied RGBA8 pixels directly to `self.target`
+/// with zero per-frame large buffer allocation. Automatically rebinds a fresh `ShaderTarget`
+/// if a prior `ui::Tester::dispose` retired the old target.
+/// When a `StudioEnhancer` is attached, this is a pure no-op `Ok(())` because the host drives
+/// `step_enhancer`, `flush_enhancer_once`, and `upload_enhancer_subframe` explicitly outside
+/// reactive view callbacks.
+pub fn Studio3D::render_to_target(
+  self : Studio3D,
+  scene : threep::Object3D,
+  camera : threep::Object3D,
+) -> Result[Unit, String] {
+  if self.enhancer.is_some() {
+    return Ok(())
+  }
+  let raw = self.render_premul_into_buffer(scene, camera)?
+  self.upload_display_rgba(raw, self.width, self.height)
 }
 
 /// Evaluate a pure stateless `on_frame(scene, camera, t_ns)` callback, render into `self.target`,
@@ -510,6 +763,7 @@ pub fn Studio3D::dispose(self : Studio3D) -> Unit {
     return
   }
   self.disposed = true
+  self.enhancer = None
   match self.post {
     Some(p) => {
       p.dispose()

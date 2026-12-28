@@ -549,7 +549,7 @@ test "chunked clips join losslessly with Remuxer, guard collisions, and reject m
   // (a) Audio-only input passed as video clip must be rejected (0 video streams).
   // (b) Multi-audio-stream input passed as external audio must be rejected (2 audio streams).
   // Note: `ffmpeg::remux` forbids video streams in `tracks` (audio/subtitle only), so 2-video
-  // container rejection is also guarded by `probe_unique_video_timing` (`matched.length() > 1`).
+  // container rejection is also guarded by `probe_unique_video_stream` (`matched.length() > 1`).
   let two_audio = dir + "/two_audio.mp4"
   let two_audio_out = dir + "/two_audio_out.mp4"
   let acfg_dup = ffmpeg::AudioConfig::{
@@ -750,4 +750,763 @@ test "chunked clips join losslessly with Remuxer, guard collisions, and reject m
     Some(d) => assert(d >= 950000L && d <= 1150000L, "unexpected joined duration_us=" + d.to_string())
     None => assert(false, "missing joined duration")
   }
+}
+
+fn read_all_video_frames_rgba(path : String) -> Result[Array[(Int64, Bytes)], String] {
+  let ro = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: true, audio: false }
+  let r = match ffmpeg::Reader::open(path, ro) {
+    Ok(v) => v
+    Err(e) => return Err(e.message())
+  }
+  let out : Array[(Int64, Bytes)] = []
+  while true {
+    match r.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => out.push((vf.pts_us, vf.rgba))
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => { let _ = r.close(); return Err(e.message()) }
+    }
+  }
+  let _ = r.close()
+  Ok(out)
+}
+
+fn read_all_packets(path : String, want_kind : ffmpeg::StreamKind) -> Result[Array[(Option[Int64], Bytes)], String] {
+  let pr = match ffmpeg::PacketReader::open(ffmpeg::Source::File(path), data=true) {
+    Ok(v) => v
+    Err(e) => return Err(e.message())
+  }
+  let out : Array[(Option[Int64], Bytes)] = []
+  while true {
+    match pr.next() {
+      Ok(Some(pkt)) => {
+        if pkt.kind == want_kind {
+          out.push((pkt.pts_us, pkt.data))
+        }
+      }
+      Ok(None) => break
+      Err(e) => { let _ = pr.close(); return Err(e.message()) }
+    }
+  }
+  let _ = pr.close()
+  Ok(out)
+}
+
+fn bytes_eq(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn make_exact_pixel_frame(w : Int, h : Int, fi : Int) -> Bytes {
+  let buf = Bytes::new(w * h * 4)
+  for y in 0..<h {
+    for x in 0..<w {
+      let off = (y * w + x) * 4
+      buf[off] = ((x * 7 + fi * 29) & 0xFF).to_byte()
+      buf[off + 1] = ((y * 11 + fi * 41) & 0xFF).to_byte()
+      buf[off + 2] = ((x * 3 + y * 5 + fi * 53) & 0xFF).to_byte()
+      buf[off + 3] = b'\xff'
+    }
+  }
+  buf
+}
+
+fn write_custom_mkv(
+  path : String,
+  w : Int,
+  h : Int,
+  fps : Int,
+  encoder : String,
+  pix_fmt : String,
+  options : Array[(String, String)],
+  frames : Array[Bytes],
+  pts_us : Array[Int64],
+  variable_rate : Bool,
+  subtitles : Array[ffmpeg::SubtitlesConfig],
+) -> Result[Unit, String] {
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    video: Some(ffmpeg::VideoConfig::{
+      ..ffmpeg::video_config(width=w, height=h, fps=fps),
+      encoder,
+      pixel_format: pix_fmt,
+      options,
+      variable_rate,
+    }),
+    subtitles,
+    format: "matroska",
+  }
+  let wr = match ffmpeg::Writer::open(path, cfg) {
+    Ok(v) => v
+    Err(e) => return Err("open " + path + " failed: " + e.message())
+  }
+  for i in 0..<frames.length() {
+    let ok = if variable_rate {
+      match wr.write_video_at(frames[i], pts_us[i]) {
+        Ok(_) => true
+        Err(e) => { let _ = wr.close(); return Err("write_video_at failed: " + e.message()) }
+      }
+    } else {
+      match wr.write_video(frames[i]) {
+        Ok(()) => true
+        Err(e) => { let _ = wr.close(); return Err("write_video failed: " + e.message()) }
+      }
+    }
+    let _ = ok
+  }
+  match wr.finish() {
+    Ok(()) => { let _ = wr.close(); Ok(()) }
+    Err(e) => { let _ = wr.close(); Err("finish failed: " + e.message()) }
+  }
+}
+
+fn verify_mkv_zero_reencode_case(
+  w : World,
+  dir : String,
+  tag : String,
+  encoder : String,
+  pix_fmt : String,
+  options : Array[(String, String)],
+) -> Unit {
+  let fw = 32
+  let fh = 32
+  let frames18 : Array[Bytes] = []
+  for fi in 0..<18 {
+    frames18.push(make_exact_pixel_frame(fw, fh, fi))
+  }
+  let empty_pts : Array[Int64] = []
+  let empty_subs : Array[ffmpeg::SubtitlesConfig] = []
+
+  // 9+9 join: verify pixels, exact PTS (frame 9 == 150000 us), and byte-identical compressed packets.
+  let full18 = dir + "/" + tag + "_full18.mkv"
+  let c1 = dir + "/" + tag + "_c1.mkv"
+  let c2 = dir + "/" + tag + "_c2.mkv"
+  let join18 = dir + "/" + tag + "_join18.mkv"
+  let f1 : Array[Bytes] = []
+  let f2 : Array[Bytes] = []
+  for i in 0..<9 { f1.push(frames18[i]) }
+  for i in 9..<18 { f2.push(frames18[i]) }
+  assert(write_custom_mkv(full18, fw, fh, 60, encoder, pix_fmt, options, frames18, empty_pts, false, empty_subs).is_ok(), tag + " full18 write failed")
+  assert(write_custom_mkv(c1, fw, fh, 60, encoder, pix_fmt, options, f1, empty_pts, false, empty_subs).is_ok(), tag + " c1 write failed")
+  assert(write_custom_mkv(c2, fw, fh, 60, encoder, pix_fmt, options, f2, empty_pts, false, empty_subs).is_ok(), tag + " c2 write failed")
+  match join_clips(w, [c1, c2], None, join18) {
+    Ok(()) => ()
+    Err(e) => { assert(false, tag + " 9+9 join failed: " + e); return }
+  }
+
+  let dec_full = match read_all_video_frames_rgba(full18) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let dec_join = match read_all_video_frames_rgba(join18) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert(dec_full.length() == 18 && dec_join.length() == 18, tag + " expected 18 frames")
+  for i in 0..<18 {
+    let (fp, frgba) = dec_full[i]
+    let (jp, jrgba) = dec_join[i]
+    assert(jp == fp, tag + " 9+9 frame " + i.to_string() + " pts mismatch: full=" + fp.to_string() + " join=" + jp.to_string())
+    assert(bytes_eq(jrgba, frgba), tag + " 9+9 frame " + i.to_string() + " pixel mismatch")
+  }
+  let (p9, _) = dec_join[9]
+  assert(p9 == 150000L, tag + " 9+9 expected frame 9 PTS == 150000 us, got " + p9.to_string())
+
+  let pk1 = match read_all_packets(c1, ffmpeg::StreamKind::Video) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let pk2 = match read_all_packets(c2, ffmpeg::StreamKind::Video) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let pkj = match read_all_packets(join18, ffmpeg::StreamKind::Video) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert(pk1.length() == 9 && pk2.length() == 9 && pkj.length() == 18, tag + " 9+9 packet count mismatch")
+  for i in 0..<9 {
+    let (_, d1) = pk1[i]
+    let (_, dj) = pkj[i]
+    assert(bytes_eq(dj, d1), tag + " 9+9 raw packet " + i.to_string() + " bytes differ (re-encoded?)")
+    let (_, d2) = pk2[i]
+    let (_, dj2) = pkj[9 + i]
+    assert(bytes_eq(dj2, d2), tag + " 9+9 raw packet " + (9 + i).to_string() + " bytes differ (re-encoded?)")
+  }
+
+  // 12x1 join: verify exact PTS (frame 11 == 183000 us), pixels, and raw compressed packet bytes.
+  let full12 = dir + "/" + tag + "_full12.mkv"
+  let join12 = dir + "/" + tag + "_join12.mkv"
+  let f12 : Array[Bytes] = []
+  for i in 0..<12 { f12.push(frames18[i]) }
+  assert(write_custom_mkv(full12, fw, fh, 60, encoder, pix_fmt, options, f12, empty_pts, false, empty_subs).is_ok(), tag + " full12 write failed")
+  let singles : Array[String] = []
+  let src_pkts12 : Array[Bytes] = []
+  for fi in 0..<12 {
+    let sp = dir + "/" + tag + "_s_" + fi.to_string() + ".mkv"
+    assert(write_custom_mkv(sp, fw, fh, 60, encoder, pix_fmt, options, [frames18[fi]], empty_pts, false, empty_subs).is_ok(), tag + " s_" + fi.to_string() + " write failed")
+    let pks = match read_all_packets(sp, ffmpeg::StreamKind::Video) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+    assert(pks.length() == 1)
+    let (_, pd) = pks[0]
+    src_pkts12.push(pd)
+    singles.push(sp)
+  }
+  match join_clips(w, singles, None, join12) {
+    Ok(()) => ()
+    Err(e) => { assert(false, tag + " 12x1 join failed: " + e); return }
+  }
+  let dec_f12 = match read_all_video_frames_rgba(full12) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let dec_j12 = match read_all_video_frames_rgba(join12) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert(dec_f12.length() == 12 && dec_j12.length() == 12, tag + " 12x1 frame count mismatch")
+  for i in 0..<12 {
+    let (fp, frgba) = dec_f12[i]
+    let (jp, jrgba) = dec_j12[i]
+    assert(jp == fp, tag + " 12x1 frame " + i.to_string() + " pts mismatch: full=" + fp.to_string() + " join=" + jp.to_string())
+    assert(bytes_eq(jrgba, frgba), tag + " 12x1 frame " + i.to_string() + " pixel mismatch")
+  }
+  let (p11, _) = dec_j12[11]
+  assert(p11 == 183000L, tag + " 12x1 expected last PTS == 183000 us, got " + p11.to_string())
+  let pkj12 = match read_all_packets(join12, ffmpeg::StreamKind::Video) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert(pkj12.length() == 12)
+  for i in 0..<12 {
+    let (_, dj) = pkj12[i]
+    assert(bytes_eq(dj, src_pkts12[i]), tag + " 12x1 raw packet " + i.to_string() + " bytes differ (re-encoded?)")
+  }
+
+  for sp in singles { let _ = fs::remove_file(w, sp) }
+  let _ = fs::remove_file(w, full18)
+  let _ = fs::remove_file(w, c1)
+  let _ = fs::remove_file(w, c2)
+  let _ = fs::remove_file(w, join18)
+  let _ = fs::remove_file(w, full12)
+  let _ = fs::remove_file(w, join12)
+}
+
+test "join_clips zero-reencode remux preserves 60fps FFV1 l3/l1, PNG rgb24, VFR pacing, and SubRip streams" (w : World) {
+  let dir = match make_temp_dir(w, "test-mkv-v403") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+
+  // 1) 60fps FFV1 level=3 and level=1 MKV 9+9 / 12x1
+  if ffmpeg::has_encoder("ffv1") {
+    verify_mkv_zero_reencode_case(w, dir, "ffv1_l3", "ffv1", "bgr0", [("level", "3")])
+    verify_mkv_zero_reencode_case(w, dir, "ffv1_l1", "ffv1", "bgr0", [("level", "1")])
+  }
+
+  // 2) 60fps png/rgb24 MKV 9+9 / 12x1
+  if ffmpeg::has_encoder("png") {
+    verify_mkv_zero_reencode_case(w, dir, "png_rgb24", "png", "rgb24", [])
+  }
+
+  // 3) VFR FFV1/bgr0 MKV: 2 clips of 12 frames (0, 165, 200, ..., 1165 ms) -> last PTS >= 2330 ms
+  if ffmpeg::has_encoder("ffv1") {
+    let vfr_frames : Array[Bytes] = []
+    let vfr_pts : Array[Int64] = []
+    for i in 0..<12 {
+      vfr_frames.push(make_exact_pixel_frame(32, 32, i))
+      let ms = (i / 2) * 200 + (i % 2) * 165
+      vfr_pts.push(ms.to_int64() * 1000L)
+    }
+    let v1 = dir + "/vfr1.mkv"
+    let v2 = dir + "/vfr2.mkv"
+    let vj = dir + "/vfr_join.mkv"
+    let empty_subs : Array[ffmpeg::SubtitlesConfig] = []
+    assert(write_custom_mkv(v1, 32, 32, 30, "ffv1", "bgr0", [("level", "3")], vfr_frames, vfr_pts, true, empty_subs).is_ok())
+    assert(write_custom_mkv(v2, 32, 32, 30, "ffv1", "bgr0", [("level", "3")], vfr_frames, vfr_pts, true, empty_subs).is_ok())
+    match join_clips(w, [v1, v2], None, vj) {
+      Ok(()) => ()
+      Err(e) => { assert(false, "VFR join failed: " + e); return }
+    }
+    let vdec = match read_all_video_frames_rgba(vj) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+    assert(vdec.length() == 24, "expected 24 VFR frames, got " + vdec.length().to_string())
+    let mut prev_p = -1L
+    let mut pts_summary = ""
+    for i in 0..<24 {
+      let (vp, _) = vdec[i]
+      if i > 0 { pts_summary = pts_summary + "," }
+      pts_summary = pts_summary + vp.to_string()
+      prev_p = vp
+    }
+    let _ = prev_p
+    let mut prev_check = -1L
+    for i in 0..<24 {
+      let (vp, _) = vdec[i]
+      assert(vp > prev_check, "VFR PTS not strictly increasing at frame " + i.to_string() + " (" + vp.to_string() + " <= " + prev_check.to_string() + ") all=" + pts_summary)
+      prev_check = vp
+    }
+    let (last_vfr_pts, _) = vdec[23]
+    assert(last_vfr_pts > 2330000L, "VFR last PTS did not advance past 2330 ms! got " + last_vfr_pts.to_string() + " all=" + pts_summary)
+    let _ = fs::remove_file(w, v1)
+    let _ = fs::remove_file(w, v2)
+    let _ = fs::remove_file(w, vj)
+  }
+
+  // 4) 60fps FFV1 + SubRip subtitle MKV: 2 clips of 9 frames + 1 subtitle packet each (audio_path=None)
+  if ffmpeg::has_encoder("ffv1") && ffmpeg::has_encoder("subrip") {
+    let f9a : Array[Bytes] = []
+    let f9b : Array[Bytes] = []
+    let f18 : Array[Bytes] = []
+    for fi in 0..<9 {
+      let a = make_exact_pixel_frame(32, 32, fi)
+      f9a.push(a)
+      f18.push(a)
+    }
+    for fi in 9..<18 {
+      let b = make_exact_pixel_frame(32, 32, fi)
+      f9b.push(b)
+      f18.push(b)
+    }
+    let empty_pts : Array[Int64] = []
+    let sub1 = [ffmpeg::SubtitlesConfig::{ ..ffmpeg::subtitles_config([ffmpeg::cue(10000L, 120000L, "clip-one")]), encoder: "subrip" }]
+    let sub2 = [ffmpeg::SubtitlesConfig::{ ..ffmpeg::subtitles_config([ffmpeg::cue(10000L, 120000L, "clip-two")]), encoder: "subrip" }]
+    let s1 = dir + "/sub1.mkv"
+    let s2 = dir + "/sub2.mkv"
+    let sfull = dir + "/sub_full.mkv"
+    let sj = dir + "/sub_join.mkv"
+    assert(write_custom_mkv(s1, 32, 32, 60, "ffv1", "bgr0", [("level", "3")], f9a, empty_pts, false, sub1).is_ok())
+    assert(write_custom_mkv(s2, 32, 32, 60, "ffv1", "bgr0", [("level", "3")], f9b, empty_pts, false, sub2).is_ok())
+    assert(write_custom_mkv(sfull, 32, 32, 60, "ffv1", "bgr0", [("level", "3")], f18, empty_pts, false, []).is_ok())
+    match join_clips(w, [s1, s2], None, sj) {
+      Ok(()) => ()
+      Err(e) => { assert(false, "FFV1+SubRip join failed: " + e); return }
+    }
+    match ffmpeg::probe(sj) {
+      Ok(info) => {
+        assert(info.streams.length() == 2, "expected 2 streams (video+subtitle), got " + info.streams.length().to_string())
+        let mut vc = 0
+        let mut sc = 0
+        for st in info.streams {
+          if st.kind == ffmpeg::StreamKind::Video { vc = vc + 1 }
+          if st.kind == ffmpeg::StreamKind::Subtitle { sc = sc + 1 }
+        }
+        assert(vc == 1 && sc == 1, "expected 1 video + 1 subtitle stream")
+      }
+      Err(e) => assert(false, e.message())
+    }
+    let sdec_full = match read_all_video_frames_rgba(sfull) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+    let sdec_join = match read_all_video_frames_rgba(sj) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+    assert(sdec_join.length() == 18 && sdec_full.length() == 18)
+    for i in 0..<18 {
+      let (fp, _) = sdec_full[i]
+      let (jp, _) = sdec_join[i]
+      assert(jp == fp, "FFV1+SubRip frame " + i.to_string() + " pts mismatch: full=" + fp.to_string() + " join=" + jp.to_string())
+    }
+    let sp1 = match read_all_packets(s1, ffmpeg::StreamKind::Subtitle) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+    let sp2 = match read_all_packets(s2, ffmpeg::StreamKind::Subtitle) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+    let spj = match read_all_packets(sj, ffmpeg::StreamKind::Subtitle) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+    assert(sp1.length() == 1 && sp2.length() == 1 && spj.length() == 2,
+      "expected 2 subtitle packets in joined MKV, got " + spj.length().to_string())
+    let (_, sb1) = sp1[0]
+    let (_, sb2) = sp2[0]
+    let (_, sj1) = spj[0]
+    let (_, sj2) = spj[1]
+    assert(bytes_eq(sj1, sb1) && bytes_eq(sj2, sb2), "joined subtitle packet bytes differ")
+    let _ = fs::remove_file(w, s1)
+    let _ = fs::remove_file(w, s2)
+    let _ = fs::remove_file(w, sfull)
+    let _ = fs::remove_file(w, sj)
+  }
+
+  let _ = fs::remove_dir(w, dir)
+}
+
+fn write_custom_mkv_rat(
+  path : String,
+  w : Int,
+  h : Int,
+  fps_num : Int,
+  fps_den : Int,
+  frames : Array[Bytes],
+) -> Result[Unit, String] {
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    video: Some(ffmpeg::VideoConfig::{
+      ..ffmpeg::video_config(width=w, height=h, fps=fps_num),
+      fps_num,
+      fps_den,
+      encoder: "ffv1",
+      pixel_format: "bgr0",
+      options: [("level", "3")],
+      variable_rate: false,
+    }),
+    format: "matroska",
+  }
+  let wr = match ffmpeg::Writer::open(path, cfg) {
+    Ok(v) => v
+    Err(e) => return Err("open " + path + " failed: " + e.message())
+  }
+  for i in 0..<frames.length() {
+    match wr.write_video(frames[i]) {
+      Ok(()) => ()
+      Err(e) => { let _ = wr.close(); return Err("write_video failed: " + e.message()) }
+    }
+  }
+  match wr.finish() {
+    Ok(()) => { let _ = wr.close(); Ok(()) }
+    Err(e) => { let _ = wr.close(); Err("finish failed: " + e.message()) }
+  }
+}
+
+fn verify_rat_cfr_chunk_join(
+  w : World,
+  dir : String,
+  tag : String,
+  fps_num : Int,
+  fps_den : Int,
+  chunks : Int,
+  frames_per_chunk : Int,
+  checks : Array[(Int, Int64)],
+) -> Unit {
+  let total = chunks * frames_per_chunk
+  let fw = 16
+  let fh = 16
+  let all_frames : Array[Bytes] = []
+  for i in 0..<total {
+    all_frames.push(make_exact_pixel_frame(fw, fh, i))
+  }
+  let full_path = dir + "/" + tag + "_full.mkv"
+  let join_path = dir + "/" + tag + "_join.mkv"
+  assert(write_custom_mkv_rat(full_path, fw, fh, fps_num, fps_den, all_frames).is_ok(), tag + " full write failed")
+  let part_paths : Array[String] = []
+  let src_pkts : Array[Bytes] = []
+  for ci in 0..<chunks {
+    let sub : Array[Bytes] = []
+    let start = ci * frames_per_chunk
+    for j in 0..<frames_per_chunk {
+      sub.push(all_frames[start + j])
+    }
+    let cp = dir + "/" + tag + "_c" + ci.to_string() + ".mkv"
+    assert(write_custom_mkv_rat(cp, fw, fh, fps_num, fps_den, sub).is_ok(), tag + " chunk write failed")
+    let pks = match read_all_packets(cp, ffmpeg::StreamKind::Video) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+    assert(pks.length() == frames_per_chunk, tag + " chunk packet count mismatch")
+    for item in pks {
+      let (_, d) = item
+      src_pkts.push(d)
+    }
+    part_paths.push(cp)
+  }
+  match join_clips(w, part_paths, None, join_path) {
+    Ok(()) => ()
+    Err(e) => { assert(false, tag + " join failed: " + e); return }
+  }
+  let dec_full = match read_all_video_frames_rgba(full_path) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  let dec_join = match read_all_video_frames_rgba(join_path) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert(dec_full.length() == total && dec_join.length() == total, tag + " frame count mismatch")
+  for i in 0..<total {
+    let (fp, _) = dec_full[i]
+    let (jp, _) = dec_join[i]
+    assert(jp == fp, tag + " frame " + i.to_string() + " pts mismatch: full=" + fp.to_string() + " join=" + jp.to_string())
+  }
+  for chk in checks {
+    let (idx, exp_us) = chk
+    let (jp, _) = dec_join[idx]
+    assert(jp == exp_us, tag + " frame " + idx.to_string() + " expected PTS " + exp_us.to_string() + " us, got " + jp.to_string())
+  }
+  let pkj = match read_all_packets(join_path, ffmpeg::StreamKind::Video) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert(pkj.length() == total, tag + " joined packet count mismatch")
+  for i in 0..<total {
+    let (_, dj) = pkj[i]
+    assert(bytes_eq(dj, src_pkts[i]), tag + " raw packet " + i.to_string() + " bytes differ")
+  }
+  for cp in part_paths { let _ = fs::remove_file(w, cp) }
+  let _ = fs::remove_file(w, full_path)
+  let _ = fs::remove_file(w, join_path)
+}
+
+test "ffmpeg-v0.40.5 CFR single-quantization joins and 60x1 audio duration check" (w : World) {
+  if !ffmpeg::has_encoder("ffv1") {
+    return
+  }
+  let dir = match make_temp_dir(w, "test-mkv-v404") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+
+  // 1) Rational CFR single-quantization zero-reencode joins (16x16).
+  verify_rat_cfr_chunk_join(w, dir, "60_3x4", 60, 1, 3, 4, [(5, 83000L), (10, 167000L)])
+  verify_rat_cfr_chunk_join(w, dir, "90_18x6", 90, 1, 18, 6, [(47, 522000L)])
+  verify_rat_cfr_chunk_join(w, dir, "2997_28x16", 30000, 1001, 28, 16, [(263, 8775000L)])
+  verify_rat_cfr_chunk_join(w, dir, "23976_9x2", 24000, 1001, 2, 9, [])
+  verify_rat_cfr_chunk_join(w, dir, "5994_9x2", 60000, 1001, 2, 9, [])
+
+  // 2) Astra R4 P1-2 & exact ±25ms/±26ms boundary checks on 60x1 single-frame 60fps MKVs (1000ms total).
+  let parts60 : Array[String] = []
+  for i in 0..<60 {
+    let sp = dir + "/s60_" + i.to_string() + ".mkv"
+    assert(write_custom_mkv_rat(sp, 16, 16, 60, 1, [make_exact_pixel_frame(16, 16, i)]).is_ok(), "s60 write failed")
+    parts60.push(sp)
+  }
+  let wav_1s = dir + "/a_1s.wav"
+  let wav_975ms = dir + "/a_975ms.wav"
+  let wav_1025ms = dir + "/a_1025ms.wav"
+  let wav_974ms = dir + "/a_974ms.wav"
+  let wav_1026ms = dir + "/a_1026ms.wav"
+  let wav_960ms = dir + "/a_960ms.wav"
+  assert(write_wav_file(w, wav_1s, film_audio::AudioBuffer::silence(1000000000L, sample_rate=48000)).is_ok())
+  assert(write_wav_file(w, wav_975ms, film_audio::AudioBuffer::silence(975000000L, sample_rate=48000)).is_ok())
+  assert(write_wav_file(w, wav_1025ms, film_audio::AudioBuffer::silence(1025000000L, sample_rate=48000)).is_ok())
+  assert(write_wav_file(w, wav_974ms, film_audio::AudioBuffer::silence(974000000L, sample_rate=48000)).is_ok())
+  assert(write_wav_file(w, wav_1026ms, film_audio::AudioBuffer::silence(1026000000L, sample_rate=48000)).is_ok())
+  assert(write_wav_file(w, wav_960ms, film_audio::AudioBuffer::silence(960000000L, sample_rate=48000)).is_ok())
+  let out_ok = dir + "/j60_ok.mkv"
+  let out_975 = dir + "/j60_975.mkv"
+  let out_1025 = dir + "/j60_1025.mkv"
+  let out_bad = dir + "/j60_bad.mkv"
+  match join_clips(w, parts60, Some(wav_1s), out_ok) {
+    Ok(()) => ()
+    Err(e) => { assert(false, "60x1 60fps MKV + 1.0s WAV should pass, got: " + e); return }
+  }
+  match join_clips(w, parts60, Some(wav_975ms), out_975) {
+    Ok(()) => ()
+    Err(e) => { assert(false, "60x1 60fps MKV + 975ms WAV (-25ms boundary) should pass, got: " + e); return }
+  }
+  match join_clips(w, parts60, Some(wav_1025ms), out_1025) {
+    Ok(()) => ()
+    Err(e) => { assert(false, "60x1 60fps MKV + 1025ms WAV (+25ms boundary) should pass, got: " + e); return }
+  }
+  match join_clips(w, parts60, Some(wav_974ms), out_bad) {
+    Ok(()) => assert(false, "60x1 60fps MKV + 974ms WAV (-26ms) must be rejected")
+    Err(e) => assert(e.contains("duration mismatch"), "unexpected error for 974ms: " + e)
+  }
+  match join_clips(w, parts60, Some(wav_1026ms), out_bad) {
+    Ok(()) => assert(false, "60x1 60fps MKV + 1026ms WAV (+26ms) must be rejected")
+    Err(e) => assert(e.contains("duration mismatch"), "unexpected error for 1026ms: " + e)
+  }
+  match join_clips(w, parts60, Some(wav_960ms), out_bad) {
+    Ok(()) => assert(false, "60x1 60fps MKV + 0.96s WAV must be rejected (40ms short)")
+    Err(e) => assert(e.contains("duration mismatch"), "unexpected error: " + e)
+  }
+  let dec60 = match read_all_video_frames_rgba(out_ok) { Ok(v) => v, Err(e) => { assert(false, e); return } }
+  assert(dec60.length() == 60, "expected 60 frames in j60_ok.mkv, got " + dec60.length().to_string())
+
+  for sp in parts60 { let _ = fs::remove_file(w, sp) }
+  let _ = fs::remove_file(w, wav_1s)
+  let _ = fs::remove_file(w, wav_975ms)
+  let _ = fs::remove_file(w, wav_1025ms)
+  let _ = fs::remove_file(w, wav_974ms)
+  let _ = fs::remove_file(w, wav_1026ms)
+  let _ = fs::remove_file(w, wav_960ms)
+  let _ = fs::remove_file(w, out_ok)
+  let _ = fs::remove_file(w, out_975)
+  let _ = fs::remove_file(w, out_1025)
+  let _ = fs::remove_file(w, out_bad)
+  let _ = fs::remove_dir(w, dir)
+}
+
+fn write_vfr_mkv_with_audio(
+  path : String,
+  w : Int,
+  h : Int,
+  fps : Int,
+  frames : Array[Bytes],
+  pts_us : Array[Int64],
+  audio_encoder : String,
+  audio_ms : Int64,
+) -> Result[Unit, String] {
+  let acfg = ffmpeg::AudioConfig::{
+    ..ffmpeg::audio_config(sample_rate=48000, channels=2),
+    encoder: audio_encoder,
+    bit_rate: 0L,
+  }
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    video: Some(ffmpeg::VideoConfig::{
+      ..ffmpeg::video_config(width=w, height=h, fps=fps),
+      encoder: "ffv1",
+      pixel_format: "bgr0",
+      options: [("level", "3")],
+      variable_rate: true,
+    }),
+    audio: [acfg],
+    format: "matroska",
+  }
+  let wr = match ffmpeg::Writer::open(path, cfg) {
+    Ok(v) => v
+    Err(e) => return Err("open " + path + " failed: " + e.message())
+  }
+  for i in 0..<frames.length() {
+    match wr.write_video_at(frames[i], pts_us[i]) {
+      Ok(_) => ()
+      Err(e) => { let _ = wr.close(); return Err("write_video_at failed: " + e.message()) }
+    }
+  }
+  let pcm = film_audio::AudioBuffer::silence(audio_ms * 1000000L, sample_rate=48000).to_pcm16_le_bytes()
+  match wr.write_audio(pcm, track=0) {
+    Ok(()) => ()
+    Err(e) => { let _ = wr.close(); return Err("write_audio failed: " + e.message()) }
+  }
+  match wr.finish() {
+    Ok(()) => { let _ = wr.close(); Ok(()) }
+    Err(e) => { let _ = wr.close(); Err("finish failed: " + e.message()) }
+  }
+}
+
+test "ffmpeg-v0.40.5 SSOT post-remux duration guard and multi-stream VFR seams" (w : World) {
+  if !ffmpeg::has_encoder("ffv1") {
+    return
+  }
+  let dir = match make_temp_dir(w, "test-mkv-v405") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let a_enc = if ffmpeg::has_encoder("flac") { "flac" } else { "pcm_s16le" }
+
+  // Shared 12-frame VFR clip (0, 165, 200, 365, ..., 1000, 1165 ms).
+  let vfr_frames : Array[Bytes] = []
+  let vfr_pts : Array[Int64] = []
+  for i in 0..<12 {
+    vfr_frames.push(make_exact_pixel_frame(32, 32, i))
+    let ms = (i / 2) * 200 + (i % 2) * 165
+    vfr_pts.push(ms.to_int64() * 1000L)
+  }
+
+  // R5 P1-1: 4x VFR MKV (fps=12, last pts=1165ms, seam advance=83ms -> f12=1248ms, f47=4909ms;
+  // reader reports last_vf_dur=33ms so single-clip d=1198ms (4x=4793ms) while 4x joined d=4942ms).
+  // Direct join MUST match 2-step silent join + mux, reject 4793ms WAV & pre-encoded FLAC/MKA
+  // without touching sentinel file, accept matching 4942ms WAV & FLAC/MKA (and 4993ms MKA within
+  // 65ms codec tolerance), and behave identically to 2-step for 4993ms WAV (51ms > 35ms raw tol).
+  let v = dir + "/vfr12.mkv"
+  assert(write_custom_mkv(v, 32, 32, 12, "ffv1", "bgr0", [("level", "3")], vfr_frames, vfr_pts, true, []).is_ok())
+
+  let v_silent = dir + "/v4_silent.mkv"
+  match join_clips(w, [v, v, v, v], None, v_silent) {
+    Ok(()) => ()
+    Err(e) => { assert(false, "4x VFR silent join failed: " + e); return }
+  }
+  let d_silent = match measure_remuxed_video_duration_us(v_silent) { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let wav_4793 = dir + "/a_4793.wav"
+  let wav_match = dir + "/a_match.wav"
+  let wav_4993 = dir + "/a_4993.wav"
+  let mka_4793 = dir + "/a_4793.mka"
+  let mka_match = dir + "/a_match.mka"
+  let mka_4993 = dir + "/a_4993.mka"
+  assert(write_wav_file(w, wav_4793, film_audio::AudioBuffer::silence(4793000000L, sample_rate=48000)).is_ok())
+  assert(write_wav_file(w, wav_match, film_audio::AudioBuffer::silence(d_silent * 1000L, sample_rate=48000)).is_ok())
+  assert(write_wav_file(w, wav_4993, film_audio::AudioBuffer::silence(4993000000L, sample_rate=48000)).is_ok())
+  assert(encode_wav_for_mux(w, wav_4793, mka_4793, a_enc, "matroska", 0L).is_ok())
+  assert(encode_wav_for_mux(w, wav_match, mka_match, a_enc, "matroska", 0L).is_ok())
+  assert(encode_wav_for_mux(w, wav_4993, mka_4993, a_enc, "matroska", 0L).is_ok())
+
+  let sentinel = dir + "/sentinel.mkv"
+  let sentinel_bytes = "SENTINEL-UNTOUCHED-BYTES-V405".to_bytes()
+  assert(fs::write_file(w, sentinel, sentinel_bytes).is_ok())
+
+  match join_clips(w, [v, v, v, v], Some(wav_4793), sentinel) {
+    Ok(()) => assert(false, "4x VFR direct join with 4793ms WAV must be rejected")
+    Err(e) => assert(e.contains("duration mismatch"), "unexpected 4793ms WAV error: " + e)
+  }
+  match fs::read_file(w, sentinel) {
+    Ok(after) => assert(bytes_eq(after, sentinel_bytes), "sentinel modified after rejected 4793ms WAV direct join")
+    Err(_) => assert(false, "sentinel missing after rejected 4793ms WAV direct join")
+  }
+
+  match join_clips(w, [v, v, v, v], Some(mka_4793), sentinel) {
+    Ok(()) => assert(false, "4x VFR direct join with 4793ms MKA must be rejected")
+    Err(e) => assert(e.contains("duration mismatch"), "unexpected 4793ms MKA error: " + e)
+  }
+  match fs::read_file(w, sentinel) {
+    Ok(after) => assert(bytes_eq(after, sentinel_bytes), "sentinel modified after rejected 4793ms MKA direct join")
+    Err(_) => assert(false, "sentinel missing after rejected 4793ms MKA direct join")
+  }
+
+  // Verify direct & 2-step agree on 4993ms WAV rejection (51ms > 35ms raw tol) without touching sentinel.
+  let direct_4993_wav = join_clips(w, [v, v, v, v], Some(wav_4993), sentinel)
+  let twostep_4993_wav = join_clips(w, [v_silent], Some(wav_4993), sentinel)
+  assert(direct_4993_wav.is_err() == twostep_4993_wav.is_err(), "direct and 2-step disagreed on 4993ms WAV")
+  match fs::read_file(w, sentinel) {
+    Ok(after) => assert(bytes_eq(after, sentinel_bytes), "sentinel modified after rejected 4993ms WAV")
+    Err(_) => assert(false, "sentinel missing after rejected 4993ms WAV")
+  }
+
+  let out_direct_wav = dir + "/v4_direct_wav.mkv"
+  let out_2step_wav = dir + "/v4_2step_wav.mkv"
+  let out_direct_mka = dir + "/v4_direct_mka.mkv"
+  let out_2step_mka = dir + "/v4_2step_mka.mkv"
+  let out_direct_mka_4993 = dir + "/v4_direct_mka_4993.mkv"
+  let out_2step_mka_4993 = dir + "/v4_2step_mka_4993.mkv"
+  match join_clips(w, [v, v, v, v], Some(wav_match), out_direct_wav) {
+    Ok(()) => ()
+    Err(e) => { assert(false, "4x VFR direct join with matching WAV failed: " + e); return }
+  }
+  match join_clips(w, [v_silent], Some(wav_match), out_2step_wav) {
+    Ok(()) => ()
+    Err(e) => { assert(false, "4x VFR 2-step join with matching WAV failed: " + e); return }
+  }
+  match join_clips(w, [v, v, v, v], Some(mka_match), out_direct_mka) {
+    Ok(()) => ()
+    Err(e) => { assert(false, "4x VFR direct join with matching MKA failed: " + e); return }
+  }
+  match join_clips(w, [v_silent], Some(mka_match), out_2step_mka) {
+    Ok(()) => ()
+    Err(e) => { assert(false, "4x VFR 2-step join with matching MKA failed: " + e); return }
+  }
+  match join_clips(w, [v, v, v, v], Some(mka_4993), out_direct_mka_4993) {
+    Ok(()) => ()
+    Err(e) => { assert(false, "4x VFR direct join with 4993ms MKA failed: " + e); return }
+  }
+  match join_clips(w, [v_silent], Some(mka_4993), out_2step_mka_4993) {
+    Ok(()) => ()
+    Err(e) => { assert(false, "4x VFR 2-step join with 4993ms MKA failed: " + e); return }
+  }
+  let d_direct_wav = match measure_remuxed_video_duration_us(out_direct_wav) { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let d_2step_wav = match measure_remuxed_video_duration_us(out_2step_wav) { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let d_direct_mka = match measure_remuxed_video_duration_us(out_direct_mka) { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  assert(d_direct_wav == d_silent && d_2step_wav == d_silent && d_direct_mka == d_silent,
+    "video duration mismatch between direct and 2-step joins: silent=" + d_silent.to_string() +
+    " direct_wav=" + d_direct_wav.to_string() + " 2step_wav=" + d_2step_wav.to_string() +
+    " direct_mka=" + d_direct_mka.to_string())
+
+  // R5 P1-2 (a): 12-frame VFR MKV + 3s SubRip (2 clips, audio_path=None)
+  if ffmpeg::has_encoder("subrip") {
+    let sub1 = [ffmpeg::SubtitlesConfig::{ ..ffmpeg::subtitles_config([ffmpeg::cue(0L, 3000000L, "sub-a")]), encoder: "subrip" }]
+    let sub2 = [ffmpeg::SubtitlesConfig::{ ..ffmpeg::subtitles_config([ffmpeg::cue(0L, 3000000L, "sub-b")]), encoder: "subrip" }]
+    let vs1 = dir + "/vsub1.mkv"
+    let vs2 = dir + "/vsub2.mkv"
+    let vs_join = dir + "/vsub_join.mkv"
+    assert(write_custom_mkv(vs1, 32, 32, 30, "ffv1", "bgr0", [("level", "3")], vfr_frames, vfr_pts, true, sub1).is_ok())
+    assert(write_custom_mkv(vs2, 32, 32, 30, "ffv1", "bgr0", [("level", "3")], vfr_frames, vfr_pts, true, sub2).is_ok())
+    match join_clips(w, [vs1, vs2], None, vs_join) {
+      Ok(()) => ()
+      Err(e) => { assert(false, "VFR+3s SubRip join failed: " + e); return }
+    }
+    let spj = match read_all_packets(vs_join, ffmpeg::StreamKind::Subtitle) { Ok(p) => p, Err(e) => { assert(false, e); return } }
+    assert(spj.length() == 2, "expected 2 subtitle packets in VFR+3s SubRip join, got " + spj.length().to_string())
+    let vdec = match read_all_video_frames_rgba(vs_join) { Ok(p) => p, Err(e) => { assert(false, e); return } }
+    assert(vdec.length() == 24, "expected 24 frames in VFR+3s SubRip join, got " + vdec.length().to_string())
+    let mut prev = -1L
+    for i in 0..<24 {
+      let (pts, _) = vdec[i]
+      assert(pts > prev, "VFR+3s SubRip PTS not strictly increasing at " + i.to_string())
+      prev = pts
+    }
+    let (f12_pts, _) = vdec[12]
+    assert(f12_pts >= 1182000L && f12_pts <= 1265000L, "VFR+3s SubRip f12 PTS polluted by subtitle duration: " + f12_pts.to_string())
+    let _ = fs::remove_file(w, vs1)
+    let _ = fs::remove_file(w, vs2)
+    let _ = fs::remove_file(w, vs_join)
+  }
+
+  // R5 P1-2 (b): 12-frame VFR MKV + 3s discarded old audio track (2 clips, audio_path=Some(matching_wav))
+  let v2_silent = dir + "/v2_silent.mkv"
+  match join_clips(w, [v, v], None, v2_silent) {
+    Ok(()) => ()
+    Err(e) => { assert(false, "2x VFR silent join failed: " + e); return }
+  }
+  let v2_dur_us = match measure_remuxed_video_duration_us(v2_silent) { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let wav_v2 = dir + "/a_v2_match.wav"
+  assert(write_wav_file(w, wav_v2, film_audio::AudioBuffer::silence(v2_dur_us * 1000L, sample_rate=48000)).is_ok())
+
+  let va1 = dir + "/va1.mkv"
+  let va2 = dir + "/va2.mkv"
+  let va_join = dir + "/va_join.mkv"
+  assert(write_vfr_mkv_with_audio(va1, 32, 32, 12, vfr_frames, vfr_pts, a_enc, 3000L).is_ok())
+  assert(write_vfr_mkv_with_audio(va2, 32, 32, 12, vfr_frames, vfr_pts, a_enc, 3000L).is_ok())
+  match join_clips(w, [va1, va2], Some(wav_v2), va_join) {
+    Ok(()) => ()
+    Err(e) => { assert(false, "VFR+3s discarded audio join failed: " + e); return }
+  }
+  let vadec = match read_all_video_frames_rgba(va_join) { Ok(p) => p, Err(e) => { assert(false, e); return } }
+  assert(vadec.length() == 24, "expected 24 frames in VFR+3s discarded audio join, got " + vadec.length().to_string())
+  let mut vaprev = -1L
+  for i in 0..<24 {
+    let (pts, _) = vadec[i]
+    assert(pts > vaprev, "VFR+3s discarded audio PTS not strictly increasing at " + i.to_string())
+    vaprev = pts
+  }
+  let (vaf12_pts, _) = vadec[12]
+  assert(vaf12_pts >= 1182000L && vaf12_pts <= 1265000L, "VFR+3s discarded audio f12 PTS polluted by old audio: " + vaf12_pts.to_string())
+
+  for p in [
+    v, v_silent, wav_4793, wav_match, wav_4993, mka_4793, mka_match, mka_4993, sentinel,
+    out_direct_wav, out_2step_wav, out_direct_mka, out_2step_mka,
+    out_direct_mka_4993, out_2step_mka_4993,
+    v2_silent, wav_v2, va1, va2, va_join,
+  ] {
+    let _ = fs::remove_file(w, p)
+  }
+  let _ = fs::remove_dir(w, dir)
 }

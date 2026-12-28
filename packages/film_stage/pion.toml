@@ -8,7 +8,7 @@ description = "Stage presets, device frames, causal CameraRig, diagram primitive
 film_core = { path = "../film_core" }
 film_encode = { path = "../film_encode" }
 film_host = { path = "../film_host" }
-ffmpeg = { git = "https://github.com/AFK-surf/pion-native.git", tag = "ffmpeg-v0.39.0", subdir = "packages/ffmpeg" }
+ffmpeg = { git = "https://github.com/AFK-surf/pion-native.git", tag = "ffmpeg-v0.40.5", subdir = "packages/ffmpeg" }
 mermaid = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "mermaid-v0.5.0", subdir = "packages/mermaid" }
 texmath = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "texmath-v0.3.5", subdir = "packages/texmath" }
 highlight = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "highlight-v0.3.0", subdir = "packages/highlight" }

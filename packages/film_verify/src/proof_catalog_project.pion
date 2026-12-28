@@ -5,11 +5,175 @@ import "ffmpeg"
 import "film_audio"
 import "film_core"
 import "film_encode"
+import "film_enhance"
 import "film_host"
 import "fs"
 import "json"
 import "ui"
 import "view"
+
+pub struct PerceptualMetrics {
+  pub exact_match : Bool
+  pub psnr_db : Double
+  pub ssim : Double
+}
+
+/// Pure-Pion RGBA8 PSNR (dB) and 8x8-window average SSIM comparison.
+/// Returns `exact_match: true, psnr_db: 100.0, ssim: 1.0` for byte-identical buffers.
+pub fn compute_psnr_ssim(
+  width : Int,
+  height : Int,
+  a_rgba : Bytes,
+  b_rgba : Bytes,
+  include_alpha : Bool = false,
+) -> Result[PerceptualMetrics, String] {
+  if width <= 0 || height <= 0 {
+    return Err("compute_psnr_ssim: dimensions must be positive")
+  }
+  let expected = film_core::checked_mul_i64(film_core::checked_mul_i64(width.to_int64(), height.to_int64())?, 4L)?
+  if a_rgba.length().to_int64() != expected || b_rgba.length().to_int64() != expected {
+    return Err("compute_psnr_ssim: buffer size mismatch")
+  }
+  let n = a_rgba.length()
+  let mut same = true
+  let mut i = 0
+  while i < n {
+    if a_rgba[i] != b_rgba[i] {
+      same = false
+      break
+    }
+    i = i + 1
+  }
+  if same {
+    return Ok(PerceptualMetrics::{ exact_match: true, psnr_db: 100.0, ssim: 1.0 })
+  }
+  let channels = if include_alpha { 4 } else { 3 }
+  let px_count = width.to_int64() * height.to_int64()
+  let mut sq_sum = 0.0
+  let mut p = 0
+  while p < n {
+    let dr = ((a_rgba[p].to_int() & 0xFF) - (b_rgba[p].to_int() & 0xFF)).to_double()
+    let dg = ((a_rgba[p + 1].to_int() & 0xFF) - (b_rgba[p + 1].to_int() & 0xFF)).to_double()
+    let db = ((a_rgba[p + 2].to_int() & 0xFF) - (b_rgba[p + 2].to_int() & 0xFF)).to_double()
+    sq_sum = sq_sum + dr * dr + dg * dg + db * db
+    if include_alpha {
+      let da = ((a_rgba[p + 3].to_int() & 0xFF) - (b_rgba[p + 3].to_int() & 0xFF)).to_double()
+      sq_sum = sq_sum + da * da
+    }
+    p = p + 4
+  }
+  let mse = sq_sum / (px_count.to_double() * channels.to_double())
+  let psnr = if mse <= 0.0 {
+    100.0
+  } else {
+    let raw = 10.0 * ((255.0 * 255.0 / mse).ln() / 2.30258509299404568402)
+    if raw > 100.0 { 100.0 } else { raw }
+  }
+
+  let c1 = 6.5025 // (0.01 * 255)^2
+  let c2 = 58.5225 // (0.03 * 255)^2
+  let win = 8
+  let mut ssim_sum = 0.0
+  let mut win_count = 0
+  let mut by = 0
+  while by < height {
+    let y_end = if by + win < height { by + win } else { height }
+    let mut bx = 0
+    while bx < width {
+      let x_end = if bx + win < width { bx + win } else { width }
+      let cnt = ((y_end - by) * (x_end - bx)).to_double()
+      let mut sum_a = 0.0
+      let mut sum_b = 0.0
+      let mut y = by
+      while y < y_end {
+        let mut x = bx
+        while x < x_end {
+          let off = (y * width + x) * 4
+          let la = 0.2126 * (a_rgba[off].to_int() & 0xFF).to_double() +
+            0.7152 * (a_rgba[off + 1].to_int() & 0xFF).to_double() +
+            0.0722 * (a_rgba[off + 2].to_int() & 0xFF).to_double()
+          let lb = 0.2126 * (b_rgba[off].to_int() & 0xFF).to_double() +
+            0.7152 * (b_rgba[off + 1].to_int() & 0xFF).to_double() +
+            0.0722 * (b_rgba[off + 2].to_int() & 0xFF).to_double()
+          sum_a = sum_a + la
+          sum_b = sum_b + lb
+          x = x + 1
+        }
+        y = y + 1
+      }
+      let mu_a = sum_a / cnt
+      let mu_b = sum_b / cnt
+      let mut var_a = 0.0
+      let mut var_b = 0.0
+      let mut cov_ab = 0.0
+      let mut sum_aa = 0.0
+      let mut sum_ab = 0.0
+      y = by
+      while y < y_end {
+        let mut x = bx
+        while x < x_end {
+          let off = (y * width + x) * 4
+          let la = 0.2126 * (a_rgba[off].to_int() & 0xFF).to_double() +
+            0.7152 * (a_rgba[off + 1].to_int() & 0xFF).to_double() +
+            0.0722 * (a_rgba[off + 2].to_int() & 0xFF).to_double()
+          let lb = 0.2126 * (b_rgba[off].to_int() & 0xFF).to_double() +
+            0.7152 * (b_rgba[off + 1].to_int() & 0xFF).to_double() +
+            0.0722 * (b_rgba[off + 2].to_int() & 0xFF).to_double()
+          let da = la - mu_a
+          let db = lb - mu_b
+          var_a = var_a + da * da
+          var_b = var_b + db * db
+          cov_ab = cov_ab + da * db
+          if include_alpha {
+            sum_aa = sum_aa + (a_rgba[off + 3].to_int() & 0xFF).to_double()
+            sum_ab = sum_ab + (b_rgba[off + 3].to_int() & 0xFF).to_double()
+          }
+          x = x + 1
+        }
+        y = y + 1
+      }
+      let denom = if cnt > 1.0 { cnt - 1.0 } else { 1.0 }
+      let va = var_a / denom
+      let vb = var_b / denom
+      let cov = cov_ab / denom
+      let num_s = (2.0 * mu_a * mu_b + c1) * (2.0 * cov + c2)
+      let den_s = (mu_a * mu_a + mu_b * mu_b + c1) * (va + vb + c2)
+      let mut blk_ssim = if den_s > 0.0 { num_s / den_s } else { 1.0 }
+      if include_alpha {
+        let maa = sum_aa / cnt
+        let mab = sum_ab / cnt
+        let mut vaa = 0.0
+        let mut vab = 0.0
+        let mut cava = 0.0
+        y = by
+        while y < y_end {
+          let mut x = bx
+          while x < x_end {
+            let off = (y * width + x) * 4
+            let daa = (a_rgba[off + 3].to_int() & 0xFF).to_double() - maa
+            let dab = (b_rgba[off + 3].to_int() & 0xFF).to_double() - mab
+            vaa = vaa + daa * daa
+            vab = vab + dab * dab
+            cava = cava + daa * dab
+            x = x + 1
+          }
+          y = y + 1
+        }
+        let na = (2.0 * maa * mab + c1) * (2.0 * (cava / denom) + c2)
+        let da_s = (maa * maa + mab * mab + c1) * ((vaa / denom) + (vab / denom) + c2)
+        let a_ssim = if da_s > 0.0 { na / da_s } else { 1.0 }
+        if a_ssim < blk_ssim { blk_ssim = a_ssim }
+      }
+      ssim_sum = ssim_sum + blk_ssim
+      win_count = win_count + 1
+      bx = bx + win
+    }
+    by = by + win
+  }
+  let raw_mean = if win_count > 0 { ssim_sum / win_count.to_double() } else { 1.0 }
+  let mean_ssim = if raw_mean < -1.0 { -1.0 } else if raw_mean > 1.0 { 1.0 } else { raw_mean }
+  Ok(PerceptualMetrics::{ exact_match: false, psnr_db: psnr, ssim: mean_ssim })
+}
 
 pub struct ProofReport {
   pub spec_id : String
@@ -24,6 +188,9 @@ pub struct ProofReport {
   pub audio_sha256 : String
   pub combined_sha256 : String
   pub deterministic : Bool
+  pub mode : String
+  pub min_psnr_db : Double
+  pub min_ssim : Double
 }
 
 pub fn ProofReport::to_json(self : ProofReport) -> String {
@@ -39,7 +206,10 @@ pub fn ProofReport::to_json(self : ProofReport) -> String {
   "\"frame_hashes\":" + json_str_array(self.frame_hashes) + "," +
   "\"audio_sha256\":" + json_esc(self.audio_sha256) + "," +
   "\"combined_sha256\":" + json_esc(self.combined_sha256) + "," +
-  "\"deterministic\":" + (if self.deterministic { "true" } else { "false" }) +
+  "\"deterministic\":" + (if self.deterministic { "true" } else { "false" }) + "," +
+  "\"mode\":" + json_esc(self.mode) + "," +
+  "\"min_psnr_db\":" + fmt_fixed(self.min_psnr_db, 3) + "," +
+  "\"min_ssim\":" + fmt_fixed(self.min_ssim, 5) +
   "}"
 }
 
@@ -97,18 +267,271 @@ fn run_proof_pass(
   Ok((hashes, audio_hash, combined.finish_hex()))
 }
 
+struct ProofEnhancerCaps {
+  caps : film_enhance::EnhancerCaps
+  out_w : Int
+  out_h : Int
+}
+
+fn check_proof_caps_match(a : ProofEnhancerCaps, b : ProofEnhancerCaps) -> Result[Unit, String] {
+  if !film_enhance::caps_equal(a.caps, b.caps) || a.out_w != b.out_w || a.out_h != b.out_h {
+    return Err("enhancer capabilities changed between cold proof passes")
+  }
+  Ok(())
+}
+
+fn close_proof_err(w : World, session : film_enhance::EnhancerSession, primary : String) -> String {
+  match session.close_checked(w) {
+    Ok(()) => primary
+    Err(ce) => primary + "; cleanup error: " + ce
+  }
+}
+
+fn hash_proof_subframe(out_frame_idx : Int, time_ns : Int64, rgba : Bytes) -> String {
+  let h = Sha256::new()
+  let meta = "f=" + out_frame_idx.to_string() + ";t=" + time_ns.to_string() + ";"
+  h.update(meta.to_bytes())
+  h.update(rgba)
+  h.finish_hex()
+}
+
+fn run_proof_pass_with_enhancer(
+  w : World,
+  spec : film_host::FilmSpec,
+  params : film_core::ParamValues,
+  frames : Array[Int],
+  enhancer_cmd : Array[String],
+  timeout_ms : Int,
+) -> Result[(Array[Int], Array[Bytes], Array[String], String, String, ProofEnhancerCaps, Int, Int), String] {
+  cold_reset_ui_caches()
+  let (pw, ph, total) = validate_spec_geometry(spec)?
+  let session = film_enhance::EnhancerSession::start(w, enhancer_cmd, timeout_ms=timeout_ms)?
+  let out_w = match film_enhance::scale_dim(pw, session.caps.scale) {
+    Ok(v) => v
+    Err(e) => return Err(close_proof_err(w, session, e))
+  }
+  let out_h = match film_enhance::scale_dim(ph, session.caps.scale) {
+    Ok(v) => v
+    Err(e) => return Err(close_proof_err(w, session, e))
+  }
+  let fps_mult = session.caps.fps_mult
+  let out_fps_num_i64 = match film_core::checked_mul_i64(spec.fps_num.to_int64(), fps_mult.to_int64()) {
+    Ok(v) if v > 0L && v <= 2147483647L => v
+    _ => return Err(close_proof_err(w, session, "enhanced proof fps_num overflows Int32"))
+  }
+  let out_total_i64 = match film_core::checked_mul_i64(total.to_int64(), fps_mult.to_int64()) {
+    Ok(v) if v > 0L && v <= 2147483647L => v
+    _ => return Err(close_proof_err(w, session, "enhanced proof total_frames overflows Int32"))
+  }
+  let p_caps = ProofEnhancerCaps::{
+    caps: session.caps,
+    out_w,
+    out_h,
+  }
+  let out_frames : Array[Int] = []
+  let raw_frames : Array[Bytes] = []
+  let hashes : Array[String] = []
+  let combined = Sha256::new()
+  for f in frames {
+    match session.init(w, pw, ph, out_w, out_h, spec.fps_num, spec.fps_den, transparent=false) {
+      Ok(()) => ()
+      Err(e) => return Err(close_proof_err(w, session, e))
+    }
+    let halo = match film_enhance::compute_halo_plan(
+      total, f, f + 1, session.caps.warmup_frames, session.caps.lookahead_frames,
+      spec.fps_num, spec.fps_den, 1.0, spec.cuts,
+    ) {
+      Ok(h) => h
+      Err(e) => return Err(close_proof_err(w, session, e))
+    }
+    let tracker = match film_enhance::EmitOrderTracker::new(
+      halo.render_start, halo.render_end, f, f + 1,
+      fps_mult, spec.fps_num, spec.fps_den, 1.0,
+    ) {
+      Ok(tr) => tr
+      Err(e) => return Err(close_proof_err(w, session, e))
+    }
+    // Single-frame halo is already clamped at cut boundaries so no mid-stream cut occurs here.
+    for st in halo.steps {
+      let src_rgba = match film_host::render_still_rgba(spec, st.time_ns, params) {
+        Ok(b) => b
+        Err(e) => return Err(close_proof_err(w, session, e))
+      }
+      let guide = film_enhance::FrameGuide::{
+        frame_index: st.src_frame,
+        time_ns: st.time_ns,
+        dt_ns: st.dt_ns,
+        reset_history: st.reset_history,
+        is_cut: st.is_cut,
+        is_warmup: st.is_warmup,
+        is_lookahead: st.is_lookahead,
+        render_w: pw,
+        render_h: ph,
+        out_w,
+        out_h,
+        exposure: 1.0,
+        jitter_x: 0.0,
+        jitter_y: 0.0,
+        fps_num: spec.fps_num,
+        fps_den: spec.fps_den,
+      }
+      let em = match session.process_frame(w, guide, src_rgba) {
+        Ok(es) => es
+        Err(e) => return Err(close_proof_err(w, session, e))
+      }
+      for ef in em {
+        let (in_chunk, sub, canon_t) = match tracker.accept(ef.frame_index, ef.time_ns) {
+          Ok(v) => v
+          Err(e) => return Err(close_proof_err(w, session, e))
+        }
+        if in_chunk {
+          let out_idx = f * fps_mult + sub
+          let h = hash_proof_subframe(out_idx, canon_t, ef.rgba)
+          out_frames.push(out_idx)
+          raw_frames.push(ef.rgba)
+          hashes.push(h)
+          combined.update(h.to_bytes())
+        }
+      }
+    }
+    let end_limit = session.max_flush_rounds(remaining_subframes=tracker.remaining_subframes())
+    match session.drain_flush_each(w, end_limit, fn(ef : film_enhance::EmittedFrame) -> Result[Unit, String] {
+      let (in_chunk, sub, canon_t) = tracker.accept(ef.frame_index, ef.time_ns)?
+      if in_chunk {
+        let out_idx = f * fps_mult + sub
+        let h = hash_proof_subframe(out_idx, canon_t, ef.rgba)
+        out_frames.push(out_idx)
+        raw_frames.push(ef.rgba)
+        hashes.push(h)
+        combined.update(h.to_bytes())
+      }
+      Ok(())
+    }) {
+      Ok(()) => ()
+      Err(e) => return Err(close_proof_err(w, session, e))
+    }
+    match tracker.finish() {
+      Ok(()) => ()
+      Err(e) => return Err(close_proof_err(w, session, e))
+    }
+  }
+  session.close_checked(w)?
+  let audio_hash = match spec.audio {
+    Some(gen) => {
+      let raw_buf = gen(params)
+      let mr = film_audio::try_master_loudness(raw_buf, target_lufs=-16.0, ceiling_dbtp=-1.5)?
+      let wav = mr.buffer.try_to_wav_bytes()?
+      let h = sha256_bytes(wav)
+      combined.update(h.to_bytes())
+      h
+    }
+    None => ""
+  }
+  Ok((out_frames, raw_frames, hashes, audio_hash, combined.finish_hex(), p_caps, out_fps_num_i64.to_int(), out_total_i64.to_int()))
+}
+
 /// Render sample frames and mastered optional audio twice from cold state (resetting glyph atlas,
-/// shape cache, image cache, and app fonts between passes) and verify identical SHA-256 hashes.
+/// shape cache, image cache, and app fonts between passes).
+/// With deterministic specs/workers, verifies byte-exact SHA-256 identity.
+/// With non-deterministic enhancers (`caps.deterministic == false`), fails unless `perceptual=true`,
+/// in which case verifies PSNR/SSIM lower bounds AND byte-exact audio SHA-256.
 pub fn generate_proof_receipt(
   w : World,
   spec : film_host::FilmSpec,
   params : film_core::ParamValues,
   out_json : String,
   protected_inputs : Array[String] = [],
+  enhancer_cmd : Array[String] = [],
+  enhancer_timeout_ms : Int = 60000,
+  perceptual : Bool = false,
+  min_psnr : Double = 38.0,
+  min_ssim : Double = 0.98,
 ) -> Result[ProofReport, String] {
-  film_encode::check_no_path_collisions(w, protected_inputs, [out_json])?
+  let protected_all : Array[String] = []
+  for p in protected_inputs { protected_all.push(p) }
+  if enhancer_cmd.length() > 0 {
+    for wp in film_enhance::protected_worker_paths(w, enhancer_cmd) {
+      protected_all.push(wp)
+    }
+  }
+  film_encode::check_no_path_collisions(w, protected_all, [out_json])?
   let (pw, ph, total) = validate_spec_geometry(spec)?
   let frames = proof_sample_frames(total)
+  if enhancer_cmd.length() > 0 {
+    let (of1, r1, h1, a1, c1, caps1, out_fps_num, out_total) = run_proof_pass_with_enhancer(
+      w, spec, params, frames, enhancer_cmd, enhancer_timeout_ms,
+    )?
+    if !caps1.caps.deterministic && !perceptual {
+      return Err("enhancer declares deterministic=false; pass --perceptual to verify bounded perceptual bounds instead of claiming byte-exact determinism")
+    }
+    let (of2, r2, h2, a2, c2, caps2, out_fps_num2, out_total2) = run_proof_pass_with_enhancer(
+      w, spec, params, frames, enhancer_cmd, enhancer_timeout_ms,
+    )?
+    check_proof_caps_match(caps1, caps2)?
+    if out_fps_num != out_fps_num2 || out_total != out_total2 || of1.length() != of2.length() {
+      return Err("enhancer proof output timeline changed between cold passes")
+    }
+    for i in 0..<of1.length() {
+      if of1[i] != of2[i] {
+        return Err("enhancer proof output frame index mismatch between cold passes")
+      }
+    }
+    if a1 != a2 {
+      return Err("non-deterministic audio render detected: run1=" + a1 + " run2=" + a2)
+    }
+    let mut worst_psnr = 100.0
+    let mut worst_ssim = 1.0
+    if caps1.caps.deterministic {
+      for i in 0..<of1.length() {
+        if h1[i] != h2[i] {
+          return Err(
+            "non-deterministic frame render detected at output frame " + of1[i].to_string() +
+            ": run1=" + h1[i] + " run2=" + h2[i],
+          )
+        }
+      }
+      if c1 != c2 {
+        return Err("non-deterministic combined proof hash")
+      }
+    } else {
+      for i in 0..<of1.length() {
+        let m = compute_psnr_ssim(caps1.out_w, caps1.out_h, r1[i], r2[i], include_alpha=false)?
+        if m.psnr_db < worst_psnr { worst_psnr = m.psnr_db }
+        if m.ssim < worst_ssim { worst_ssim = m.ssim }
+      }
+      if worst_psnr < min_psnr || worst_ssim < min_ssim {
+        return Err(
+          "perceptual proof failed: min_psnr_db=" + fmt_fixed(worst_psnr, 2) +
+          " (need >= " + fmt_fixed(min_psnr, 2) + "), min_ssim=" + fmt_fixed(worst_ssim, 4) +
+          " (need >= " + fmt_fixed(min_ssim, 4) + ")",
+        )
+      }
+    }
+    let probe = film_encode::probe_encoders()
+    let mode = if caps1.caps.deterministic { "deterministic" } else { "bounded_perceptual" }
+    let rep = ProofReport::{
+      spec_id: spec.id,
+      out_json,
+      width: caps1.out_w,
+      height: caps1.out_h,
+      fps_num: out_fps_num,
+      fps_den: spec.fps_den,
+      total_frames: out_total,
+      sample_frames: of1,
+      frame_hashes: h1,
+      audio_sha256: a1,
+      combined_sha256: c1,
+      deterministic: caps1.caps.deterministic,
+      mode,
+      min_psnr_db: worst_psnr,
+      min_ssim: worst_ssim,
+    }
+    let raw = rep.to_json()
+    let receipt = raw.slice(0, raw.length() - 1) + ",\"encoders\":" + probe.to_json() + "}\n"
+    atomic_write_bytes(w, out_json, receipt.to_bytes())?
+    return Ok(rep)
+  }
+
   let (h1, a1, c1) = run_proof_pass(spec, params, frames)?
   let (h2, a2, c2) = run_proof_pass(spec, params, frames)?
   for i in 0..<frames.length() {
@@ -139,6 +562,9 @@ pub fn generate_proof_receipt(
     audio_sha256: a1,
     combined_sha256: c1,
     deterministic: true,
+    mode: "deterministic",
+    min_psnr_db: 100.0,
+    min_ssim: 1.0,
   }
   let raw = rep.to_json()
   let receipt = raw.slice(0, raw.length() - 1) + ",\"encoders\":" + probe.to_json() + "}\n"
@@ -212,6 +638,9 @@ pub fn catalog_json(query : String = "") -> String {
     cat_entry("chisel_to_scene", "film_3d Chisel-Pipe CAD DSL to ThreeP Object3D scene graph", ",\"package\":\"film_3d\""),
     cat_entry("install_studio_ibl", "film_3d procedural softbox PMREM IBL presets", ",\"package\":\"film_3d\""),
     cat_entry("project_to_2d", "film_3d sub-pixel 3D world point projection into 2D canvas coordinates", ",\"package\":\"film_3d\""),
+    cat_entry("EnhancerSession", "film_enhance out-of-process NDJSON v1 + SharedMap frame enhancer session", ",\"package\":\"film_enhance\""),
+    cat_entry("HaloPlan", "film_enhance cut-clamped preroll warmup & lookahead chunk scheduler", ",\"package\":\"film_enhance\""),
+    cat_entry("ShmRing", "film_enhance 64-byte-aligned preallocated cross-process SharedMap frame ring", ",\"package\":\"film_enhance\""),
   ]
   let easings = [
     cat_entry("ease_linear", "Linear interpolation ramp", ",\"kind\":\"easing\""),
@@ -259,7 +688,9 @@ pub fn catalog_json(query : String = "") -> String {
     cat_entry("diff", "Lossless image diff (+heatmap) or video frame+packet SHA-256 diff", ",\"usage\":\"invar-film diff <before> <after> [--video] [--heatmap out.png] [--json]\""),
     cat_entry("lab", "Synthesize synchronized side-by-side A/B comparison MP4", ",\"usage\":\"invar-film lab <before.mp4> <after.mp4> --out ab.mp4 [--json]\""),
     cat_entry("qa", "Run WCAG 2.3.1 flicker, dead-frame, spike, real luma_range, embedded audio, loudness, mid-clip skew, loop, and A/V sync QA", ",\"usage\":\"invar-film qa <video> [--audio-wav path] [--loop] [--require-audio] [--target-lufs val] [--lufs-tol tol] [--expect-white-255] [--json]\""),
-    cat_entry("proof", "Cold double-run determinism verification receipt JSON", ",\"usage\":\"invar-film proof <example> [--set k=v] [--params-json path] --out proof.json [--json]\""),
+    cat_entry("proof", "Cold double-run determinism or bounded perceptual verification receipt JSON", ",\"usage\":\"invar-film proof <example> [--set k=v] [--params-json path] [--enhancer path] [--enhancer-arg arg] [--perceptual] [--min-psnr dB] [--min-ssim val] --out proof.json [--json]\""),
+    cat_entry("enhance", "Enhance an existing video file via an external NDJSON v1 + SharedMap worker while preserving original audio", ",\"usage\":\"invar-film enhance <input.mp4> --enhancer <path> [--enhancer-arg <arg> ...] [--profile p] [--cuts ms1,ms2] [--chunk k/N] --out output.mp4 [--json]\""),
+    cat_entry("worker-ref", "Run the built-in pure-Pion reference NDJSON v1 + SharedMap enhancer worker on stdio", ",\"usage\":\"invar-film worker-ref --mode <passthrough|upscale2x|interp2x|temporal_ema|non_det|opaque_only>\""),
     cat_entry("catalog", "List templates, examples, primitives, easings, palettes, profiles, and CLI commands", ",\"usage\":\"invar-film catalog [query] [--json]\""),
     cat_entry("project", "Render multi-clip JSON NLE with linear-light crossfade and mastered audio mix", ",\"usage\":\"invar-film project <project.json> --out final.mp4 [--json]\""),
   ]

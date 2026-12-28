@@ -1,0 +1,703 @@
+// Standalone external video enhancement (`invar-film enhance`) using pure-Pion
+// `ffmpeg::Reader` decoding, HaloPlan preroll/lookahead scheduling, `EnhancerSession`,
+// `film_encode::open_video_writer`, lossless original audio preservation, and atomic commit.
+
+import "ffmpeg"
+import "film_core"
+import "film_encode"
+import "film_enhance"
+import "film_host"
+import "fs"
+
+pub struct EnhanceVideoReport {
+  pub input_path : String
+  pub out_path : String
+  pub in_width : Int
+  pub in_height : Int
+  pub out_width : Int
+  pub out_height : Int
+  pub in_fps_num : Int
+  pub in_fps_den : Int
+  pub out_fps_num : Int
+  pub frames_in : Int
+  pub frames_out : Int
+  pub audio_preserved : Bool
+  pub enhancer_name : String
+  pub encoder : String
+}
+
+pub fn EnhanceVideoReport::to_json(self : EnhanceVideoReport) -> String {
+  "{" +
+  "\"input_path\":" + json_esc(self.input_path) + "," +
+  "\"out_path\":" + json_esc(self.out_path) + "," +
+  "\"in_width\":" + self.in_width.to_string() + "," +
+  "\"in_height\":" + self.in_height.to_string() + "," +
+  "\"out_width\":" + self.out_width.to_string() + "," +
+  "\"out_height\":" + self.out_height.to_string() + "," +
+  "\"in_fps_num\":" + self.in_fps_num.to_string() + "," +
+  "\"in_fps_den\":" + self.in_fps_den.to_string() + "," +
+  "\"out_fps_num\":" + self.out_fps_num.to_string() + "," +
+  "\"frames_in\":" + self.frames_in.to_string() + "," +
+  "\"frames_out\":" + self.frames_out.to_string() + "," +
+  "\"audio_preserved\":" + (if self.audio_preserved { "true" } else { "false" }) + "," +
+  "\"enhancer_name\":" + json_esc(self.enhancer_name) + "," +
+  "\"encoder\":" + json_esc(self.encoder) +
+  "}"
+}
+
+pub fn parse_cuts_ms(raw : String) -> Result[Array[film_core::CutWindow], String] {
+  let trimmed = raw.trim()
+  if trimmed.is_empty() {
+    return Ok([])
+  }
+  let cuts : Array[film_core::CutWindow] = []
+  let parts = trimmed.split(",")
+  for p in parts {
+    let tok = p.trim()
+    if tok.is_empty() {
+      continue
+    }
+    match tok.to_double() {
+      Some(ms) if film_core::is_finite(ms) && ms >= 0.0 => {
+        let ns_f = ms * 1000000.0
+        if !film_core::is_finite(ns_f) || ns_f > 9000000000000000000.0 {
+          return Err("invalid --cuts value '" + tok + "' (nanosecond timestamp out of Int64 range)")
+        }
+        let t_ns = (ns_f + 0.5).to_int64()
+        cuts.push(film_core::cut_window(t_ns, t_ns, "cut@" + tok))
+      }
+      _ => return Err("invalid --cuts value '" + tok + "' (expected non-negative milliseconds)")
+    }
+  }
+  Ok(cuts)
+}
+
+fn enh_file_ext(path : String) -> String {
+  let mut last_dot = -1
+  let mut last_slash = -1
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 47 { last_slash = i }
+    if c == 46 { last_dot = i }
+  }
+  if last_dot > last_slash {
+    path.slice(last_dot, path.length())
+  } else {
+    ".mp4"
+  }
+}
+
+fn cleanup_enh_tmp(w : World, tmp_dir : String, f1 : String, f2 : String) -> Unit {
+  if !f1.is_empty() { let _ = fs::remove_file(w, f1) }
+  if !f2.is_empty() { let _ = fs::remove_file(w, f2) }
+  if !tmp_dir.is_empty() { let _ = fs::remove_dir(w, tmp_dir) }
+}
+
+fn close_enh_err(w : World, session : film_enhance::EnhancerSession, primary : String) -> String {
+  match session.close_checked(w) {
+    Ok(()) => primary
+    Err(ce) => primary + "; cleanup error: " + ce
+  }
+}
+
+fn find_first_audio_stream(info : ffmpeg::MediaInfo) -> Option[ffmpeg::StreamInfo] {
+  for st in info.streams {
+    if st.kind == ffmpeg::StreamKind::Audio {
+      return Some(st)
+    }
+  }
+  None
+}
+
+fn first_decoded_stream_pts_us(path : String, want_video : Bool) -> Result[Option[Int64], String] {
+  let ro = ffmpeg::ReadOptions::{
+    ..ffmpeg::read_options(),
+    video: want_video,
+    audio: !want_video,
+    sample_format: ffmpeg::SampleFormat::F32,
+  }
+  let reader = match ffmpeg::Reader::open(path, ro) {
+    Ok(r) => r
+    Err(e) => return Err("failed to open media reader for '" + path + "': " + e.message())
+  }
+  let res = match reader.read_frame() {
+    Ok(Some(ffmpeg::Frame::Video(vf))) => Ok(Some(vf.pts_us))
+    Ok(Some(ffmpeg::Frame::Audio(af))) => Ok(Some(af.pts_us))
+    Ok(Some(_)) => Ok(None)
+    Ok(None) => Ok(None)
+    Err(e) => Err("failed reading first decoded frame PTS for '" + path + "': " + e.message())
+  }
+  let _ = reader.close()
+  res
+}
+
+fn check_av_start_alignment(path : String, _v_idx : Int, _a_idx : Int) -> Result[Int64, String] {
+  // Compare decoded presentation timestamps rather than raw packet PTS so codec priming
+  // packets (e.g. AAC -1024/48000 = -21333 us or Opus pre-skip) do not trigger false rejections,
+  // while genuine non-zero A/V presentation offsets (e.g. video +50 ms vs audio 0 ms) still fail.
+  let v_pts = match first_decoded_stream_pts_us(path, true)? {
+    Some(p) => p
+    None => return Err("input video stream has no start PTS timestamp (cannot verify audio/video sync)")
+  }
+  let a_pts = match first_decoded_stream_pts_us(path, false)? {
+    Some(p) => p
+    None => return Err("input audio stream has no start PTS timestamp (cannot verify audio/video sync)")
+  }
+  let diff = if v_pts > a_pts { v_pts - a_pts } else { a_pts - v_pts }
+  if diff > 1000L {
+    return Err(
+      "input video/audio start offset is not zero-aligned (video_pts_us=" +
+      v_pts.to_string() + ", audio_pts_us=" + a_pts.to_string() +
+      ", delta_us=" + diff.to_string() +
+      "); refusing to remux original audio with zero-based enhanced video",
+    )
+  }
+  Ok(a_pts)
+}
+
+fn select_transparent_video_decoder(codec : String) -> Result[String, String] {
+  if codec == "vp9" {
+    if !ffmpeg::has_decoder("libvpx-vp9") {
+      return Err("transparent VP9 input requires decoder 'libvpx-vp9', which is unavailable in this FFmpeg build")
+    }
+    Ok("libvpx-vp9")
+  } else if codec == "vp8" {
+    if !ffmpeg::has_decoder("libvpx") {
+      return Err("transparent VP8 input requires decoder 'libvpx', which is unavailable in this FFmpeg build")
+    }
+    Ok("libvpx")
+  } else {
+    Ok("")
+  }
+}
+
+/// Enhance an existing video file via an out-of-process NDJSON v1 + SharedMap enhancer worker.
+/// Rejects colliding input/output/worker paths, requires constant frame rate (CFR) inputs,
+/// validates alpha support when `transparent=true`, honors `--chunk k/N` and `--cuts ms1,ms2`,
+/// preserves the original audio stream losslessly via `film_encode::join_clips`, and commits atomically.
+pub fn enhance_video_file(
+  w : World,
+  input_path : String,
+  out_path : String,
+  enhancer_cmd : Array[String],
+  profile : film_encode::EncodeProfile = film_encode::EncodeProfile::High,
+  cuts : Array[film_core::CutWindow] = [],
+  chunk_spec : String = "",
+  timeout_ms : Int = 60000,
+  transparent : Bool = false,
+) -> Result[EnhanceVideoReport, String] {
+  if input_path.is_empty() || out_path.is_empty() {
+    return Err("enhance requires non-empty input and output paths")
+  }
+  if enhancer_cmd.length() == 0 {
+    return Err("enhance requires --enhancer <path>")
+  }
+  if profile.is_image() {
+    return Err("enhance expects a video encode profile, got '" + profile.name() + "'")
+  }
+  if transparent && !profile.supports_alpha() {
+    return Err("--transparent requires an alpha-capable profile (prores4444 or webm-alpha), got '" + profile.name() + "'")
+  }
+  let protected_in : Array[String] = [input_path]
+  for wp in film_enhance::protected_worker_paths(w, enhancer_cmd) {
+    protected_in.push(wp)
+  }
+  film_encode::check_no_path_collisions(w, protected_in, [out_path])?
+
+  let info = match ffmpeg::probe(input_path) {
+    Ok(i) => i
+    Err(e) => return Err("failed to probe input video '" + input_path + "': " + e.message())
+  }
+  let v_stream = find_primary_video_stream(info)?
+  let in_w = v_stream.width
+  let in_h = v_stream.height
+  if in_w <= 0 || in_h <= 0 {
+    return Err("input video has invalid dimensions")
+  }
+  if v_stream.fps_num <= 0 || v_stream.fps_den <= 0 {
+    return Err("input video has missing or invalid frame rate metadata (refusing silent 30/1 fallback)")
+  }
+  let fps_num = v_stream.fps_num
+  let fps_den = v_stream.fps_den
+  let total_frames = count_video_packets(input_path, v_stream.index)?
+  if total_frames <= 0 {
+    return Err("input video contains no decodable video frames")
+  }
+  let is_chunk = !chunk_spec.is_empty()
+  let (start_f, end_f) = if is_chunk {
+    let (k, n) = film_host::parse_chunk_spec(chunk_spec)?
+    film_host::chunk_frame_range(total_frames, k, n)?
+  } else {
+    (0, total_frames)
+  }
+
+  let v_decoder = if transparent {
+    select_transparent_video_decoder(v_stream.codec)?
+  } else {
+    ""
+  }
+  let want_audio = has_audio_stream(info) && !is_chunk && profile != film_encode::EncodeProfile::Gif
+  let mut first_a_pts_us = 0L
+  if want_audio {
+    match find_first_audio_stream(info) {
+      Some(a_st) => {
+        first_a_pts_us = check_av_start_alignment(input_path, v_stream.index, a_st.index)?
+      }
+      None => ()
+    }
+  }
+
+  let session = film_enhance::EnhancerSession::start(w, enhancer_cmd, timeout_ms=timeout_ms)?
+  match film_enhance::validate_enhancer_transparent(session.caps, transparent) {
+    Ok(()) => ()
+    Err(e) => return Err(close_enh_err(w, session, e))
+  }
+  let out_w = match film_enhance::scale_dim(in_w, session.caps.scale) {
+    Ok(v) => v
+    Err(e) => return Err(close_enh_err(w, session, e))
+  }
+  let out_h = match film_enhance::scale_dim(in_h, session.caps.scale) {
+    Ok(v) => v
+    Err(e) => return Err(close_enh_err(w, session, e))
+  }
+  match profile {
+    Draft | High => {
+      if out_w % 2 != 0 || out_h % 2 != 0 {
+        let msg = "enhanced output dimensions " + out_w.to_string() + "x" + out_h.to_string() +
+          " must be even for H.264 profile '" + profile.name() + "'"
+        return Err(close_enh_err(w, session, msg))
+      }
+    }
+    _ => ()
+  }
+  let fps_prod = match film_core::checked_mul_i64(fps_num.to_int64(), session.caps.fps_mult.to_int64()) {
+    Ok(v) if v > 0L && v <= 2147483647L => v.to_int()
+    _ => return Err(close_enh_err(w, session, "enhanced fps_num overflows Int32"))
+  }
+  let halo = match film_enhance::compute_halo_plan(
+    total_frames, start_f, end_f, session.caps.warmup_frames, session.caps.lookahead_frames,
+    fps_num, fps_den, 1.0, cuts,
+  ) {
+    Ok(h) => h
+    Err(e) => return Err(close_enh_err(w, session, e))
+  }
+  let tracker = match film_enhance::EmitOrderTracker::new(
+    halo.render_start, halo.render_end, start_f, end_f,
+    session.caps.fps_mult, fps_num, fps_den, 1.0,
+  ) {
+    Ok(tr) => tr
+    Err(e) => return Err(close_enh_err(w, session, e))
+  }
+  match session.init(w, in_w, in_h, out_w, out_h, fps_num, fps_den, transparent=transparent) {
+    Ok(()) => ()
+    Err(e) => return Err(close_enh_err(w, session, e))
+  }
+
+  match ensure_parent_dir(w, out_path) {
+    Ok(()) => ()
+    Err(e) => return Err(close_enh_err(w, session, e))
+  }
+  let tmp_dir = match film_encode::make_temp_dir_in(w, parent_dir(out_path), "fv-enhance") {
+    Ok(d) => d
+    Err(e) => return Err(close_enh_err(w, session, e))
+  }
+  let ext = enh_file_ext(out_path)
+  let tmp_video = tmp_dir + "/video" + ext
+  let tmp_final = tmp_dir + "/final" + ext
+
+  let ro = if v_decoder.is_empty() {
+    ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: true, audio: false }
+  } else {
+    ffmpeg::ReadOptions::{
+      ..ffmpeg::read_options(),
+      video: true,
+      audio: false,
+      input: Some(ffmpeg::input(decoders=[("v", v_decoder)])),
+    }
+  }
+  let reader = match ffmpeg::Reader::open(input_path, ro) {
+    Ok(r) => r
+    Err(e) => {
+      cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+      return Err(close_enh_err(w, session, "failed to open input video '" + input_path + "': " + e.message()))
+    }
+  }
+  let wr = match film_encode::open_video_writer(tmp_video, out_w, out_h, fps_prod, fps_den, profile, 0) {
+    Ok(v) => v
+    Err(e) => {
+      let _ = reader.close()
+      cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+      return Err(close_enh_err(w, session, e))
+    }
+  }
+
+  let mut cur_frame_idx = 0
+  let mut first_pts_us = 0L
+  let mut prev_pts_us = 0L
+  let mut last_dur_us = 0L
+  let mut have_pts = false
+  let mut step_pos = 0
+  let mut frames_in = 0
+  let mut frames_out = 0
+  let mut submitted = 0
+
+  while step_pos < halo.steps.length() {
+    let st = halo.steps[step_pos]
+    if st.reset_history && submitted > 0 && session.caps.lookahead_frames > 0 {
+      let limit = session.max_flush_rounds(remaining_subframes=tracker.remaining_before(st.src_frame))
+      match session.drain_flush_each(w, limit, fn(ef : film_enhance::EmittedFrame) -> Result[Unit, String] {
+        let (in_chunk, _sub, _canon_t) = tracker.accept(ef.frame_index, ef.time_ns)?
+        if in_chunk {
+          wr.write_frame(ef.rgba)?
+          frames_out = frames_out + 1
+        }
+        Ok(())
+      }) {
+        Ok(()) => ()
+        Err(e) => {
+          wr.close()
+          let _ = reader.close()
+          cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+          return Err(close_enh_err(w, session, e))
+        }
+      }
+      match tracker.verify_up_to(st.src_frame) {
+        Ok(()) => ()
+        Err(e) => {
+          wr.close()
+          let _ = reader.close()
+          cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+          return Err(close_enh_err(w, session, e))
+        }
+      }
+    }
+    let mut decoded_rgba : Option[Bytes] = None
+    while cur_frame_idx <= st.src_frame {
+      match reader.read_frame() {
+        Ok(Some(ffmpeg::Frame::Video(vf))) => {
+          if !have_pts {
+            first_pts_us = vf.pts_us
+            have_pts = true
+          } else if !check_cfr_pts_ok(first_pts_us, cur_frame_idx, vf.pts_us, prev_pts_us, fps_num, fps_den) {
+            wr.close()
+            let _ = reader.close()
+            cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+            return Err(close_enh_err(
+              w, session,
+              "input video is not constant frame rate (VFR or PTS drift detected at frame " +
+              cur_frame_idx.to_string() + ", pts_us=" + vf.pts_us.to_string() + ")",
+            ))
+          }
+          prev_pts_us = vf.pts_us
+          last_dur_us = vf.duration_us
+          if cur_frame_idx == st.src_frame {
+            if vf.width != in_w || vf.height != in_h {
+              wr.close()
+              let _ = reader.close()
+              cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+              return Err(close_enh_err(w, session, "input video resolution changed mid-stream at frame " + cur_frame_idx.to_string()))
+            }
+            decoded_rgba = Some(vf.rgba)
+          }
+          cur_frame_idx = cur_frame_idx + 1
+        }
+        Ok(Some(_)) => ()
+        Ok(None) => break
+        Err(e) => {
+          wr.close()
+          let _ = reader.close()
+          cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+          return Err(close_enh_err(w, session, "failed decoding video frame " + cur_frame_idx.to_string() + ": " + e.message()))
+        }
+      }
+    }
+    let in_rgba = match decoded_rgba {
+      Some(b) => b
+      None => {
+        wr.close()
+        let _ = reader.close()
+        cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+        return Err(close_enh_err(w, session, "input video ended early before halo frame " + st.src_frame.to_string()))
+      }
+    }
+    frames_in = frames_in + 1
+    let guide = film_enhance::FrameGuide::{
+      frame_index: st.src_frame,
+      time_ns: st.time_ns,
+      dt_ns: st.dt_ns,
+      reset_history: st.reset_history,
+      is_cut: st.is_cut,
+      is_warmup: st.is_warmup,
+      is_lookahead: st.is_lookahead,
+      render_w: in_w,
+      render_h: in_h,
+      out_w,
+      out_h,
+      exposure: 1.0,
+      jitter_x: 0.0,
+      jitter_y: 0.0,
+      fps_num,
+      fps_den,
+    }
+    let emitted = match session.process_frame(w, guide, in_rgba) {
+      Ok(es) => es
+      Err(e) => {
+        wr.close()
+        let _ = reader.close()
+        cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+        return Err(close_enh_err(w, session, e))
+      }
+    }
+    submitted = submitted + 1
+    for ef in emitted {
+      let (in_chunk, _sub, _canon_t) = match tracker.accept(ef.frame_index, ef.time_ns) {
+        Ok(v) => v
+        Err(e) => {
+          wr.close()
+          let _ = reader.close()
+          cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+          return Err(close_enh_err(w, session, e))
+        }
+      }
+      if in_chunk {
+        match wr.write_frame(ef.rgba) {
+          Ok(()) => frames_out = frames_out + 1
+          Err(e) => {
+            wr.close()
+            let _ = reader.close()
+            cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+            return Err(close_enh_err(w, session, e))
+          }
+        }
+      }
+    }
+    step_pos = step_pos + 1
+  }
+
+  // Drain any remaining video frames after the halo window to verify CFR and packet/frame count parity.
+  while true {
+    match reader.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(vf))) => {
+        if !have_pts {
+          first_pts_us = vf.pts_us
+          have_pts = true
+        } else if !check_cfr_pts_ok(first_pts_us, cur_frame_idx, vf.pts_us, prev_pts_us, fps_num, fps_den) {
+          wr.close()
+          let _ = reader.close()
+          cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+          return Err(close_enh_err(
+            w, session,
+            "input video is not constant frame rate (VFR or PTS drift detected at frame " +
+            cur_frame_idx.to_string() + ", pts_us=" + vf.pts_us.to_string() + ")",
+          ))
+        }
+        prev_pts_us = vf.pts_us
+        last_dur_us = vf.duration_us
+        cur_frame_idx = cur_frame_idx + 1
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => break
+      Err(e) => {
+        wr.close()
+        let _ = reader.close()
+        cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+        return Err(close_enh_err(w, session, "failed decoding tail video frame " + cur_frame_idx.to_string() + ": " + e.message()))
+      }
+    }
+  }
+  let _ = reader.close()
+  if !check_cfr_last_dur_ok(last_dur_us, fps_num, fps_den) {
+    wr.close()
+    cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+    return Err(close_enh_err(w, session, "input video final frame duration is not CFR (duration_us=" + last_dur_us.to_string() + ")"))
+  }
+  if cur_frame_idx != total_frames {
+    wr.close()
+    cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+    return Err(close_enh_err(
+      w, session,
+      "input video decoded frame count (" + cur_frame_idx.to_string() +
+      ") does not match packet count (" + total_frames.to_string() + ")",
+    ))
+  }
+
+  let end_limit = session.max_flush_rounds(remaining_subframes=tracker.remaining_subframes())
+  let end_drain_res = session.drain_flush_each(w, end_limit, fn(ef : film_enhance::EmittedFrame) -> Result[Unit, String] {
+    let (in_chunk, _sub, _canon_t) = tracker.accept(ef.frame_index, ef.time_ns)?
+    if in_chunk {
+      wr.write_frame(ef.rgba)?
+      frames_out = frames_out + 1
+    }
+    Ok(())
+  })
+  let enh_name = session.caps.name
+  let close_res = session.close_checked(w)
+  match end_drain_res {
+    Ok(()) => ()
+    Err(e) => {
+      wr.close()
+      cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+      return Err(match close_res { Ok(()) => e; Err(ce) => e + "; cleanup error: " + ce })
+    }
+  }
+  match tracker.finish() {
+    Ok(()) => ()
+    Err(e) => {
+      wr.close()
+      cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+      return Err(match close_res { Ok(()) => e; Err(ce) => e + "; cleanup error: " + ce })
+    }
+  }
+  let enc_name = wr.choice.encoder
+  match wr.finish() {
+    Ok(()) => ()
+    Err(e) => {
+      cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+      return Err(match close_res { Ok(()) => e; Err(ce) => e + "; cleanup error: " + ce })
+    }
+  }
+  match close_res {
+    Ok(()) => ()
+    Err(ce) => {
+      cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+      return Err("cleanup error: " + ce)
+    }
+  }
+
+  if want_audio {
+    let diff = if first_pts_us > first_a_pts_us { first_pts_us - first_a_pts_us } else { first_a_pts_us - first_pts_us }
+    if first_pts_us != 0L || diff > 1000L {
+      cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+      return Err(
+        "decoded video/audio start offset is not zero-aligned (video_pts_us=" +
+        first_pts_us.to_string() + ", audio_pts_us=" + first_a_pts_us.to_string() +
+        "); refusing to remux original audio with zero-based enhanced video",
+      )
+    }
+  }
+  let mut audio_preserved = false
+  let commit_src = if want_audio {
+    match film_encode::join_clips(w, [tmp_video], Some(input_path), tmp_final) {
+      Ok(()) => {
+        audio_preserved = true
+        tmp_final
+      }
+      Err(e) => {
+        cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+        return Err("failed to preserve original audio track: " + e)
+      }
+    }
+  } else {
+    tmp_video
+  }
+
+  match fs::rename(w, commit_src, out_path) {
+    Ok(()) => {
+      cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+      Ok(EnhanceVideoReport::{
+        input_path,
+        out_path,
+        in_width: in_w,
+        in_height: in_h,
+        out_width: out_w,
+        out_height: out_h,
+        in_fps_num: fps_num,
+        in_fps_den: fps_den,
+        out_fps_num: fps_prod,
+        frames_in,
+        frames_out,
+        audio_preserved,
+        enhancer_name: enh_name,
+        encoder: enc_name,
+      })
+    }
+    Err(_) => {
+      cleanup_enh_tmp(w, tmp_dir, tmp_video, tmp_final)
+      Err("failed to commit enhanced video: " + out_path)
+    }
+  }
+}
+
+pub fn run_enhance_args(w : World, args : Array[String], input_idx : Int) -> Int {
+  if args.length() <= input_idx {
+    io_println(w, "error: enhance requires <input.mp4> --enhancer <path> [--enhancer-arg <arg> ...] --out <output.mp4> [--profile p] [--transparent] [--cuts ms1,ms2] [--chunk k/N] [--enhancer-timeout-ms N] [--json]")
+    return 1
+  }
+  let input_path = args[input_idx]
+  let mut out_path = ""
+  let mut enhancer_exe = ""
+  let enhancer_args : Array[String] = []
+  let mut profile = film_encode::EncodeProfile::High
+  let mut transparent = false
+  let mut cuts_raw = ""
+  let mut chunk_spec = ""
+  let mut timeout_ms = 60000
+  let mut as_json = false
+
+  let mut i = input_idx + 1
+  while i < args.length() {
+    let a = args[i]
+    if a == "--out" && i + 1 < args.length() {
+      out_path = args[i + 1]; i = i + 2
+    } else if a == "--enhancer" && i + 1 < args.length() {
+      enhancer_exe = args[i + 1]; i = i + 2
+    } else if a == "--enhancer-arg" && i + 1 < args.length() {
+      enhancer_args.push(args[i + 1]); i = i + 2
+    } else if a == "--profile" && i + 1 < args.length() {
+      match film_encode::parse_profile(args[i + 1]) {
+        Ok(p) => profile = p
+        Err(e) => { io_println(w, "error: " + e); return 1 }
+      }
+      i = i + 2
+    } else if a == "--transparent" {
+      transparent = true; i = i + 1
+    } else if a == "--cuts" && i + 1 < args.length() {
+      cuts_raw = args[i + 1]; i = i + 2
+    } else if a == "--chunk" && i + 1 < args.length() {
+      chunk_spec = args[i + 1]; i = i + 2
+    } else if a == "--enhancer-timeout-ms" && i + 1 < args.length() {
+      match args[i + 1].to_int() {
+        Some(n) if n > 0 => timeout_ms = n
+        _ => { io_println(w, "error: invalid --enhancer-timeout-ms (expected integer > 0)"); return 1 }
+      }
+      i = i + 2
+    } else if a == "--json" {
+      as_json = true; i = i + 1
+    } else {
+      io_println(w, "error: unknown enhance flag '" + a + "'"); return 1
+    }
+  }
+  if out_path.is_empty() {
+    io_println(w, "error: enhance requires --out <output>")
+    return 1
+  }
+  if enhancer_exe.is_empty() {
+    io_println(w, "error: enhance requires --enhancer <path>")
+    return 1
+  }
+  let cuts = match parse_cuts_ms(cuts_raw) {
+    Ok(cs) => cs
+    Err(e) => { io_println(w, "error: " + e); return 1 }
+  }
+  let cmd : Array[String] = [enhancer_exe]
+  for ea in enhancer_args { cmd.push(ea) }
+  match enhance_video_file(w, input_path, out_path, cmd, profile=profile, cuts=cuts, chunk_spec=chunk_spec, timeout_ms=timeout_ms, transparent=transparent) {
+    Ok(rep) => {
+      if as_json {
+        io_println(w, rep.to_json())
+      } else {
+        io_println(
+          w,
+          "enhanced: " + rep.out_path + " " +
+          rep.in_width.to_string() + "x" + rep.in_height.to_string() + "->" +
+          rep.out_width.to_string() + "x" + rep.out_height.to_string() +
+          " fps=" + rep.out_fps_num.to_string() + "/" + rep.in_fps_den.to_string() +
+          " frames=" + rep.frames_out.to_string() +
+          " audio_preserved=" + (if rep.audio_preserved { "true" } else { "false" }),
+        )
+      }
+      0
+    }
+    Err(e) => { io_println(w, "error: " + e); 1 }
+  }
+}

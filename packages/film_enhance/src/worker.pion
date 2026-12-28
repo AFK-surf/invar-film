@@ -1,0 +1,934 @@
+// Out-of-process NDJSON v1 + SharedMap enhancer session manager.
+// Spawns worker in its own process group, redirects stderr to a file to prevent pipe deadlocks,
+// enforces bounded line reads and timeouts, and guarantees full cleanup on every error path.
+
+import "film_core"
+import "fs"
+import "json"
+import "os"
+import "proc"
+import "rand"
+
+let max_line_bytes : Int = 1048576 // 1 MiB
+let stderr_tail_bytes : Int = 2048
+
+pub struct EmittedFrame {
+  pub frame_index : Int
+  pub time_ns : Int64
+  pub rgba : Bytes
+}
+
+struct LineReader {
+  buf : Array[Byte]
+  mut head : Int
+}
+
+fn LineReader::new() -> LineReader {
+  LineReader::{ buf: [], head: 0 }
+}
+
+fn LineReader::compact(self : LineReader) -> Unit {
+  if self.head == 0 {
+    return
+  }
+  if self.head >= self.buf.length() {
+    self.buf.clear()
+    self.head = 0
+    return
+  }
+  if self.head >= 4096 {
+    let kept : Array[Byte] = []
+    for i in self.head..<self.buf.length() {
+      kept.push(self.buf[i])
+    }
+    self.buf.clear()
+    for b in kept {
+      self.buf.push(b)
+    }
+    self.head = 0
+  }
+}
+
+fn LineReader::try_take_line(self : LineReader) -> Result[Option[String], String] {
+  let n = self.buf.length()
+  let mut i = self.head
+  while i < n {
+    if (self.buf[i].to_int() & 0xFF) == 10 {
+      let mut end = i
+      if end > self.head && (self.buf[end - 1].to_int() & 0xFF) == 13 {
+        end = end - 1
+      }
+      let len = end - self.head
+      if len > max_line_bytes {
+        return Err("enhancer NDJSON line exceeded 1 MiB limit")
+      }
+      let out = Bytes::new(len)
+      for j in 0..<len {
+        out[j] = self.buf[self.head + j]
+      }
+      self.head = i + 1
+      self.compact()
+      return Ok(Some(out.to_string()))
+    }
+    i = i + 1
+  }
+  if n - self.head > max_line_bytes {
+    return Err("enhancer NDJSON line exceeded 1 MiB limit without newline")
+  }
+  Ok(None)
+}
+
+fn LineReader::push_bytes(self : LineReader, chunk : Bytes) -> Unit {
+  for i in 0..<chunk.length() {
+    self.buf.push(chunk[i])
+  }
+}
+
+fn LineReader::read_line_child(
+  self : LineReader,
+  w : World,
+  child : proc::Child,
+  timeout_ms : Int,
+) -> Result[String, String] {
+  let eff_timeout = if timeout_ms <= 0 { 60000 } else { timeout_ms }
+  let deadline = proc::deadline_after(w, eff_timeout)
+  while true {
+    match self.try_take_line()? {
+      Some(line) => return Ok(line)
+      None => ()
+    }
+    let now = proc::monotonic_ms(w)
+    let rem = deadline - now
+    if rem <= 0L {
+      return Err("enhancer worker timed out after " + eff_timeout.to_string() + " ms waiting for response")
+    }
+    let wait_ms = if rem > 2147483647L { 2147483647 } else { rem.to_int() }
+    match proc::child_read_stdout_timeout(w, child, 65536, wait_ms) {
+      Ok(proc::ReadChunk::Data(chunk)) => self.push_bytes(chunk)
+      Ok(proc::ReadChunk::Timeout) => return Err("enhancer worker timed out after " + eff_timeout.to_string() + " ms")
+      Ok(proc::ReadChunk::Eof) => return Err("enhancer worker closed stdout unexpectedly (EOF)")
+      Err(e) => return Err("failed reading enhancer stdout: " + e.to_string())
+    }
+  }
+  Err("unreachable")
+}
+
+fn read_stderr_tail(w : World, path : String) -> String {
+  if path.is_empty() {
+    return ""
+  }
+  let f = match fs::open_read(w, path) {
+    Ok(file) => file
+    Err(_) => return ""
+  }
+  let file_len = match fs::seek(w, f, 0L, fs::Whence::End) {
+    Ok(v) => v
+    Err(_) => {
+      let _ = fs::close(w, f)
+      return ""
+    }
+  }
+  if file_len <= 0L {
+    let _ = fs::close(w, f)
+    return ""
+  }
+  let cap = stderr_tail_bytes.to_int64()
+  let want = if file_len > cap { cap } else { file_len }
+  let start_off = file_len - want
+  let want_i = want.to_int()
+  let data = Bytes::new(want_i)
+  let mut filled = 0
+  while filled < want_i {
+    let rem = want_i - filled
+    let chunk = if filled == 0 { data } else { Bytes::new(rem) }
+    match fs::read_at(w, f, start_off + filled.to_int64(), chunk) {
+      Ok(0) => break
+      Ok(got) => {
+        if filled > 0 {
+          chunk.blit_to(data, 0, filled, got)
+        }
+        filled = filled + got
+      }
+      Err(_) => break
+    }
+  }
+  let _ = fs::close(w, f)
+  if filled == 0 {
+    return ""
+  }
+  let mut start = 0
+  if start_off > 0L {
+    while start < filled && (data[start].to_int() & 192) == 128 {
+      start = start + 1
+    }
+  }
+  let sb = StringBuilder::new()
+  for i in start..<filled {
+    let c = data[i].to_int() & 0xFF
+    if (c < 32 && c != 10 && c != 9) || c == 127 {
+      sb.write_byte(b'?')
+    } else {
+      sb.write_byte(data[i])
+    }
+  }
+  let txt = sb.to_string().trim()
+  if txt.is_empty() { "" } else { "; stderr:\n" + txt }
+}
+
+fn json_esc_str(s : String) -> String {
+  let sb = StringBuilder::new()
+  json::write_json_string(sb, s)
+  sb.to_string()
+}
+
+fn json_field_get(fields : Array[json::JsonField], key : String) -> Option[json::JsonValue] {
+  for f in fields {
+    if f.key == key {
+      return Some(f.value)
+    }
+  }
+  None
+}
+
+fn json_req_obj(text : String, ctx : String) -> Result[Array[json::JsonField], String] {
+  let v = match json::parse(text) {
+    Ok(x) => x
+    Err(e) => return Err(ctx + ": invalid JSON: " + e)
+  }
+  match v {
+    JObj(fs) => Ok(fs)
+    _ => Err(ctx + ": expected JSON object")
+  }
+}
+
+fn json_opt_bool(fs : Array[json::JsonField], key : String) -> Option[Bool] {
+  match json_field_get(fs, key) {
+    Some(JBool(b)) => Some(b)
+    _ => None
+  }
+}
+
+fn json_req_bool(fs : Array[json::JsonField], key : String, ctx : String) -> Result[Bool, String] {
+  match json_field_get(fs, key) {
+    Some(JBool(b)) => Ok(b)
+    _ => Err(ctx + ": missing or invalid boolean '" + key + "'")
+  }
+}
+
+fn json_req_int(fs : Array[json::JsonField], key : String, ctx : String) -> Result[Int, String] {
+  match json_field_get(fs, key) {
+    Some(JInt(i)) if i >= -2147483648L && i <= 2147483647L => Ok(i.to_int())
+    _ => Err(ctx + ": missing or invalid integer '" + key + "'")
+  }
+}
+
+fn json_req_i64(fs : Array[json::JsonField], key : String, ctx : String) -> Result[Int64, String] {
+  match json_field_get(fs, key) {
+    Some(JInt(i)) => Ok(i)
+    _ => Err(ctx + ": missing or invalid int64 '" + key + "'")
+  }
+}
+
+fn json_req_double(fs : Array[json::JsonField], key : String, ctx : String) -> Result[Double, String] {
+  match json_field_get(fs, key) {
+    Some(JInt(i)) => Ok(i.to_double())
+    Some(JFloat(d)) if film_core::is_finite(d) => Ok(d)
+    _ => Err(ctx + ": missing or invalid finite number '" + key + "'")
+  }
+}
+
+fn json_req_str(fs : Array[json::JsonField], key : String, ctx : String) -> Result[String, String] {
+  match json_field_get(fs, key) {
+    Some(JStr(s)) => Ok(s)
+    _ => Err(ctx + ": missing or invalid string '" + key + "'")
+  }
+}
+
+fn json_opt_str_arr(fs : Array[json::JsonField], key : String, ctx : String) -> Result[Array[String], String] {
+  match json_field_get(fs, key) {
+    None => Ok([])
+    Some(JArr(items)) => {
+      let out : Array[String] = []
+      for item in items {
+        match item {
+          JStr(s) => out.push(s)
+          _ => return Err(ctx + ": '" + key + "' elements must be strings")
+        }
+      }
+      Ok(out)
+    }
+    _ => Err(ctx + ": '" + key + "' must be an array of strings")
+  }
+}
+
+fn check_ok_obj(fs : Array[json::JsonField], ctx : String) -> Result[Unit, String] {
+  match json_opt_bool(fs, "ok") {
+    Some(true) => Ok(())
+    Some(false) => {
+      let msg = match json_field_get(fs, "error") {
+        Some(JStr(s)) => s
+        _ => "worker reported ok=false"
+      }
+      Err(ctx + ": " + msg)
+    }
+    None => Err(ctx + ": missing boolean field 'ok'")
+  }
+}
+
+fn parse_describe_response(line : String) -> Result[EnhancerCaps, String] {
+  let fs = json_req_obj(line, "describe")?
+  check_ok_obj(fs, "describe")?
+  let protocol_version = json_req_int(fs, "protocol", "describe")?
+  let name = json_req_str(fs, "name", "describe")?
+  let kinds = json_opt_str_arr(fs, "kinds", "describe")?
+  let scale = json_req_double(fs, "scale", "describe")?
+  let fps_mult = json_req_int(fs, "fps_mult", "describe")?
+  let warmup_frames = match json_field_get(fs, "warmup") {
+    Some(JInt(i)) if i >= -2147483648L && i <= 2147483647L => i.to_int()
+    None => 0
+    _ => return Err("describe: invalid integer 'warmup'")
+  }
+  let lookahead_frames = match json_field_get(fs, "lookahead") {
+    Some(JInt(i)) if i >= -2147483648L && i <= 2147483647L => i.to_int()
+    None => 0
+    _ => return Err("describe: invalid integer 'lookahead'")
+  }
+  let pf_str = json_req_str(fs, "pixel_format", "describe")?
+  let pixel_format = parse_pixel_format(pf_str)?
+  let required_aovs = json_opt_str_arr(fs, "aovs", "describe")?
+  let deterministic = json_req_bool(fs, "deterministic", "describe")?
+  let preserves_alpha = json_req_bool(fs, "preserves_alpha", "describe")?
+  let caps = EnhancerCaps::{
+    name,
+    protocol_version,
+    kinds,
+    scale,
+    fps_mult,
+    warmup_frames,
+    lookahead_frames,
+    pixel_format,
+    required_aovs,
+    deterministic,
+    preserves_alpha,
+  }
+  validate_caps(caps)?
+  Ok(caps)
+}
+
+fn format_int_list(xs : Array[Int]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i in 0..<xs.length() {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string(xs[i].to_string())
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+fn fmt_double_json(v : Double) -> String {
+  if !film_core::is_finite(v) { "0.0" } else { v.to_string() }
+}
+
+fn create_log_tmp_dir(w : World) -> Result[String, String] {
+  let base = fs::temp_dir(w)
+  let pid = os::pid(w)
+  for attempt in 0..<32 {
+    let tok = match rand::random_hex(w, 8) {
+      Ok(h) => h + "-" + attempt.to_string()
+      Err(_) => "seq-" + attempt.to_string()
+    }
+    let dir = base + "/invar-film-enh-" + pid.to_string() + "-" + tok
+    match fs::create_dir_mode(w, dir, 448) {
+      Ok(true) => return Ok(dir)
+      Ok(false) => ()
+      Err(_) => return Err("failed to create enhancer log directory")
+    }
+  }
+  Err("failed to allocate enhancer log directory")
+}
+
+fn int_in_list(xs : Array[Int], target : Int) -> Bool {
+  for x in xs {
+    if x == target {
+      return true
+    }
+  }
+  false
+}
+
+pub struct EnhancerSession {
+  pub caps : EnhancerCaps
+  pub mut render_w : Int
+  pub mut render_h : Int
+  pub mut out_w : Int
+  pub mut out_h : Int
+  pub mut fps_num : Int
+  pub mut fps_den : Int
+  pub timeout_ms : Int
+  priv child : proc::Child
+  priv reader : LineReader
+  priv tmp_dir : String
+  priv stderr_path : String
+  priv mut shm : Option[ShmRing]
+  priv mut in_frame_bytes : Int
+  priv mut out_frame_bytes : Int
+  priv mut out_slots_count : Int
+  priv mut closed : Bool
+}
+
+fn join_errs(errs : Array[String]) -> Result[Unit, String] {
+  if errs.length() == 0 {
+    return Ok(())
+  }
+  let mut joined = ""
+  for i in 0..<errs.length() {
+    if i > 0 { joined = joined + "; " }
+    joined = joined + errs[i]
+  }
+  Err(joined)
+}
+
+fn fmt_exit_status(st : proc::ExitStatus) -> String {
+  match st {
+    Exited(code) => "exit code " + code.to_string()
+    Signaled(sig) => "signal " + sig.to_string()
+  }
+}
+
+fn append_cleanup_err(primary : String, cleanup_res : Result[Unit, String]) -> String {
+  match cleanup_res {
+    Ok(()) => primary
+    Err(ce) => primary + "; cleanup error: " + ce
+  }
+}
+
+fn cleanup_child_and_logs(
+  w : World,
+  child : proc::Child,
+  tmp_dir : String,
+  stderr_path : String,
+  graceful : Bool,
+) -> Result[Unit, String] {
+  let errs : Array[String] = []
+  if graceful {
+    match proc::child_write_stdin_str(w, child, "{\"op\":\"shutdown\"}\n") {
+      Ok(_) => ()
+      Err(e) => {
+        let tail = read_stderr_tail(w, stderr_path)
+        errs.push("worker shutdown write failed: " + e.to_string() + tail)
+      }
+    }
+  }
+  proc::child_close_stdin(w, child)
+  let exited = match proc::child_wait_timeout(w, child, if graceful { 3000 } else { 200 }) {
+    Ok(Some(st)) => {
+      if graceful && !st.success() {
+        let tail = read_stderr_tail(w, stderr_path)
+        errs.push("worker exited abnormally during shutdown (" + fmt_exit_status(st) + ")" + tail)
+      }
+      true
+    }
+    Ok(None) => {
+      if graceful {
+        let tail = read_stderr_tail(w, stderr_path)
+        errs.push("worker shutdown timed out after 3000 ms" + tail)
+      }
+      false
+    }
+    Err(e) => {
+      if graceful {
+        let tail = read_stderr_tail(w, stderr_path)
+        errs.push("worker wait failed: " + e.to_string() + tail)
+      } else {
+        errs.push("worker wait failed: " + e.to_string())
+      }
+      false
+    }
+  }
+  if !exited {
+    match proc::child_kill_tree(w, child) {
+      Ok(()) => ()
+      Err(e) => errs.push("worker kill_tree failed: " + e.to_string())
+    }
+    match proc::child_wait_timeout(w, child, 2000) {
+      Ok(Some(_)) => ()
+      Ok(None) => errs.push("worker did not exit after kill_tree")
+      Err(e) => errs.push("worker post-kill wait failed: " + e.to_string())
+    }
+  }
+  proc::child_close(w, child)
+  match fs::remove_file(w, stderr_path) {
+    Ok(()) => ()
+    Err(e) => errs.push("stderr log unlink failed: " + e.to_string())
+  }
+  match fs::remove_dir(w, tmp_dir) {
+    Ok(()) => ()
+    Err(e) => errs.push("enhancer log rmdir failed: " + e.to_string())
+  }
+  join_errs(errs)
+}
+
+/// Resolve an enhancer command executable to its real path using the exact same rules
+/// as `proc::start` (including `PATH` lookup for bare command names and `PATHEXT` on Windows).
+pub fn resolve_worker_executable(w : World, cmd0 : String) -> Result[String, String] {
+  if cmd0.is_empty() {
+    return Err("enhancer executable path must not be empty")
+  }
+  match proc::look_path(w, cmd0) {
+    Ok(p) => Ok(p)
+    Err(e) => Err("failed to resolve enhancer executable '" + cmd0 + "': " + e.to_string())
+  }
+}
+
+/// Spawn an external enhancer worker executable and complete the NDJSON v1 `describe` handshake.
+pub fn EnhancerSession::start(
+  w : World,
+  argv : Array[String],
+  timeout_ms : Int = 60000,
+) -> Result[EnhancerSession, String] {
+  if argv.length() == 0 {
+    return Err("enhancer command argv must not be empty")
+  }
+  if timeout_ms <= 0 {
+    return Err("enhancer timeout_ms must be positive")
+  }
+  let resolved_exe = resolve_worker_executable(w, argv[0])?
+  let launch_argv : Array[String] = [resolved_exe]
+  for i in 1..<argv.length() {
+    launch_argv.push(argv[i])
+  }
+  let tmp_dir = create_log_tmp_dir(w)?
+  let stderr_path = tmp_dir + "/worker.stderr"
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    stdin: proc::Stdio::Pipe,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::File(stderr_path),
+    new_process_group: true,
+    kill_group_on_reap: true,
+  }
+  let child = match proc::start(w, launch_argv, opts) {
+    Ok(c) => c
+    Err(e) => {
+      let _ = fs::remove_file(w, stderr_path)
+      let _ = fs::remove_dir(w, tmp_dir)
+      return Err("failed to spawn enhancer '" + resolved_exe + "': " + e.to_string())
+    }
+  }
+  let reader = LineReader::new()
+  match proc::child_write_stdin_str(w, child, "{\"op\":\"describe\",\"protocol\":1}\n") {
+    Ok(_) => ()
+    Err(e) => {
+      let tail = read_stderr_tail(w, stderr_path)
+      let cr = cleanup_child_and_logs(w, child, tmp_dir, stderr_path, false)
+      return Err(append_cleanup_err("failed to send describe handshake: " + e.to_string() + tail, cr))
+    }
+  }
+  let line = match reader.read_line_child(w, child, timeout_ms) {
+    Ok(l) => l
+    Err(e) => {
+      let tail = read_stderr_tail(w, stderr_path)
+      let cr = cleanup_child_and_logs(w, child, tmp_dir, stderr_path, false)
+      return Err(append_cleanup_err("describe handshake failed: " + e + tail, cr))
+    }
+  }
+  let caps = match parse_describe_response(line) {
+    Ok(c) => c
+    Err(e) => {
+      let tail = read_stderr_tail(w, stderr_path)
+      let cr = cleanup_child_and_logs(w, child, tmp_dir, stderr_path, false)
+      return Err(append_cleanup_err(e + tail, cr))
+    }
+  }
+  Ok(EnhancerSession::{
+    caps,
+    render_w: 0,
+    render_h: 0,
+    out_w: 0,
+    out_h: 0,
+    fps_num: 30,
+    fps_den: 1,
+    timeout_ms,
+    child,
+    reader,
+    tmp_dir,
+    stderr_path,
+    shm: None,
+    in_frame_bytes: 0,
+    out_frame_bytes: 0,
+    out_slots_count: 0,
+    closed: false,
+  })
+}
+
+fn EnhancerSession::with_tail(self : EnhancerSession, w : World, msg : String) -> String {
+  msg + read_stderr_tail(w, self.stderr_path)
+}
+
+/// Allocate the SharedMap frame ring and initialize the worker session.
+pub fn EnhancerSession::init(
+  self : EnhancerSession,
+  w : World,
+  render_w : Int,
+  render_h : Int,
+  out_w : Int,
+  out_h : Int,
+  fps_num : Int,
+  fps_den : Int,
+  transparent : Bool = false,
+  speed : Double = 1.0,
+) -> Result[Unit, String] {
+  if self.closed {
+    return Err("enhancer session is closed")
+  }
+  if render_w <= 0 || render_h <= 0 || out_w <= 0 || out_h <= 0 {
+    return Err("enhancer init dimensions must be positive")
+  }
+  if fps_num <= 0 || fps_den <= 0 {
+    return Err("enhancer init fps must be positive")
+  }
+  if !film_core::is_finite(speed) || speed <= 0.0 {
+    return Err("enhancer init speed must be finite and > 0")
+  }
+  let period_ns = step_period_ns(fps_num, fps_den, speed)?
+  validate_enhancer_transparent(self.caps, transparent)?
+  let bpp = self.caps.pixel_format.bytes_per_pixel().to_int64()
+  let in_px = film_core::checked_mul_i64(render_w.to_int64(), render_h.to_int64())?
+  let in_bytes_i64 = film_core::checked_mul_i64(in_px, bpp)?
+  let out_px = film_core::checked_mul_i64(out_w.to_int64(), out_h.to_int64())?
+  let out_bytes_i64 = film_core::checked_mul_i64(out_px, bpp)?
+  if in_bytes_i64 > 2147483647L || out_bytes_i64 > 2147483647L {
+    return Err("enhancer frame byte size overflows Int32")
+  }
+
+  let in_slots = 1
+  let out_slots = if self.caps.fps_mult < 1 { 1 } else { self.caps.fps_mult }
+  let ring = ShmRing::create(w, in_slots, in_bytes_i64, out_slots, out_bytes_i64)?
+
+  let msg = "{" +
+    "\"op\":\"init\"," +
+    "\"shm_path\":" + json_esc_str(ring.path) + "," +
+    "\"total_bytes\":" + ring.total_bytes.to_string() + "," +
+    "\"in_slots\":" + ring.in_slots.to_string() + "," +
+    "\"in_slot_bytes\":" + ring.in_slot_bytes.to_string() + "," +
+    "\"in_offset\":" + ring.in_offset.to_string() + "," +
+    "\"out_slots\":" + ring.out_slots.to_string() + "," +
+    "\"out_slot_bytes\":" + ring.out_slot_bytes.to_string() + "," +
+    "\"out_offset\":" + ring.out_offset.to_string() + "," +
+    "\"render_wh\":[" + render_w.to_string() + "," + render_h.to_string() + "]," +
+    "\"out_wh\":[" + out_w.to_string() + "," + out_h.to_string() + "]," +
+    "\"fps_num\":" + fps_num.to_string() + "," +
+    "\"fps_den\":" + fps_den.to_string() + "," +
+    "\"fps_mult\":" + self.caps.fps_mult.to_string() + "," +
+    "\"speed\":" + fmt_double_json(speed) + "," +
+    "\"step_period_ns\":" + period_ns.to_string() + "," +
+    "\"pixel_format\":" + json_esc_str(self.caps.pixel_format.name()) + "," +
+    "\"transparent\":" + (if transparent { "true" } else { "false" }) +
+    "}\n"
+
+  match self.shm {
+    Some(old) => match old.close_checked(w) {
+      Ok(()) => ()
+      Err(ce) => {
+        let rc = ring.close_checked(w)
+        self.shm = None
+        return Err(append_cleanup_err("failed to close previous shm ring: " + ce, rc))
+      }
+    }
+    None => ()
+  }
+  self.shm = Some(ring)
+  self.render_w = render_w
+  self.render_h = render_h
+  self.out_w = out_w
+  self.out_h = out_h
+  self.fps_num = fps_num
+  self.fps_den = fps_den
+  self.in_frame_bytes = in_bytes_i64.to_int()
+  self.out_frame_bytes = out_bytes_i64.to_int()
+  self.out_slots_count = out_slots
+
+  match proc::child_write_stdin_str(w, self.child, msg) {
+    Ok(_) => ()
+    Err(e) => {
+      let err = self.with_tail(w, "enhancer init write failed: " + e.to_string())
+      match self.close_checked(w) {
+        Ok(()) => return Err(err)
+        Err(ce) => return Err(err + "; cleanup error: " + ce)
+      }
+    }
+  }
+  let line = match self.reader.read_line_child(w, self.child, self.timeout_ms) {
+    Ok(l) => l
+    Err(e) => {
+      let err = self.with_tail(w, "enhancer init failed: " + e)
+      match self.close_checked(w) {
+        Ok(()) => return Err(err)
+        Err(ce) => return Err(err + "; cleanup error: " + ce)
+      }
+    }
+  }
+  match json_req_obj(line, "init") {
+    Ok(fs) => match check_ok_obj(fs, "init") {
+      Ok(()) => Ok(())
+      Err(e) => {
+        let err = self.with_tail(w, e)
+        match self.close_checked(w) {
+          Ok(()) => Err(err)
+          Err(ce) => Err(err + "; cleanup error: " + ce)
+        }
+      }
+    }
+    Err(e) => {
+      let err = self.with_tail(w, e)
+      match self.close_checked(w) {
+        Ok(()) => Err(err)
+        Err(ce) => Err(err + "; cleanup error: " + ce)
+      }
+    }
+  }
+}
+
+fn EnhancerSession::parse_emitted(
+  self : EnhancerSession,
+  w : World,
+  ring : ShmRing,
+  line : String,
+  allowed_slots : Array[Int],
+  ctx : String,
+) -> Result[Array[EmittedFrame], String] {
+  let fs = json_req_obj(line, ctx)?
+  check_ok_obj(fs, ctx)?
+  match json_field_get(fs, "ms") {
+    None => ()
+    Some(JInt(i)) if i >= 0L => ()
+    Some(JFloat(d)) if film_core::is_finite(d) && d >= 0.0 => ()
+    _ => return Err(ctx + ": invalid 'ms' timing field")
+  }
+  let arr = match json_field_get(fs, "emitted") {
+    Some(JArr(a)) => a
+    _ => return Err(ctx + ": missing or invalid 'emitted' array")
+  }
+  if arr.length() > allowed_slots.length() {
+    return Err(
+      ctx + ": worker emitted " + arr.length().to_string() +
+      " frames, exceeding shm_out capacity " + allowed_slots.length().to_string(),
+    )
+  }
+  let used_slots : Array[Int] = []
+  let out : Array[EmittedFrame] = []
+  for i in 0..<arr.length() {
+    let ef = match arr[i] {
+      JObj(flds) => flds
+      _ => return Err(ctx + ": emitted[" + i.to_string() + "] must be an object")
+    }
+    let slot = json_req_int(ef, "shm", ctx + ".emitted[" + i.to_string() + "]")?
+    if !int_in_list(allowed_slots, slot) {
+      return Err(ctx + ": worker returned unauthorized shm slot " + slot.to_string())
+    }
+    if int_in_list(used_slots, slot) {
+      return Err(ctx + ": worker returned duplicate shm slot " + slot.to_string())
+    }
+    used_slots.push(slot)
+    let frame_index = json_req_int(ef, "frame", ctx + ".emitted[" + i.to_string() + "]")?
+    let time_ns = json_req_i64(ef, "time_ns", ctx + ".emitted[" + i.to_string() + "]")?
+    let rgba = ring.read_out_slot(w, slot, self.out_frame_bytes)?
+    out.push(EmittedFrame::{ frame_index, time_ns, rgba })
+  }
+  Ok(out)
+}
+
+fn make_slot_indices(count : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  for i in 0..<count {
+    out.push(i)
+  }
+  out
+}
+
+/// Submit one frame with guide metadata and collect any emitted enhanced output frames.
+pub fn EnhancerSession::process_frame(
+  self : EnhancerSession,
+  w : World,
+  guide : FrameGuide,
+  in_rgba : Bytes,
+) -> Result[Array[EmittedFrame], String] {
+  if self.closed {
+    return Err("enhancer session is closed")
+  }
+  let ring = match self.shm {
+    Some(r) => r
+    None => return Err("enhancer session not initialized (call init first)")
+  }
+  if in_rgba.length() != self.in_frame_bytes {
+    return Err(
+      "enhancer input frame byte size mismatch: expected " +
+      self.in_frame_bytes.to_string() + ", got " + in_rgba.length().to_string(),
+    )
+  }
+  ring.write_in_slot(w, 0, in_rgba)?
+  let out_slots = make_slot_indices(self.out_slots_count)
+  let msg = "{" +
+    "\"op\":\"process\"," +
+    "\"shm_in\":0," +
+    "\"shm_out\":" + format_int_list(out_slots) + "," +
+    "\"frame\":" + guide.frame_index.to_string() + "," +
+    "\"time_ns\":" + guide.time_ns.to_string() + "," +
+    "\"dt_ns\":" + guide.dt_ns.to_string() + "," +
+    "\"reset\":" + (if guide.reset_history { "true" } else { "false" }) + "," +
+    "\"cut\":" + (if guide.is_cut { "true" } else { "false" }) + "," +
+    "\"warmup\":" + (if guide.is_warmup { "true" } else { "false" }) + "," +
+    "\"lookahead\":" + (if guide.is_lookahead { "true" } else { "false" }) + "," +
+    "\"render_wh\":[" + guide.render_w.to_string() + "," + guide.render_h.to_string() + "]," +
+    "\"out_wh\":[" + guide.out_w.to_string() + "," + guide.out_h.to_string() + "]," +
+    "\"exposure\":" + fmt_double_json(guide.exposure) + "," +
+    "\"jitter\":[" + fmt_double_json(guide.jitter_x) + "," + fmt_double_json(guide.jitter_y) + "]" +
+    "}\n"
+  match proc::child_write_stdin_str(w, self.child, msg) {
+    Ok(_) => ()
+    Err(e) => return Err(self.with_tail(w, "enhancer process write failed: " + e.to_string()))
+  }
+  let line = match self.reader.read_line_child(w, self.child, self.timeout_ms) {
+    Ok(l) => l
+    Err(e) => return Err(self.with_tail(w, "enhancer process failed: " + e))
+  }
+  match self.parse_emitted(w, ring, line, out_slots, "process") {
+    Ok(frames) => Ok(frames)
+    Err(e) => Err(self.with_tail(w, e))
+  }
+}
+
+/// Flush one batch of buffered lookahead frames from the worker.
+pub fn EnhancerSession::flush(self : EnhancerSession, w : World) -> Result[Array[EmittedFrame], String] {
+  if self.closed {
+    return Err("enhancer session is closed")
+  }
+  let ring = match self.shm {
+    Some(r) => r
+    None => return Err("enhancer session not initialized")
+  }
+  let out_slots = make_slot_indices(self.out_slots_count)
+  let msg = "{\"op\":\"flush\",\"shm_out\":" + format_int_list(out_slots) + "}\n"
+  match proc::child_write_stdin_str(w, self.child, msg) {
+    Ok(_) => ()
+    Err(e) => return Err(self.with_tail(w, "enhancer flush write failed: " + e.to_string()))
+  }
+  let line = match self.reader.read_line_child(w, self.child, self.timeout_ms) {
+    Ok(l) => l
+    Err(e) => return Err(self.with_tail(w, "enhancer flush failed: " + e))
+  }
+  match self.parse_emitted(w, ring, line, out_slots, "flush") {
+    Ok(frames) => Ok(frames)
+    Err(e) => Err(self.with_tail(w, e))
+  }
+}
+
+/// Upper bound on flush rounds required to drain a compliant worker.
+/// When `remaining_subframes > 0`, allows one round per un-emitted subframe plus the
+/// confirming empty batch (handles workers emitting as few as 1 subframe per flush round,
+/// e.g. `lookahead=2, fps_mult=2` draining as `1+1+1+1+[]`).
+pub fn EnhancerSession::max_flush_rounds(self : EnhancerSession, remaining_subframes : Int = 0) -> Int {
+  if remaining_subframes > 0 {
+    return remaining_subframes + 1
+  }
+  let mult = if self.caps.fps_mult < 1 { 1 } else { self.caps.fps_mult }
+  let la = if self.caps.lookahead_frames < 0 { 0 } else { self.caps.lookahead_frames }
+  let prod = la * mult
+  (if prod < 1 { 1 } else { prod }) + 2
+}
+
+/// Repeatedly call `flush()` until the worker returns `[]`, invoking `on_frame` per emitted
+/// frame so only a single batch (`<= fps_mult` frames) is live in memory at a time.
+pub fn EnhancerSession::drain_flush_each(
+  self : EnhancerSession,
+  w : World,
+  max_rounds : Int,
+  on_frame : (EmittedFrame) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  let limit = if max_rounds > 0 { max_rounds } else { self.max_flush_rounds() }
+  let mut rounds = 0
+  while rounds < limit {
+    let batch = self.flush(w)?
+    if batch.length() == 0 {
+      return Ok(())
+    }
+    for ef in batch {
+      on_frame(ef)?
+    }
+    rounds = rounds + 1
+  }
+  Err("enhancer flush did not drain within " + limit.to_string() + " rounds")
+}
+
+/// Drain all buffered frames across repeated `flush` calls until the worker returns `[]`.
+/// Intended for small tests/proofs; streaming video callers should use `drain_flush_each`.
+pub fn EnhancerSession::drain_flush(
+  self : EnhancerSession,
+  w : World,
+  max_rounds : Int = 0,
+) -> Result[Array[EmittedFrame], String] {
+  let all : Array[EmittedFrame] = []
+  self.drain_flush_each(w, max_rounds, fn(ef : EmittedFrame) -> Result[Unit, String] {
+    all.push(ef)
+    Ok(())
+  })?
+  Ok(all)
+}
+
+/// Idempotently shut down the worker process, close SharedMap, and remove temp files,
+/// returning any cleanup errors encountered.
+pub fn EnhancerSession::close_checked(self : EnhancerSession, w : World) -> Result[Unit, String] {
+  if self.closed {
+    return Ok(())
+  }
+  self.closed = true
+  let errs : Array[String] = []
+  match cleanup_child_and_logs(w, self.child, self.tmp_dir, self.stderr_path, true) {
+    Ok(()) => ()
+    Err(e) => errs.push(e)
+  }
+  match self.shm {
+    Some(ring) => {
+      self.shm = None
+      match ring.close_checked(w) {
+        Ok(()) => ()
+        Err(e) => errs.push(e)
+      }
+    }
+    None => ()
+  }
+  join_errs(errs)
+}
+
+/// Return enhancer executable path(s) — including `PATH`-resolved executables for bare command
+/// names — that resolve to real existing filesystem entries so output collision checks refuse to
+/// overwrite the worker binary.
+pub fn protected_worker_paths(w : World, cmd : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  if cmd.length() == 0 {
+    return out
+  }
+  let exe = cmd[0]
+  if !exe.is_empty() {
+    match fs::try_lstat(w, exe) {
+      Ok(Some(_)) => out.push(exe)
+      _ => ()
+    }
+    match resolve_worker_executable(w, exe) {
+      Ok(resolved) if resolved != exe => {
+        match fs::try_lstat(w, resolved) {
+          Ok(Some(_)) => out.push(resolved)
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+/// Idempotently shut down the worker process, close SharedMap, and remove temp files.
+pub fn EnhancerSession::close(self : EnhancerSession, w : World) -> Unit {
+  let _ = self.close_checked(w)
+}

@@ -8,6 +8,7 @@
 import "film_3d"
 import "film_audio"
 import "film_core"
+import "film_enhance"
 import "film_host"
 import "film_stage"
 import "hostapi"
@@ -93,6 +94,8 @@ struct ShowcaseRuntime {
   part_die : Option[PartRef]
   part_heatsink : Option[PartRef]
   part_top : Option[PartRef]
+  mut active_transparent : Bool
+  mut active_explode_scale : Double
 }
 
 let runtime_cache : Array[Option[ShowcaseRuntime]] = [None]
@@ -103,10 +106,84 @@ pub fn release_runtime() -> Unit {
   match runtime_cache[0] {
     Some(rt) => {
       runtime_cache[0] = None
+      let _ = rt.studio.detach_enhancer()
       film_3d::dispose_scene(rt.scene)
       rt.studio.dispose()
     }
     None => ()
+  }
+}
+
+fn apply_showcase_frame(rt : ShowcaseRuntime, t_ns : Int64, transparent : Bool, explode_scale : Double) -> Unit {
+  let rig = eval_rig(t_ns, explode_scale)
+  if transparent {
+    rt.studio.set_clear_color(0x000000, alpha=0.0)
+    rt.floor.visible = false
+    rt.scene.set_fog()
+  } else {
+    rt.studio.set_clear_color(0x06090F, alpha=1.0)
+    rt.floor.visible = true
+    rt.scene.set_fog(fog=threep::Fog::linear(0x06090F, 5.2, 13.0))
+  }
+  rt.assembly.set_rotation_xyz(0.0, rig.rot_y, 0.0)
+  offset_part_y(rt.part_pcb, rig.dy_pcb)
+  offset_part_y(rt.part_bus, rig.dy_pcb)
+  offset_part_y(rt.part_die, rig.dy_die)
+  offset_part_y(rt.part_heatsink, rig.dy_hs)
+  offset_part_y(rt.part_top, rig.dy_top)
+  film_3d::apply_camera_pose(rt.camera, rig.pose)
+}
+
+/// Expose the explicit host-driven `Track3DDriver` bridging `film_host` to `Studio3D`
+/// without pulling any 3D dependency into `film_host` or `invar-film`.
+pub fn track3d_driver() -> film_host::Track3DDriver {
+  film_host::Track3DDriver::{
+    attach: fn(
+      w : World,
+      session : film_enhance::EnhancerSession,
+      render_w : Int,
+      render_h : Int,
+      display_w : Int,
+      display_h : Int,
+      transparent : Bool,
+    ) -> Result[Unit, String] {
+      let rt = get_or_init_runtime()?
+      rt.active_transparent = transparent
+      rt.studio.attach_enhancer(w, session, render_w, render_h, display_w, display_h, transparent)
+    },
+    step_frame: fn(
+      _w : World,
+      step : film_enhance::HaloStep,
+      scene_time_ns : Int64,
+      reuse_prev_raw : Bool,
+    ) -> Result[Array[(Int, Int64)], String] {
+      let rt = match runtime_cache[0] {
+        Some(r) => r
+        None => return Err("hardware_showcase_3d: runtime not attached")
+      }
+      if !reuse_prev_raw {
+        apply_showcase_frame(rt, scene_time_ns, rt.active_transparent, rt.active_explode_scale)
+      }
+      rt.studio.step_enhancer(rt.scene, rt.camera, step, reuse_prev_raw)
+    },
+    flush_once: fn(w : World) -> Result[Array[(Int, Int64)], String] {
+      match runtime_cache[0] {
+        Some(rt) => rt.studio.flush_enhancer_once(w)
+        None => Ok([])
+      }
+    },
+    upload_subframe: fn(slot : Int) -> Result[Unit, String] {
+      match runtime_cache[0] {
+        Some(rt) => rt.studio.upload_enhancer_subframe(slot)
+        None => Err("hardware_showcase_3d: runtime not attached")
+      }
+    },
+    detach: fn() -> Result[Unit, String] {
+      match runtime_cache[0] {
+        Some(rt) => rt.studio.detach_enhancer()
+        None => Ok(())
+      }
+    },
   }
 }
 
@@ -302,6 +379,8 @@ fn get_or_init_runtime() -> Result[ShowcaseRuntime, String] {
     part_die,
     part_heatsink,
     part_top,
+    active_transparent: false,
+    active_explode_scale: 1.0,
   }
   runtime_cache[0] = Some(rt)
   Ok(rt)
@@ -443,6 +522,8 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
       Ok(r) => r
       Err(e) => panic("hardware_showcase_3d GPU init failed: " + e)
     }
+    rt.active_explode_scale = explode_scale
+    rt.active_transparent = params.is_transparent()
     match film_3d::mount_3d_viewport(
       root,
       rt.studio,
@@ -451,23 +532,8 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
       logical_w,
       logical_h,
       t_ns,
-      fn(_scene, cam, _ts) {
-        if params.is_transparent() {
-          rt.studio.set_clear_color(0x000000, alpha=0.0)
-          rt.floor.visible = false
-          rt.scene.set_fog()
-        } else {
-          rt.studio.set_clear_color(0x06090F, alpha=1.0)
-          rt.floor.visible = true
-          rt.scene.set_fog(fog=threep::Fog::linear(0x06090F, 5.2, 13.0))
-        }
-        rt.assembly.set_rotation_xyz(0.0, rig.rot_y, 0.0)
-        offset_part_y(rt.part_pcb, rig.dy_pcb)
-        offset_part_y(rt.part_bus, rig.dy_pcb)
-        offset_part_y(rt.part_die, rig.dy_die)
-        offset_part_y(rt.part_heatsink, rig.dy_hs)
-        offset_part_y(rt.part_top, rig.dy_top)
-        film_3d::apply_camera_pose(cam, rig.pose)
+      fn(_scene, _cam, ts) {
+        apply_showcase_frame(rt, ts, params.is_transparent(), explode_scale)
       },
     ) {
       Ok(_) => ()

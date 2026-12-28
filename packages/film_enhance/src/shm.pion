@@ -1,0 +1,256 @@
+// Cross-process 64-byte-aligned SharedMap frame ring backed by a real zero-filled file.
+// Never uses sparse `set_len` so disk-full surfaces as an `Err` instead of `SIGBUS`.
+
+import "film_core"
+import "fs"
+import "os"
+import "rand"
+
+pub let max_shm_bytes : Int64 = 536870912L // 512 MiB
+let zero_chunk_bytes : Int = 65536
+
+pub fn align_up_64(n : Int64) -> Result[Int64, String] {
+  if n < 0L {
+    return Err("shm size must be non-negative")
+  }
+  let rem = n & 63L
+  if rem == 0L {
+    Ok(n)
+  } else {
+    film_core::checked_add_i64(n, 64L - rem)
+  }
+}
+
+pub struct ShmRing {
+  pub path : String
+  priv dir : String
+  pub total_bytes : Int64
+  pub in_slots : Int
+  pub in_slot_bytes : Int64
+  pub in_offset : Int64
+  pub out_slots : Int
+  pub out_slot_bytes : Int64
+  pub out_offset : Int64
+  priv file : fs::File
+  priv map : fs::SharedMap
+  priv mut closed : Bool
+}
+
+fn try_create_shm_dir(w : World, base_dir : String) -> Result[String, String] {
+  let pid = os::pid(w)
+  for attempt in 0..<32 {
+    let tok = match rand::random_hex(w, 8) {
+      Ok(h) => h + "-" + attempt.to_string()
+      Err(_) => "seq-" + attempt.to_string()
+    }
+    let dir = if base_dir == "/" {
+      "/invar-film-shm-" + pid.to_string() + "-" + tok
+    } else {
+      base_dir + "/invar-film-shm-" + pid.to_string() + "-" + tok
+    }
+    match fs::create_dir_mode(w, dir, 448) { // 0o700
+      Ok(true) => return Ok(dir)
+      Ok(false) => ()
+      Err(_) => return Err("cannot create shm dir in " + base_dir)
+    }
+  }
+  Err("failed to allocate unique shm dir in " + base_dir)
+}
+
+fn create_shm_dir(w : World) -> Result[String, String] {
+  if !fs::is_windows() {
+    match fs::try_stat(w, "/dev/shm") {
+      Ok(Some(m)) => {
+        match m.kind {
+          fs::FileKind::Dir => {
+            match try_create_shm_dir(w, "/dev/shm") {
+              Ok(d) => return Ok(d)
+              Err(_) => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  try_create_shm_dir(w, fs::temp_dir(w))
+}
+
+fn preallocate_zeros(w : World, f : fs::File, total_bytes : Int64) -> Result[Unit, String] {
+  let zeros = Bytes::new(zero_chunk_bytes)
+  let mut remaining = total_bytes
+  while remaining > 0L {
+    let chunk = if remaining < zero_chunk_bytes.to_int64() { remaining.to_int() } else { zero_chunk_bytes }
+    let slice = if chunk == zero_chunk_bytes { zeros } else { Bytes::new(chunk) }
+    match fs::write_all(w, f, slice) {
+      Ok(()) => ()
+      Err(e) => return Err("shm preallocate failed: " + e.to_string())
+    }
+    remaining = remaining - chunk.to_int64()
+  }
+  Ok(())
+}
+
+/// Create and map a 64-byte-aligned cross-process `ShmRing`.
+pub fn ShmRing::create(
+  w : World,
+  in_slots : Int,
+  in_frame_bytes : Int64,
+  out_slots : Int,
+  out_frame_bytes : Int64,
+) -> Result[ShmRing, String] {
+  if in_slots <= 0 || out_slots <= 0 {
+    return Err("ShmRing slot counts must be positive")
+  }
+  if in_frame_bytes <= 0L || out_frame_bytes <= 0L {
+    return Err("ShmRing frame byte sizes must be positive")
+  }
+  let in_slot_bytes = align_up_64(in_frame_bytes)?
+  let out_slot_bytes = align_up_64(out_frame_bytes)?
+  let in_region = film_core::checked_mul_i64(in_slots.to_int64(), in_slot_bytes)?
+  let out_region = film_core::checked_mul_i64(out_slots.to_int64(), out_slot_bytes)?
+  let in_offset = 0L
+  let out_offset = in_region
+  let total_bytes = film_core::checked_add_i64(in_region, out_region)?
+  if total_bytes <= 0L || total_bytes > max_shm_bytes {
+    return Err("ShmRing total size " + total_bytes.to_string() + " bytes exceeds 512 MiB limit")
+  }
+
+  let dir = create_shm_dir(w)?
+  let path = dir + "/ring.bin"
+  let opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: true,
+    write: true,
+    create_new: true,
+    mode: 384, // 0o600
+    nofollow: true,
+  }
+  let file = match fs::open(w, path, opts) {
+    Ok(f) => f
+    Err(e) => {
+      let _ = fs::remove_dir(w, dir)
+      return Err("failed to create shm file: " + e.to_string())
+    }
+  }
+  match preallocate_zeros(w, file, total_bytes) {
+    Ok(()) => ()
+    Err(e) => {
+      let _ = fs::close(w, file)
+      let _ = fs::remove_file(w, path)
+      let _ = fs::remove_dir(w, dir)
+      return Err(e)
+    }
+  }
+  let map = match fs::map_shared(w, file, 0L, total_bytes.to_int()) {
+    Ok(m) => m
+    Err(e) => {
+      let _ = fs::close(w, file)
+      let _ = fs::remove_file(w, path)
+      let _ = fs::remove_dir(w, dir)
+      return Err("failed to map shm file: " + e.to_string())
+    }
+  }
+  Ok(ShmRing::{
+    path,
+    dir,
+    total_bytes,
+    in_slots,
+    in_slot_bytes,
+    in_offset,
+    out_slots,
+    out_slot_bytes,
+    out_offset,
+    file,
+    map,
+    closed: false,
+  })
+}
+
+pub fn ShmRing::in_slot_offset(self : ShmRing, slot : Int) -> Result[Int64, String] {
+  if slot < 0 || slot >= self.in_slots {
+    return Err("input shm slot out of bounds: " + slot.to_string())
+  }
+  let off = film_core::checked_mul_i64(slot.to_int64(), self.in_slot_bytes)?
+  film_core::checked_add_i64(self.in_offset, off)
+}
+
+pub fn ShmRing::out_slot_offset(self : ShmRing, slot : Int) -> Result[Int64, String] {
+  if slot < 0 || slot >= self.out_slots {
+    return Err("output shm slot out of bounds: " + slot.to_string())
+  }
+  let off = film_core::checked_mul_i64(slot.to_int64(), self.out_slot_bytes)?
+  film_core::checked_add_i64(self.out_offset, off)
+}
+
+/// Write `data` into input slot `slot` and issue a full memory barrier.
+pub fn ShmRing::write_in_slot(self : ShmRing, w : World, slot : Int, data : Bytes) -> Result[Unit, String] {
+  if self.closed {
+    return Err("ShmRing is closed")
+  }
+  let off = self.in_slot_offset(slot)?
+  let len = data.length()
+  if len.to_int64() > self.in_slot_bytes {
+    return Err("frame bytes exceed input shm slot size")
+  }
+  fs::map_write(w, self.map, off.to_int(), data, 0, len)
+  fs::memory_barrier()
+  Ok(())
+}
+
+/// Issue a full memory barrier and read `len` bytes from output slot `slot`.
+pub fn ShmRing::read_out_slot(self : ShmRing, w : World, slot : Int, len : Int) -> Result[Bytes, String] {
+  if self.closed {
+    return Err("ShmRing is closed")
+  }
+  let off = self.out_slot_offset(slot)?
+  if len < 0 || len.to_int64() > self.out_slot_bytes {
+    return Err("requested read exceeds output shm slot size")
+  }
+  let out = Bytes::new(len)
+  fs::memory_barrier()
+  fs::map_read(w, self.map, off.to_int(), out, 0, len)
+  Ok(out)
+}
+
+/// Idempotently unmap, close, and unlink the backing shared-memory file and its directory,
+/// returning any cleanup errors encountered.
+pub fn ShmRing::close_checked(self : ShmRing, w : World) -> Result[Unit, String] {
+  if self.closed {
+    return Ok(())
+  }
+  self.closed = true
+  let errs : Array[String] = []
+  match fs::unmap(w, self.map) {
+    Ok(()) => ()
+    Err(e) => errs.push("shm unmap failed: " + e.to_string())
+  }
+  match fs::close(w, self.file) {
+    Ok(()) => ()
+    Err(e) => errs.push("shm close failed: " + e.to_string())
+  }
+  match fs::remove_file(w, self.path) {
+    Ok(()) => ()
+    Err(e) => errs.push("shm unlink failed: " + e.to_string())
+  }
+  match fs::remove_dir(w, self.dir) {
+    Ok(()) => ()
+    Err(e) => errs.push("shm rmdir failed: " + e.to_string())
+  }
+  if errs.length() == 0 {
+    Ok(())
+  } else {
+    let mut joined = ""
+    for i in 0..<errs.length() {
+      if i > 0 { joined = joined + "; " }
+      joined = joined + errs[i]
+    }
+    Err(joined)
+  }
+}
+
+/// Idempotently unmap, close, and unlink the backing shared-memory file and its directory.
+pub fn ShmRing::close(self : ShmRing, w : World) -> Unit {
+  let _ = self.close_checked(w)
+}

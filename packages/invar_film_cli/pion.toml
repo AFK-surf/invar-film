@@ -7,6 +7,7 @@ description = "Native pure-Pion CLI (`invar-film`) for doctor, init, params, ren
 [dependencies]
 film_core = { path = "../film_core" }
 film_encode = { path = "../film_encode" }
+film_enhance = { path = "../film_enhance" }
 film_host = { path = "../film_host" }
 film_stage = { path = "../film_stage" }
 film_verify = { path = "../film_verify" }

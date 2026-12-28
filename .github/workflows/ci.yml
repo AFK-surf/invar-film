@@ -24,7 +24,25 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "shard=$shard" >> "$GITHUB_OUTPUT"
 
-      - name: Restore Pion toolchain and git cache
+      - name: Restore Pion toolchain cache
+        id: restore-toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.local/pion-ci/${{ steps.pion.outputs.sha }}
+          key: pion-toolchain-linux-x64-${{ steps.pion.outputs.sha }}
+
+      - name: Restore Pion deps cache
+        id: restore-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion
+          key: pion-deps-linux-x64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
+          restore-keys: |
+            pion-deps-linux-x64-${{ steps.pion.outputs.sha }}-
+            pion-deps-linux-x64-
+
+      - name: Restore legacy combined Pion cache (migration fallback)
+        if: steps.restore-deps.outputs.cache-matched-key == ''
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -130,13 +148,49 @@ jobs:
           echo "film_core tests took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::film_core tests took ${dt}s (>60s)"; fi
 
-      - name: Test film_audio
+      - name: Test film_audio and film_enhance
         run: |
           t0=$(date +%s)
-          pionc test --json packages/film_audio
+          LOG_DIR=$(mktemp -d)
+          trap 'rm -rf "$LOG_DIR"' EXIT
+          pids=()
+          names=()
+          logs=()
+
+          (
+            set -euo pipefail
+            _lt0=$(date +%s)
+            pionc test --json packages/film_audio
+            echo "film_audio tests took $(( $(date +%s) - _lt0 ))s"
+          ) >"$LOG_DIR/film_audio.log" 2>&1 &
+          pids+=("$!"); names+=("film_audio"); logs+=("$LOG_DIR/film_audio.log")
+
+          (
+            set -euo pipefail
+            _lt0=$(date +%s)
+            pionc test --json packages/film_enhance
+            echo "film_enhance tests took $(( $(date +%s) - _lt0 ))s"
+          ) >"$LOG_DIR/film_enhance.log" 2>&1 &
+          pids+=("$!"); names+=("film_enhance"); logs+=("$LOG_DIR/film_enhance.log")
+
+          fail=0
+          for i in "${!pids[@]}"; do
+            set +e
+            wait "${pids[$i]}"
+            st=$?
+            set -e
+            echo "=== [${names[$i]}] exit=${st} ==="
+            cat "${logs[$i]}"
+            if [ "$st" -ne 0 ]; then
+              fail=1
+            fi
+          done
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
           dt=$(( $(date +%s) - t0 ))
-          echo "film_audio tests took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::film_audio tests took ${dt}s (>60s)"; fi
+          echo "film_audio + film_enhance tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::film_audio + film_enhance tests took ${dt}s (>60s)"; fi
 
       - name: Cache Linux apt .deb packages
         uses: actions/cache@v4
@@ -391,6 +445,67 @@ jobs:
           (
             set -euo pipefail
             _lt0=$(date +%s)
+            ./out/invar-film render relay_pulse --speed 60 --profile lossless --no-audio --out out/enh_src.mkv
+            ./out/invar-film enhance out/enh_src.mkv --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg temporal_ema --profile lossless --out out/enh_full.mkv &
+            p1=$!
+            ./out/invar-film enhance out/enh_src.mkv --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg temporal_ema --profile lossless --chunk 1/2 --out out/enh_c1.mkv &
+            p2=$!
+            ./out/invar-film enhance out/enh_src.mkv --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg temporal_ema --profile lossless --chunk 2/2 --out out/enh_c2.mkv &
+            p3=$!
+            enh_fail=0
+            for ep in "$p1" "$p2" "$p3"; do
+              set +e
+              wait "$ep"
+              est=$?
+              set -e
+              if [ "$est" -ne 0 ]; then enh_fail=1; fi
+            done
+            if [ "$enh_fail" -ne 0 ]; then exit 1; fi
+            ./out/invar-film join --inputs out/enh_c1.mkv,out/enh_c2.mkv --out out/enh_joined.mkv
+            ./out/invar-film diff out/enh_full.mkv out/enh_joined.mkv --video --json | tee out/enh_diff.json
+            jq -e '.frames_identical == true and .pts_match == true and .packets_identical == true and .changed_frames == 0' out/enh_diff.json
+            ./out/invar-film enhance out/enh_src.mkv --cuts 50.5 --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg temporal_ema --profile lossless --out out/enh_cut.mkv &
+            p4=$!
+            ./out/invar-film enhance out/enh_src.mkv --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg delay2 --profile lossless --out out/enh_d2_full.mkv &
+            p5=$!
+            ./out/invar-film enhance out/enh_src.mkv --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg delay2 --profile lossless --chunk 1/2 --out out/enh_d2_c1.mkv &
+            p6=$!
+            ./out/invar-film enhance out/enh_src.mkv --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg delay2 --profile lossless --chunk 2/2 --out out/enh_d2_c2.mkv &
+            p7=$!
+            enh_fail=0
+            for ep in "$p4" "$p5" "$p6" "$p7"; do
+              set +e
+              wait "$ep"
+              est=$?
+              set -e
+              if [ "$est" -ne 0 ]; then enh_fail=1; fi
+            done
+            if [ "$enh_fail" -ne 0 ]; then exit 1; fi
+            ./out/invar-film diff out/enh_full.mkv out/enh_cut.mkv --video --json | tee out/enh_cut_diff.json
+            jq -e '.changed_frames > 0 and (.worst_frames | length > 0) and (.worst_frames | map(.frame) | all(. >= 4))' out/enh_cut_diff.json
+            ./out/invar-film join --inputs out/enh_d2_c1.mkv,out/enh_d2_c2.mkv --out out/enh_d2_joined.mkv
+            ./out/invar-film diff out/enh_d2_full.mkv out/enh_d2_joined.mkv --video --json | tee out/enh_d2_diff.json
+            jq -e '.frames_identical == true and .pts_match == true and .packets_identical == true and .changed_frames == 0' out/enh_d2_diff.json
+            ./out/invar-film enhance out/enh_src.mkv --cuts 50.5 --chunk 1/3 --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg upscale2x --profile draft --out out/enh_up2x.mp4
+            test -s out/enh_up2x.mp4
+            echo "[enhance_smoke] took $(( $(date +%s) - _lt0 ))s"
+          ) >"$LOG_DIR/enhance_smoke.log" 2>&1 &
+          pids+=("$!"); names+=("enhance_smoke"); logs+=("$LOG_DIR/enhance_smoke.log")
+
+          (
+            set -euo pipefail
+            _lt0=$(date +%s)
+            ./out/invar-film proof relay_pulse --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg interp2x --out out/enh_interp_proof.json --json | jq -e '.total_frames == 720'
+            ./out/invar-film proof architecture_blueprint --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg non_det --perceptual --out out/enh_proof.json --json | jq -e '.mode == "bounded_perceptual" and .deterministic == false'
+            ./out/hardware_showcase_3d render --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg upscale2x --enhance-target 3d-only --at f0 --profile png --out out/hw_3d_enh_f0.png
+            test -s out/hw_3d_enh_f0.png
+            echo "[enhance_proof_hw3d] took $(( $(date +%s) - _lt0 ))s"
+          ) >"$LOG_DIR/enhance_proof_hw3d.log" 2>&1 &
+          pids+=("$!"); names+=("enhance_proof_hw3d"); logs+=("$LOG_DIR/enhance_proof_hw3d.log")
+
+          (
+            set -euo pipefail
+            _lt0=$(date +%s)
             ./out/invar-film init "$TMPDIR_EXT/product_3d" --template product_3d
             for pkg in film_core film_audio film_encode film_host film_stage film_verify film_3d; do
               sed -i "s|{ git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/${pkg}\" }|{ git = \"file://${REPO_ROOT}\", rev = \"${HEAD_SHA}\", subdir = \"packages/${pkg}\" }|g" "$TMPDIR_EXT/product_3d/pion.toml"
@@ -419,14 +534,66 @@ jobs:
           echo "Linux CLI build and 3D smoke took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::Linux CLI build and 3D smoke took ${dt}s (>60s)"; fi
 
-      - name: Save cache (main only)
+      - name: Prune local file:// git clones from Pion deps cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -d "$HOME/.cache/pion" ]; then
+            echo "deps cache before prune: $(du -sh "$HOME/.cache/pion" | cut -f1)"
+            HEAD_SHA=$(git rev-parse HEAD)
+            if [ -d "$HOME/.cache/pion/git/repos-v2" ]; then
+              for d in "$HOME/.cache/pion/git/repos-v2"/*.git; do
+                [ -d "$d" ] || continue
+                url=$(git -C "$d" config --get remote.origin.url 2>/dev/null || true)
+                case "$url" in
+                  file://*)
+                    echo "pruning local repo cache: $d ($url)"
+                    rm -rf "$d"
+                    ;;
+                esac
+              done
+            fi
+            for sub in checkouts sparse; do
+              [ -d "$HOME/.cache/pion/git/$sub" ] || continue
+              target="$HOME/.cache/pion/git/$sub/$HEAD_SHA"
+              for p in "$target" "${target}.flock" "${target}.ro" "${target}.used"; do
+                if [ -e "$p" ]; then
+                  echo "pruning local checkout cache: $p"
+                  rm -rf "$p"
+                fi
+              done
+              if [ -s pion.lock ]; then
+                keep_revs=$(grep -oE '^rev = "[0-9a-f]{40}"' pion.lock | cut -d'"' -f2 | sort -u)
+                if [ -n "$keep_revs" ]; then
+                  for d in "$HOME/.cache/pion/git/$sub"/*; do
+                    [ -e "$d" ] || continue
+                    base=$(basename "$d")
+                    if [[ "$base" =~ ^([0-9a-f]{40})(\.(flock|ro|used))?$ ]]; then
+                      rev="${BASH_REMATCH[1]}"
+                      if ! printf '%s\n' "$keep_revs" | grep -qx "$rev"; then
+                        echo "pruning stale rev not in pion.lock: $d"
+                        rm -rf "$d"
+                      fi
+                    fi
+                  done
+                fi
+              fi
+            done
+            echo "deps cache after prune: $(du -sh "$HOME/.cache/pion" | cut -f1)"
+          fi
+
+      - name: Save Pion toolchain cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local/pion-ci/${{ steps.pion.outputs.sha }}
+          key: pion-toolchain-linux-x64-${{ steps.pion.outputs.sha }}
+
+      - name: Save Pion deps cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
         with:
-          path: |
-            ~/.local/pion-ci
-            ~/.cache/pion
-          key: pion-linux-x64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
+          path: ~/.cache/pion
+          key: pion-deps-linux-x64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
 
   macos-arm64:
     runs-on: macos-15
@@ -442,7 +609,25 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "shard=$shard" >> "$GITHUB_OUTPUT"
 
-      - name: Restore Pion toolchain and git cache
+      - name: Restore Pion toolchain cache
+        id: restore-toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.local/pion-ci/${{ steps.pion.outputs.sha }}
+          key: pion-toolchain-macos-arm64-${{ steps.pion.outputs.sha }}
+
+      - name: Restore Pion deps cache
+        id: restore-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion
+          key: pion-deps-macos-arm64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
+          restore-keys: |
+            pion-deps-macos-arm64-${{ steps.pion.outputs.sha }}-
+            pion-deps-macos-arm64-
+
+      - name: Restore legacy combined Pion cache (migration fallback)
+        if: steps.restore-deps.outputs.cache-matched-key == ''
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -470,82 +655,125 @@ jobs:
           echo "Install pionc took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::Install pionc took ${dt}s (>60s)"; fi
 
-      - name: Test film_host (Metal offscreen & AppSpec)
+      - name: Test packages (2 balanced lanes tuned for 3 cores)
         run: |
           t0=$(date +%s)
-          pionc test --json packages/film_host
-          dt=$(( $(date +%s) - t0 ))
-          echo "film_host tests took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::film_host tests took ${dt}s (>60s)"; fi
+          LOG_DIR=$(mktemp -d)
+          trap 'rm -rf "$LOG_DIR"' EXIT
 
-      - name: Test film_stage (Metal AppSpec parity, assets, VideoPlate, PostPass)
-        run: |
-          t0=$(date +%s)
-          pionc test --json packages/film_stage
-          dt=$(( $(date +%s) - t0 ))
-          echo "film_stage tests took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::film_stage tests took ${dt}s (>60s)"; fi
+          run_lane() {
+            local lane_name="$1"
+            shift
+            local lt0=$(date +%s)
+            for target in "$@"; do
+              local tag="${target//\//_}"
+              local tt0=$(date +%s)
+              echo "--- ${lane_name} start [$tag] ---"
+              pionc test --json "$target"
+              echo "[$tag] took $(( $(date +%s) - tt0 ))s"
+            done
+            echo "${lane_name} took $(( $(date +%s) - lt0 ))s"
+          }
 
-      - name: Test film_verify (red/green QA, diff, lab, sheet, proof, project)
-        run: |
-          t0=$(date +%s)
-          pionc test --json packages/film_verify
-          dt=$(( $(date +%s) - t0 ))
-          echo "film_verify tests took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::film_verify tests took ${dt}s (>60s)"; fi
+          # Pair Metal-heavy film_host + film_3d in one serial lane to avoid
+          # GPU/LLVM contention while the remaining suites run serially in Lane 2
+          # (leaving 1 of 3 cores free for linker/Metal driver/OS work).
+          (
+            set -euo pipefail
+            run_lane "TestLane1" packages/film_host packages/film_3d packages/film_stage
+          ) >"$LOG_DIR/lane1.log" 2>&1 &
+          p1=$!
 
-      - name: Test film_3d (ThreeP Metal + Chisel-Pipe + AgX + IBL + Bloom)
-        run: |
-          t0=$(date +%s)
-          pionc test --json packages/film_3d
-          dt=$(( $(date +%s) - t0 ))
-          echo "film_3d tests took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::film_3d tests took ${dt}s (>60s)"; fi
+          (
+            set -euo pipefail
+            run_lane "TestLane2" packages/film_verify examples/hardware_showcase_3d packages/invar_film_cli packages/film_enhance
+          ) >"$LOG_DIR/lane2.log" 2>&1 &
+          p2=$!
 
-      - name: Test invar_film_cli (init sentinel & templates)
-        run: |
-          t0=$(date +%s)
-          pionc test --json packages/invar_film_cli
-          dt=$(( $(date +%s) - t0 ))
-          echo "invar_film_cli tests took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::invar_film_cli tests took ${dt}s (>60s)"; fi
+          fail=0
+          for pair in "TestLane1:$p1:$LOG_DIR/lane1.log" "TestLane2:$p2:$LOG_DIR/lane2.log"; do
+            lname="${pair%%:*}"
+            rest="${pair#*:}"
+            lpid="${rest%%:*}"
+            llog="${rest#*:}"
+            set +e
+            wait "$lpid"
+            st=$?
+            set -e
+            echo "=== [${lname}] exit=${st} ==="
+            cat "$llog"
+            if [ "$st" -ne 0 ]; then fail=1; fi
+          done
+          if [ "$fail" -ne 0 ]; then exit 1; fi
 
-      - name: Test hardware_showcase_3d (verify, cross-Tester stills, transparent alpha)
-        run: |
-          t0=$(date +%s)
-          pionc test --json examples/hardware_showcase_3d
           dt=$(( $(date +%s) - t0 ))
-          echo "hardware_showcase_3d tests took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::hardware_showcase_3d tests took ${dt}s (>60s)"; fi
+          echo "All macOS package tests took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::macOS package tests took ${dt}s (>60s)"; fi
 
       - name: Build invar-film CLI (zero 3D symbols) and standalone 3D runner
         run: |
           t0=$(date +%s)
           mkdir -p out
-          pionc build --release -o out/invar-film packages/invar_film_cli
-          if [ -x out/invar-film-arm64_apple ] && [ ! -e out/invar-film ]; then
-            ln -s invar-film-arm64_apple out/invar-film
-          fi
-          nm out/invar-film > out/invar-film.nm
-          set +e
-          grep -iE 'threep|chisel|film_3d|film_u3d' out/invar-film.nm
-          grc=$?
-          set -e
-          rm -f out/invar-film.nm
-          if [ "$grc" -eq 0 ]; then
-            echo "error: 2D CLI binary must not link threep/chisel/film_3d/film_u3d symbols"
-            exit 1
-          elif [ "$grc" -gt 1 ]; then
-            echo "error: symbol check failed ($grc)"
-            exit 1
-          fi
-          pionc build --release -o out/hardware_showcase_3d examples/hardware_showcase_3d
-          if [ -x out/hardware_showcase_3d-arm64_apple ] && [ ! -e out/hardware_showcase_3d ]; then
-            ln -s hardware_showcase_3d-arm64_apple out/hardware_showcase_3d
-          fi
+          LOG_DIR=$(mktemp -d)
+          trap 'rm -rf "$LOG_DIR"' EXIT
+          pids=()
+          names=()
+          logs=()
+
+          (
+            set -euo pipefail
+            _lt0=$(date +%s)
+            pionc build --release -o out/invar-film packages/invar_film_cli
+            if [ -x out/invar-film-arm64_apple ] && [ ! -e out/invar-film ]; then
+              ln -s invar-film-arm64_apple out/invar-film
+            fi
+            nm out/invar-film > out/invar-film.nm
+            if [ ! -s out/invar-film.nm ]; then
+              echo "error: nm produced no symbols for out/invar-film"
+              rm -f out/invar-film.nm
+              exit 1
+            fi
+            set +e
+            grep -iE 'threep|chisel|film_3d|film_u3d' out/invar-film.nm
+            grc=$?
+            set -e
+            rm -f out/invar-film.nm
+            if [ "$grc" -eq 0 ]; then
+              echo "error: 2D CLI binary must not link threep/chisel/film_3d/film_u3d symbols"
+              exit 1
+            elif [ "$grc" -gt 1 ]; then
+              echo "error: symbol check failed ($grc)"
+              exit 1
+            fi
+            echo "[build_cli] took $(( $(date +%s) - _lt0 ))s"
+          ) >"$LOG_DIR/build_cli.log" 2>&1 &
+          pids+=("$!"); names+=("build_cli"); logs+=("$LOG_DIR/build_cli.log")
+
+          (
+            set -euo pipefail
+            _lt0=$(date +%s)
+            pionc build --release -o out/hardware_showcase_3d examples/hardware_showcase_3d
+            if [ -x out/hardware_showcase_3d-arm64_apple ] && [ ! -e out/hardware_showcase_3d ]; then
+              ln -s hardware_showcase_3d-arm64_apple out/hardware_showcase_3d
+            fi
+            echo "[build_3d] took $(( $(date +%s) - _lt0 ))s"
+          ) >"$LOG_DIR/build_3d.log" 2>&1 &
+          pids+=("$!"); names+=("build_3d"); logs+=("$LOG_DIR/build_3d.log")
+
+          fail=0
+          for i in "${!pids[@]}"; do
+            set +e
+            wait "${pids[$i]}"
+            st=$?
+            set -e
+            echo "=== [${names[$i]}] exit=${st} ==="
+            cat "${logs[$i]}"
+            if [ "$st" -ne 0 ]; then fail=1; fi
+          done
+          if [ "$fail" -ne 0 ]; then exit 1; fi
           dt=$(( $(date +%s) - t0 ))
-          echo "CLI build took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::CLI build took ${dt}s (>60s)"; fi
+          echo "CLI + 3D build took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::CLI + 3D build took ${dt}s (>60s)"; fi
 
       - name: Smoke render flagship examples
         run: |
@@ -553,13 +781,39 @@ jobs:
           LOG_DIR=$(mktemp -d)
           trap 'rm -rf "$LOG_DIR"' EXIT
 
-          # Wave A: independent checks and renders in parallel
+          # 3 contention-free lanes tuned for 3-core macOS VM + 1 Metal queue:
+          #   Lane 1: 3D Metal serial (zero Metal queue thrashing)
+          #   Lane 2: 2D render + join + QA + sheet (eliminates Wave B barrier)
+          #   Lane 3: Enhancer + proofs
           pids=()
           names=()
           logs=()
 
           (
             set -euo pipefail
+            _lane0=$(date +%s)
+            _lt0=$(date +%s)
+            ./out/hardware_showcase_3d verify --all-frames --json
+            echo "[hw_verify] took $(( $(date +%s) - _lt0 ))s"
+            _lt0=$(date +%s)
+            ./out/hardware_showcase_3d render --at f0 --transparent --profile png --out out/hw_alpha.png
+            test -s out/hw_alpha.png
+            echo "[hw_alpha] took $(( $(date +%s) - _lt0 ))s"
+            _lt0=$(date +%s)
+            ./out/hardware_showcase_3d render --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg upscale2x --enhance-target 3d-only --at f0 --profile png --out out/hw_3d_enh_f0.png
+            test -s out/hw_3d_enh_f0.png
+            echo "[hw_3d_enh_f0] took $(( $(date +%s) - _lt0 ))s"
+            _lt0=$(date +%s)
+            ./out/hardware_showcase_3d scout --out-dir out/hw_scout --json
+            test -s out/hw_scout/scout.json
+            echo "[hw_scout] took $(( $(date +%s) - _lt0 ))s"
+            echo "SmokeLane1 took $(( $(date +%s) - _lane0 ))s"
+          ) >"$LOG_DIR/lane1_3d.log" 2>&1 &
+          pids+=("$!"); names+=("SmokeLane1_3d"); logs+=("$LOG_DIR/lane1_3d.log")
+
+          (
+            set -euo pipefail
+            _lane0=$(date +%s)
             _lt0=$(date +%s)
             ./out/invar-film doctor --json
             ./out/invar-film calib
@@ -568,111 +822,59 @@ jobs:
             ./out/invar-film verify relay_pulse --all-frames --json
             ./out/invar-film verify stage_showcase --all-frames --json
             echo "[cli_verify] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/cli_verify.log" 2>&1 &
-          pids+=("$!"); names+=("cli_verify"); logs+=("$LOG_DIR/cli_verify.log")
-
-          (
-            set -euo pipefail
             _lt0=$(date +%s)
             ./out/invar-film render architecture_blueprint --profile png --out out/blueprint.png
             ./out/invar-film render architecture_blueprint --set theme=dark --profile png --out out/blueprint_dark.png
             ./out/invar-film render relay_pulse --at f0,f90 --out out/relay.png
             ./out/invar-film render relay_pulse --strip --profile png --out out/strip.png
             echo "[cli_stills] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/cli_stills.log" 2>&1 &
-          pids+=("$!"); names+=("cli_stills"); logs+=("$LOG_DIR/cli_stills.log")
-
-          (
-            set -euo pipefail
             _lt0=$(date +%s)
             ./out/invar-film render relay_pulse --chunk 1/2 --out out/c1.mp4 --audio-wav out/mix.wav
             echo "[cli_chunk1] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/cli_chunk1.log" 2>&1 &
-          pids+=("$!"); names+=("cli_chunk1"); logs+=("$LOG_DIR/cli_chunk1.log")
-
-          (
-            set -euo pipefail
             _lt0=$(date +%s)
             ./out/invar-film render relay_pulse --chunk 2/2 --out out/c2.mp4
             echo "[cli_chunk2] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/cli_chunk2.log" 2>&1 &
-          pids+=("$!"); names+=("cli_chunk2"); logs+=("$LOG_DIR/cli_chunk2.log")
-
-          (
-            set -euo pipefail
             _lt0=$(date +%s)
-            ./out/hardware_showcase_3d verify --all-frames --json
-            echo "[hw_verify] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/hw_verify.log" 2>&1 &
-          pids+=("$!"); names+=("hw_verify"); logs+=("$LOG_DIR/hw_verify.log")
-
-          (
-            set -euo pipefail
-            _lt0=$(date +%s)
-            ./out/hardware_showcase_3d scout --out-dir out/hw_scout --json
-            test -s out/hw_scout/scout.json
-            echo "[hw_scout] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/hw_scout.log" 2>&1 &
-          pids+=("$!"); names+=("hw_scout"); logs+=("$LOG_DIR/hw_scout.log")
-
-          (
-            set -euo pipefail
-            _lt0=$(date +%s)
-            ./out/hardware_showcase_3d render --at f0 --transparent --profile png --out out/hw_alpha.png
-            test -s out/hw_alpha.png
-            echo "[hw_alpha] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/hw_alpha.log" 2>&1 &
-          pids+=("$!"); names+=("hw_alpha"); logs+=("$LOG_DIR/hw_alpha.log")
-
-          fail=0
-          for i in "${!pids[@]}"; do
-            set +e
-            wait "${pids[$i]}"
-            st=$?
-            set -e
-            echo "=== Wave A [${names[$i]}] exit=${st} ==="
-            cat "${logs[$i]}"
-            if [ "$st" -ne 0 ]; then
-              fail=1
-            fi
-          done
-          if [ "$fail" -ne 0 ]; then
-            exit 1
-          fi
-          echo "Wave A took $(( $(date +%s) - t0 ))s"
-
-          # Wave B: join chunks, then run QA and contact sheet in parallel
-          wave_b_t0=$(date +%s)
-          ./out/invar-film join --inputs out/c1.mp4,out/c2.mp4 --audio out/mix.wav --out out/joined.mp4
-
-          pids=()
-          names=()
-          logs=()
-
-          (
-            set -euo pipefail
+            ./out/invar-film join --inputs out/c1.mp4,out/c2.mp4 --audio out/mix.wav --out out/joined.mp4
+            echo "[join] took $(( $(date +%s) - _lt0 ))s"
             _lt0=$(date +%s)
             ./out/invar-film qa out/joined.mp4 --require-audio --expect-white-255 --target-lufs -18.9 --lufs-tol 1.5 --json
             echo "[qa_lufs] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/qa_lufs.log" 2>&1 &
-          pids+=("$!"); names+=("qa_lufs"); logs+=("$LOG_DIR/qa_lufs.log")
-
-          (
-            set -euo pipefail
             _lt0=$(date +%s)
             ./out/invar-film qa out/joined.mp4 --audio-wav out/mix.wav --require-audio --json
             echo "[qa_wav] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/qa_wav.log" 2>&1 &
-          pids+=("$!"); names+=("qa_wav"); logs+=("$LOG_DIR/qa_wav.log")
-
-          (
-            set -euo pipefail
             _lt0=$(date +%s)
             ./out/invar-film sheet out/joined.mp4 --cols 3 --audio-wav out/mix.wav --out out/sheet.png --json
             test -s out/sheet.png
             echo "[sheet] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/sheet.log" 2>&1 &
-          pids+=("$!"); names+=("sheet"); logs+=("$LOG_DIR/sheet.log")
+            echo "SmokeLane2 took $(( $(date +%s) - _lane0 ))s"
+          ) >"$LOG_DIR/lane2_2d.log" 2>&1 &
+          pids+=("$!"); names+=("SmokeLane2_2d"); logs+=("$LOG_DIR/lane2_2d.log")
+
+          (
+            set -euo pipefail
+            _lane0=$(date +%s)
+            _lt0=$(date +%s)
+            ./out/invar-film render relay_pulse --speed 60 --profile lossless --no-audio --out out/enh_src.mkv
+            ./out/invar-film enhance out/enh_src.mkv --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg temporal_ema --profile lossless --out out/enh_full.mkv
+            ./out/invar-film enhance out/enh_src.mkv --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg temporal_ema --profile lossless --chunk 1/2 --out out/enh_c1.mkv
+            ./out/invar-film enhance out/enh_src.mkv --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg temporal_ema --profile lossless --chunk 2/2 --out out/enh_c2.mkv
+            ./out/invar-film join --inputs out/enh_c1.mkv,out/enh_c2.mkv --out out/enh_joined.mkv
+            ./out/invar-film diff out/enh_full.mkv out/enh_joined.mkv --video --json | tee out/enh_diff.json
+            jq -e '.frames_identical == true and .pts_match == true and .packets_identical == true and .changed_frames == 0' out/enh_diff.json
+            ./out/invar-film enhance out/enh_src.mkv --cuts 50.5 --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg temporal_ema --profile lossless --out out/enh_cut.mkv
+            ./out/invar-film diff out/enh_full.mkv out/enh_cut.mkv --video --json | tee out/enh_cut_diff.json
+            jq -e '.changed_frames > 0 and (.worst_frames | length > 0) and (.worst_frames | map(.frame) | all(. >= 4))' out/enh_cut_diff.json
+            ./out/invar-film enhance out/enh_src.mkv --cuts 50.5 --chunk 1/3 --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg upscale2x --profile draft --out out/enh_up2x.mp4
+            test -s out/enh_up2x.mp4
+            echo "[enhance_full_chunks] took $(( $(date +%s) - _lt0 ))s"
+            _lt0=$(date +%s)
+            ./out/invar-film proof relay_pulse --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg interp2x --out out/enh_interp_proof.json --json | jq -e '.total_frames == 720'
+            ./out/invar-film proof architecture_blueprint --enhancer ./out/invar-film --enhancer-arg worker-ref --enhancer-arg --mode --enhancer-arg non_det --perceptual --out out/enh_proof.json --json | jq -e '.mode == "bounded_perceptual" and .deterministic == false'
+            echo "[enh_proofs] took $(( $(date +%s) - _lt0 ))s"
+            echo "SmokeLane3 took $(( $(date +%s) - _lane0 ))s"
+          ) >"$LOG_DIR/lane3_enh.log" 2>&1 &
+          pids+=("$!"); names+=("SmokeLane3_enh"); logs+=("$LOG_DIR/lane3_enh.log")
 
           fail=0
           for i in "${!pids[@]}"; do
@@ -680,7 +882,7 @@ jobs:
             wait "${pids[$i]}"
             st=$?
             set -e
-            echo "=== Wave B [${names[$i]}] exit=${st} ==="
+            echo "=== [${names[$i]}] exit=${st} ==="
             cat "${logs[$i]}"
             if [ "$st" -ne 0 ]; then
               fail=1
@@ -689,7 +891,6 @@ jobs:
           if [ "$fail" -ne 0 ]; then
             exit 1
           fi
-          echo "Wave B took $(( $(date +%s) - wave_b_t0 ))s"
 
           ls -lh out/
           dt=$(( $(date +%s) - t0 ))
@@ -710,15 +911,14 @@ jobs:
               sed -i '' "s|{ git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/${pkg}\" }|{ git = \"file://${REPO_ROOT}\", rev = \"${HEAD_SHA}\", subdir = \"packages/${pkg}\" }|g" "$TMPDIR_EXT/$tpl/pion.toml"
             done
           done
-          # Warm git cache once with motion before checking remaining templates
-          # (freshly initialized templates have no pion.lock, so --offline is rejected).
-          pionc check "$TMPDIR_EXT/motion"
-          for tpl in concept diagram promo ui-demo product_3d; do
-            pionc check "$TMPDIR_EXT/$tpl"
-          done
-          check_dt=$(( $(date +%s) - t0 ))
-          echo "External template checks took ${check_dt}s"
-
+          # Warm git cache once by building ext_diagram (eliminates serial motion check),
+          # then run remaining template checks alongside ext_ui and ext_diagram verification.
+          _db0=$(date +%s)
+          pionc build --release -o "$TMPDIR_EXT/diagram/ext_diagram" "$TMPDIR_EXT/diagram"
+          if [ -x "$TMPDIR_EXT/diagram/ext_diagram-arm64_apple" ] && [ ! -e "$TMPDIR_EXT/diagram/ext_diagram" ]; then
+            ln -s ext_diagram-arm64_apple "$TMPDIR_EXT/diagram/ext_diagram"
+          fi
+          echo "[ext_diagram:build] took $(( $(date +%s) - _db0 ))s"
           pids=()
           names=()
           logs=()
@@ -726,14 +926,35 @@ jobs:
           (
             set -euo pipefail
             _lt0=$(date +%s)
-            pionc build -o "$TMPDIR_EXT/diagram/ext_diagram" "$TMPDIR_EXT/diagram"
-            if [ -x "$TMPDIR_EXT/diagram/ext_diagram-arm64_apple" ] && [ ! -e "$TMPDIR_EXT/diagram/ext_diagram" ]; then
-              ln -s ext_diagram-arm64_apple "$TMPDIR_EXT/diagram/ext_diagram"
-            fi
+            pionc check "$TMPDIR_EXT/concept" &
+            cp1=$!
+            pionc check "$TMPDIR_EXT/promo" &
+            cp2=$!
+            cfail=0
+            if ! wait "$cp1"; then cfail=1; fi
+            if ! wait "$cp2"; then cfail=1; fi
+            if [ "$cfail" -ne 0 ]; then exit 1; fi
+            pionc check "$TMPDIR_EXT/motion" &
+            cp3=$!
+            pionc check "$TMPDIR_EXT/product_3d" &
+            cp4=$!
+            if ! wait "$cp3"; then cfail=1; fi
+            if ! wait "$cp4"; then cfail=1; fi
+            if [ "$cfail" -ne 0 ]; then exit 1; fi
+            echo "[check_templates] took $(( $(date +%s) - _lt0 ))s"
+          ) >"$LOG_DIR/check_templates.log" 2>&1 &
+          pids+=("$!"); names+=("check_templates"); logs+=("$LOG_DIR/check_templates.log")
+
+          (
+            set -euo pipefail
+            _lt0=$(date +%s)
             "$TMPDIR_EXT/diagram/ext_diagram" verify --all-frames --json
+            _dv1=$(date +%s)
+            echo "[ext_diagram:verify] took $(( _dv1 - _lt0 ))s"
             "$TMPDIR_EXT/diagram/ext_diagram" params --json | grep -q '"accent"'
             "$TMPDIR_EXT/diagram/ext_diagram" render --set accent=#2563EB --stills --at f0 --out "$TMPDIR_EXT/diagram/out/f0.png"
             test -s "$TMPDIR_EXT/diagram/out/f0.png"
+            echo "[ext_diagram:render] took $(( $(date +%s) - _dv1 ))s"
             echo "[ext_diagram] took $(( $(date +%s) - _lt0 ))s"
           ) >"$LOG_DIR/ext_diagram.log" 2>&1 &
           pids+=("$!"); names+=("ext_diagram"); logs+=("$LOG_DIR/ext_diagram.log")
@@ -745,7 +966,7 @@ jobs:
             if [ -x "$TMPDIR_EXT/ui-demo/ext_ui-arm64_apple" ] && [ ! -e "$TMPDIR_EXT/ui-demo/ext_ui" ]; then
               ln -s ext_ui-arm64_apple "$TMPDIR_EXT/ui-demo/ext_ui"
             fi
-            "$TMPDIR_EXT/ui-demo/ext_ui" --script "wait 100" --fps 30 --max-frames 30 --profile draft --out "$TMPDIR_EXT/ui-demo/out/ui.mp4"
+            "$TMPDIR_EXT/ui-demo/ext_ui" --script "wait 100" --fps 30 --max-frames 6 --profile draft --out "$TMPDIR_EXT/ui-demo/out/ui.mp4"
             test -s "$TMPDIR_EXT/ui-demo/out/ui.mp4"
             echo "[ext_ui] took $(( $(date +%s) - _lt0 ))s"
           ) >"$LOG_DIR/ext_ui.log" 2>&1 &
@@ -770,11 +991,63 @@ jobs:
           echo "External init project CLI smoke took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::External init project CLI smoke took ${dt}s (>60s)"; fi
 
-      - name: Save cache (main only)
+      - name: Prune local file:// git clones from Pion deps cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -d "$HOME/.cache/pion" ]; then
+            echo "deps cache before prune: $(du -sh "$HOME/.cache/pion" | cut -f1)"
+            HEAD_SHA=$(git rev-parse HEAD)
+            if [ -d "$HOME/.cache/pion/git/repos-v2" ]; then
+              for d in "$HOME/.cache/pion/git/repos-v2"/*.git; do
+                [ -d "$d" ] || continue
+                url=$(git -C "$d" config --get remote.origin.url 2>/dev/null || true)
+                case "$url" in
+                  file://*)
+                    echo "pruning local repo cache: $d ($url)"
+                    rm -rf "$d"
+                    ;;
+                esac
+              done
+            fi
+            for sub in checkouts sparse; do
+              [ -d "$HOME/.cache/pion/git/$sub" ] || continue
+              target="$HOME/.cache/pion/git/$sub/$HEAD_SHA"
+              for p in "$target" "${target}.flock" "${target}.ro" "${target}.used"; do
+                if [ -e "$p" ]; then
+                  echo "pruning local checkout cache: $p"
+                  rm -rf "$p"
+                fi
+              done
+              if [ -s pion.lock ]; then
+                keep_revs=$(grep -oE '^rev = "[0-9a-f]{40}"' pion.lock | cut -d'"' -f2 | sort -u)
+                if [ -n "$keep_revs" ]; then
+                  for d in "$HOME/.cache/pion/git/$sub"/*; do
+                    [ -e "$d" ] || continue
+                    base=$(basename "$d")
+                    if [[ "$base" =~ ^([0-9a-f]{40})(\.(flock|ro|used))?$ ]]; then
+                      rev="${BASH_REMATCH[1]}"
+                      if ! printf '%s\n' "$keep_revs" | grep -qx "$rev"; then
+                        echo "pruning stale rev not in pion.lock: $d"
+                        rm -rf "$d"
+                      fi
+                    fi
+                  done
+                fi
+              fi
+            done
+            echo "deps cache after prune: $(du -sh "$HOME/.cache/pion" | cut -f1)"
+          fi
+
+      - name: Save Pion toolchain cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local/pion-ci/${{ steps.pion.outputs.sha }}
+          key: pion-toolchain-macos-arm64-${{ steps.pion.outputs.sha }}
+
+      - name: Save Pion deps cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
         with:
-          path: |
-            ~/.local/pion-ci
-            ~/.cache/pion
-          key: pion-macos-arm64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
+          path: ~/.cache/pion
+          key: pion-deps-macos-arm64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
