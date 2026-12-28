@@ -1,13 +1,17 @@
 # product_3d Template
 
-Pure-Pion 3D product showcase starter using `film_3d` (Chisel-Pipe DSL -> glTF 2.0 `.glb` -> `threep` WebGLRenderer with AgX tone mapping, 4x MSAA on `HalfFloatType` composer targets when supported by the GPU backend, procedural softbox IBL, PCF soft shadows, and Bloom) fused with Invar 2D Liquid Glass callouts via `project_to_2d`.
+Pure-Pion 3D product showcase starter using `film_3d` (Chisel-Pipe DSL -> glTF 2.0 `.glb` -> `threep` WebGLRenderer with AgX tone mapping, 4x MSAA on `HalfFloatType` composer targets when supported by the GPU backend, procedural softbox IBL, PCF soft shadows, and Bloom) fused with Invar 2D Frosted Glass callouts via `project_to_2d`.
 
-## Run
+## Verify First, Then Render
 
 ```sh
-pionc run . -- --stills --at f0 --out hero.png
-pionc run . -- --stills --at f0 --transparent --profile png --out hero_alpha.png
-pionc run . -- --profile high --out showcase.mp4
+pionc run . -- verify --all-frames --json
+pionc run . -- scout --out-dir out/scout --json
+pionc run . -- proof --out out/proof.json --json
+pionc run . -- render --at f0 --out out/hero.png
+pionc run . -- render --at f0 --transparent --profile png --out out/hero_alpha.png
+pionc run . -- render --profile high --out out/showcase.mp4
+pionc run . -- qa out/showcase.mp4 --json
 ```
 
 ## Notes

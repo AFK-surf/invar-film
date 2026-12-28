@@ -22,6 +22,10 @@ pub struct VerifyReport {
   pub width : Double
   pub height : Double
   pub total_frames : Int
+  pub all_frames : Bool
+  pub max_frame_step_px : Double
+  pub max_observed_step_px : Double
+  pub bleed_px : Double
   pub checked_frames : Array[Int]
   pub issues : Array[VerifyIssue]
 }
@@ -47,6 +51,10 @@ pub fn VerifyReport::to_json(self : VerifyReport) -> String {
   "\"width\":" + fmt_fixed(self.width, 2) + "," +
   "\"height\":" + fmt_fixed(self.height, 2) + "," +
   "\"total_frames\":" + self.total_frames.to_string() + "," +
+  "\"all_frames\":" + (if self.all_frames { "true" } else { "false" }) + "," +
+  "\"max_frame_step_px\":" + fmt_fixed(self.max_frame_step_px, 2) + "," +
+  "\"max_observed_step_px\":" + fmt_fixed(self.max_observed_step_px, 2) + "," +
+  "\"bleed_px\":" + fmt_fixed(self.bleed_px, 2) + "," +
   "\"checked_frames\":" + json_int_array(self.checked_frames) + "," +
   "\"issues\":" + sb.to_string() +
   "}"
@@ -90,6 +98,7 @@ pub struct LayoutDump {
   pub spec_id : String
   pub frame : Int
   pub time_ns : Int64
+  pub raw_time_ns : Int64
   pub width : Double
   pub height : Double
   pub nodes : Array[LayoutNode]
@@ -120,6 +129,7 @@ pub fn LayoutDump::to_json(self : LayoutDump) -> String {
   "\"spec_id\":" + json_esc(self.spec_id) + "," +
   "\"frame\":" + self.frame.to_string() + "," +
   "\"time_ms\":" + fmt_fixed(film_core::ms_of_ns(self.time_ns), 2) + "," +
+  "\"raw_time_ms\":" + fmt_fixed(film_core::ms_of_ns(self.raw_time_ns), 2) + "," +
   "\"width\":" + fmt_fixed(self.width, 2) + "," +
   "\"height\":" + fmt_fixed(self.height, 2) + "," +
   "\"node_count\":" + self.nodes.length().to_string() + "," +
@@ -540,16 +550,141 @@ fn rects_overlap(a : view::Drawn, b : view::Drawn, min_px : Double) -> Bool {
   ox > min_px && oy > min_px
 }
 
-/// Zero-GPU CPU preflight verification: spec invariants, font/glyph setup, canvas bounds,
-/// zero-size collapse, same-layer text/card overlap (true parent-chain exemption), and strict
-/// src_over-composited WCAG AA contrast ratio.
+fn crosses_or_in_cut(prev_t_ns : Int64, cur_t_ns : Int64, cuts : Array[film_core::CutWindow]) -> Bool {
+  for c in cuts {
+    if c.end_ns > c.start_ns {
+      if (prev_t_ns >= c.start_ns && prev_t_ns < c.end_ns) ||
+         (cur_t_ns >= c.start_ns && cur_t_ns < c.end_ns) ||
+         (prev_t_ns < c.start_ns && cur_t_ns >= c.end_ns) {
+        return true
+      }
+    } else if prev_t_ns < c.start_ns && cur_t_ns >= c.start_ns {
+      return true
+    }
+  }
+  false
+}
+
+struct FrameGeomEntry {
+  id : String
+  kind : String
+  words : String
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+}
+
+fn extract_geom_entries(drawn : Array[(view::Drawn, Int, Bool)], depths : Array[Int], spec : film_host::FilmSpec) -> (Array[FrameGeomEntry], Double) {
+  let eps = 0.5
+  let entries : Array[FrameGeomEntry] = []
+  let mut min_clr = 1.0e9
+  let mut saw_payload = false
+  for i in 0..<drawn.length() {
+    let (d, _, _) = drawn[i]
+    if d.alpha <= 0.001 || d.w <= 0.0 || d.h <= 0.0 { continue }
+    let payload = has_visible_payload(d)
+    let is_root = depths[i] <= 1 && d.words.is_empty() && d.x.abs() <= eps && d.y.abs() <= eps &&
+      (d.w - spec.width).abs() <= eps && (d.h - spec.height).abs() <= eps
+    if is_root || !payload { continue }
+    entries.push(FrameGeomEntry::{
+      id: node_id_str(d.id),
+      kind: node_kind(d),
+      words: d.words,
+      x: d.x,
+      y: d.y,
+      w: d.w,
+      h: d.h,
+    })
+    let dl = d.x
+    let dt = d.y
+    let dr = spec.width - (d.x + d.w)
+    let db = spec.height - (d.y + d.h)
+    let mut c = dl
+    if dt < c { c = dt }
+    if dr < c { c = dr }
+    if db < c { c = db }
+    if !saw_payload || c < min_clr {
+      min_clr = c
+      saw_payload = true
+    }
+  }
+  (entries, if saw_payload { min_clr } else { 1.0e9 })
+}
+
+fn max_geom_step(prev : Array[FrameGeomEntry], cur : Array[FrameGeomEntry]) -> (Double, String) {
+  let mut best = 0.0
+  let mut best_id = ""
+  for a in prev {
+    for b in cur {
+      if a.id == b.id && a.kind == b.kind && (a.kind != "text" || a.words == b.words) {
+        let dx0 = b.x - a.x
+        let dy0 = b.y - a.y
+        let d0 = (dx0 * dx0 + dy0 * dy0).sqrt()
+        let dxc = (b.x + b.w * 0.5) - (a.x + a.w * 0.5)
+        let dyc = (b.y + b.h * 0.5) - (a.y + a.h * 0.5)
+        let dc = (dxc * dxc + dyc * dyc).sqrt()
+        let d = if d0 >= dc { d0 } else { dc }
+        if d > best {
+          best = d
+          best_id = b.id
+        }
+        break
+      }
+    }
+  }
+  (best, best_id)
+}
+
+struct FadeContrastCandidate {
+  issue_idx : Int
+  frame : Int
+  key : String
+}
+
+fn drop_issue_indices(issues : Array[VerifyIssue], drop : Array[Bool]) -> Array[VerifyIssue] {
+  let out : Array[VerifyIssue] = []
+  for i in 0..<issues.length() {
+    if !drop[i] {
+      out.push(issues[i])
+    }
+  }
+  out
+}
+
+fn max_fade_transition_frames(fps_num : Int, fps_den : Int) -> Int {
+  let num = fps_num.to_int64() * 3L
+  let den = fps_den.to_int64() * 4L
+  if den <= 0L { return 1 }
+  let q = (num + den - 1L) / den
+  if q < 1L { 1 } else if q > 10000L { 10000 } else { q.to_int() }
+}
+
+/// Zero-GPU CPU preflight verification: spec invariants, font/glyph setup, canvas bounds
+/// (with optional declarative `bleed_px` exemption), zero-size collapse, same-layer text/card
+/// overlap (true parent-chain exemption), cross-frame `max_frame_step_px` jump detection
+/// (skipping declared `cuts`), and strict src_over-composited WCAG AA contrast ratio.
+/// Evaluates `spec.build` at `film_host::canonical_hold_time_ns(t_ns, spec.holds, spec.cuts)`
+/// to stay pixel-exact with GPU capture across hold and cut windows.
 pub fn verify_film(
   spec : film_host::FilmSpec,
   params : film_core::ParamValues,
   sample_frames : Array[Int] = [],
+  all_frames : Bool = false,
+  max_frame_step_px : Double = 0.0,
+  bleed_px : Double = 0.0,
 ) -> VerifyReport {
   let issues : Array[VerifyIssue] = []
+  let safe_bleed = if film_core::is_finite(bleed_px) && bleed_px > 0.0 { bleed_px } else { 0.0 }
+  let safe_step = if film_core::is_finite(max_frame_step_px) && max_frame_step_px > 0.0 { max_frame_step_px } else { 0.0 }
+  if !film_core::is_finite(bleed_px) || bleed_px < 0.0 {
+    issues.push(VerifyIssue::{ code: "verify_bleed", severity: "fail", frame: -1, node_id: "spec", message: "bleed_px must be finite and >= 0" })
+  }
+  if !film_core::is_finite(max_frame_step_px) || max_frame_step_px < 0.0 {
+    issues.push(VerifyIssue::{ code: "verify_max_step", severity: "fail", frame: -1, node_id: "spec", message: "max_frame_step_px must be finite and >= 0" })
+  }
   let (geom_ok, total) = check_spec_invariants(spec, issues)
+  let effective_all_frames = all_frames || (safe_step > 0.0 && sample_frames.length() == 0)
   if !geom_ok || total <= 0 {
     return VerifyReport::{
       ok: false,
@@ -557,18 +692,33 @@ pub fn verify_film(
       width: if film_core::is_finite(spec.width) { spec.width } else { 0.0 },
       height: if film_core::is_finite(spec.height) { spec.height } else { 0.0 },
       total_frames: 0,
+      all_frames: effective_all_frames,
+      max_frame_step_px: safe_step,
+      max_observed_step_px: 0.0,
+      bleed_px: safe_bleed,
       checked_frames: [],
       issues,
     }
   }
-  let frames = if sample_frames.length() > 0 {
+  let frames = if effective_all_frames {
+    let seq : Array[Int] = []
+    for k in 0..<total { seq.push(k) }
+    seq
+  } else if sample_frames.length() > 0 {
     sort_frames(sample_frames)
   } else {
     default_sample_frames(spec)
   }
   let bg_clear = clear_rgba_u32(spec)
   let eps = 0.5
+  let bound_margin = eps + safe_bleed
   let checked : Array[Int] = []
+  let mut prev_frame = -2
+  let mut prev_raw_ns = 0L
+  let mut prev_geom : Array[FrameGeomEntry] = []
+  let mut max_obs_step = 0.0
+  let fade_candidates : Array[FadeContrastCandidate] = []
+  let settled_ok_keys : Array[(Int, String)] = []
 
   for f in frames {
     if f < 0 || f >= total {
@@ -581,7 +731,7 @@ pub fn verify_film(
       })
       continue
     }
-    let t_ns = match film_core::checked_frame_time_ns(f, spec.fps_num, spec.fps_den) {
+    let raw_t_ns = match film_core::checked_frame_time_ns(f, spec.fps_num, spec.fps_den) {
       Ok(ns) => ns
       Err(e) => {
         issues.push(VerifyIssue::{
@@ -594,8 +744,9 @@ pub fn verify_film(
         continue
       }
     }
+    let eff_t_ns = film_host::canonical_hold_time_ns(raw_t_ns, spec.holds, spec.cuts)
     checked.push(f)
-    let (drawn, depths, glyphs_unchecked) = match build_cpu_drawn(spec, params, t_ns) {
+    let (drawn, depths, glyphs_unchecked) = match build_cpu_drawn(spec, params, eff_t_ns) {
       Ok(triple) => triple
       Err(e) => {
         issues.push(VerifyIssue::{
@@ -608,6 +759,62 @@ pub fn verify_film(
         continue
       }
     }
+    let (cur_geom, _) = extract_geom_entries(drawn, depths, spec)
+    let mut step_ready = prev_frame == f - 1
+    let mut step_prev_raw_ns = prev_raw_ns
+    let mut step_prev_geom = prev_geom
+    if safe_step > 0.0 && f > 0 && !step_ready {
+      match film_core::checked_frame_time_ns(f - 1, spec.fps_num, spec.fps_den) {
+        Ok(p_raw_ns) => {
+          let p_eff_ns = film_host::canonical_hold_time_ns(p_raw_ns, spec.holds, spec.cuts)
+          match build_cpu_drawn(spec, params, p_eff_ns) {
+            Ok((p_drawn, p_depths, _)) => {
+              let (pg, _) = extract_geom_entries(p_drawn, p_depths, spec)
+              step_prev_raw_ns = p_raw_ns
+              step_prev_geom = pg
+              step_ready = true
+            }
+            Err(e) => {
+              issues.push(VerifyIssue::{
+                code: "font_setup",
+                severity: "fail",
+                frame: f - 1,
+                node_id: "spec",
+                message: e,
+              })
+            }
+          }
+        }
+        Err(e) => {
+          issues.push(VerifyIssue::{
+            code: "frame_time_overflow",
+            severity: "fail",
+            frame: f - 1,
+            node_id: "spec",
+            message: e,
+          })
+        }
+      }
+    }
+    if step_ready && !crosses_or_in_cut(step_prev_raw_ns, raw_t_ns, spec.cuts) {
+      let (step_px, step_nid) = max_geom_step(step_prev_geom, cur_geom)
+      if step_px > max_obs_step {
+        max_obs_step = step_px
+      }
+      if safe_step > 0.0 && step_px > safe_step {
+        issues.push(VerifyIssue::{
+          code: "frame_step_jump",
+          severity: "fail",
+          frame: f,
+          node_id: step_nid,
+          message: "node moved " + fmt_fixed(step_px, 2) + "px from f" + (f - 1).to_string() +
+            " to f" + f.to_string() + " (limit <= " + fmt_fixed(safe_step, 2) + "px outside declared cuts)",
+        })
+      }
+    }
+    prev_frame = f
+    prev_raw_ns = raw_t_ns
+    prev_geom = cur_geom
     if glyphs_unchecked {
       issues.push(VerifyIssue::{
         code: "required_glyphs_unchecked",
@@ -640,7 +847,7 @@ pub fn verify_film(
         continue
       }
       if !is_root && payload && d.w > 0.0 && d.h > 0.0 {
-        if d.x < -eps || d.y < -eps || d.x + d.w > spec.width + eps || d.y + d.h > spec.height + eps {
+        if d.x < -bound_margin || d.y < -bound_margin || d.x + d.w > spec.width + bound_margin || d.y + d.h > spec.height + bound_margin {
           issues.push(VerifyIssue::{
             code: "out_of_bounds",
             severity: "fail",
@@ -648,7 +855,8 @@ pub fn verify_film(
             node_id: nid,
             message: "node rect (" + fmt_fixed(d.x, 1) + "," + fmt_fixed(d.y, 1) + "," +
               fmt_fixed(d.w, 1) + "x" + fmt_fixed(d.h, 1) + ") exceeds canvas " +
-              fmt_fixed(spec.width, 0) + "x" + fmt_fixed(spec.height, 0),
+              fmt_fixed(spec.width, 0) + "x" + fmt_fixed(spec.height, 0) +
+              (if safe_bleed > 0.0 { " (bleed=" + fmt_fixed(safe_bleed, 1) + "px)" } else { "" }),
           })
         }
       }
@@ -663,7 +871,15 @@ pub fn verify_film(
           if !d.words.is_empty() && (d.ink & 0xFFL) > 0L {
             let fg = blend_fg_over_bg(d.ink, bg, d.alpha)
             let ratio = ui::contrast_ratio(fg, bg)
-            if ratio < min_ratio {
+            let ckey = nid + "|w:" + d.words
+            if ratio >= min_ratio {
+              if effective_all_frames && d.alpha >= 0.90 {
+                settled_ok_keys.push((f, ckey))
+              }
+            } else {
+              let full_ok = effective_all_frames && d.alpha < 0.90 &&
+                ui::contrast_ratio(blend_fg_over_bg(d.ink, bg, 1.0), bg) >= min_ratio
+              let idx = issues.length()
               issues.push(VerifyIssue::{
                 code: "contrast_aa",
                 severity: "fail",
@@ -672,10 +888,14 @@ pub fn verify_film(
                 message: "text '" + d.words + "' contrast " + fmt_fixed(ratio, 2) +
                   ":1 below WCAG AA " + fmt_fixed(min_ratio, 1) + ":1",
               })
+              if full_ok {
+                fade_candidates.push(FadeContrastCandidate::{ issue_idx: idx, frame: f, key: ckey })
+              }
             }
           }
         } else {
-          for run in d.runs {
+          for ri in 0..<d.runs.length() {
+            let run = d.runs[ri]
             if run.text.trim().is_empty() { continue }
             let run_ink = if run.color != 0L {
               run.color
@@ -703,7 +923,16 @@ pub fn verify_film(
               let run_bg = if (raw_run_bg & 0xFFL) > 0L { blend_fg_over_bg(raw_run_bg, bg, d.alpha) } else { bg }
               let fg = blend_fg_over_bg(run_ink, run_bg, d.alpha)
               let ratio = ui::contrast_ratio(fg, run_bg)
-              if ratio < r_min {
+              let ckey = nid + "|r:" + ri.to_string() + ":" + run.text
+              if ratio >= r_min {
+                if effective_all_frames && d.alpha >= 0.90 {
+                  settled_ok_keys.push((f, ckey))
+                }
+              } else {
+                let full_run_bg = if (raw_run_bg & 0xFFL) > 0L { blend_fg_over_bg(raw_run_bg, bg, 1.0) } else { bg }
+                let full_ok = effective_all_frames && d.alpha < 0.90 &&
+                  ui::contrast_ratio(blend_fg_over_bg(run_ink, full_run_bg, 1.0), full_run_bg) >= r_min
+                let idx = issues.length()
                 issues.push(VerifyIssue::{
                   code: "contrast_aa",
                   severity: "fail",
@@ -712,6 +941,9 @@ pub fn verify_film(
                   message: "run '" + run.text + "' contrast " + fmt_fixed(ratio, 2) +
                     ":1 below WCAG AA " + fmt_fixed(r_min, 1) + ":1",
                 })
+                if full_ok {
+                  fade_candidates.push(FadeContrastCandidate::{ issue_idx: idx, frame: f, key: ckey })
+                }
               }
             }
           }
@@ -756,8 +988,30 @@ pub fn verify_film(
     }
   }
 
+  let mut final_issues = issues
+  if effective_all_frames && fade_candidates.length() > 0 && settled_ok_keys.length() > 0 {
+    let max_dist = max_fade_transition_frames(spec.fps_num, spec.fps_den)
+    let drop : Array[Bool] = []
+    for _ in 0..<issues.length() { drop.push(false) }
+    let mut dropped_any = false
+    for cand in fade_candidates {
+      for item in settled_ok_keys {
+        let (sf, sk) = item
+        let df = if sf >= cand.frame { sf - cand.frame } else { cand.frame - sf }
+        if df <= max_dist && sk == cand.key {
+          drop[cand.issue_idx] = true
+          dropped_any = true
+          break
+        }
+      }
+    }
+    if dropped_any {
+      final_issues = drop_issue_indices(issues, drop)
+    }
+  }
+
   let mut ok = true
-  for it in issues {
+  for it in final_issues {
     if it.severity == "fail" {
       ok = false
       break
@@ -769,12 +1023,17 @@ pub fn verify_film(
     width: spec.width,
     height: spec.height,
     total_frames: total,
+    all_frames: effective_all_frames,
+    max_frame_step_px: safe_step,
+    max_observed_step_px: max_obs_step,
+    bleed_px: safe_bleed,
     checked_frames: checked,
-    issues,
+    issues: final_issues,
   }
 }
 
-/// Dump exact CPU layout node geometry for a single frame.
+/// Dump exact CPU layout node geometry for a single frame evaluated at the canonical hold time
+/// (`film_host::canonical_hold_time_ns`), matching GPU `render --at`.
 pub fn inspect_layout(
   spec : film_host::FilmSpec,
   params : film_core::ParamValues,
@@ -784,8 +1043,9 @@ pub fn inspect_layout(
   if frame_idx < 0 || frame_idx >= total {
     return Err("frame index " + frame_idx.to_string() + " out of range [0, " + (total - 1).to_string() + "]")
   }
-  let t_ns = film_core::checked_frame_time_ns(frame_idx, spec.fps_num, spec.fps_den)?
-  let (drawn, depths, _) = build_cpu_drawn(spec, params, t_ns)?
+  let raw_t_ns = film_core::checked_frame_time_ns(frame_idx, spec.fps_num, spec.fps_den)?
+  let eff_t_ns = film_host::canonical_hold_time_ns(raw_t_ns, spec.holds, spec.cuts)
+  let (drawn, depths, _) = build_cpu_drawn(spec, params, eff_t_ns)?
   let nodes : Array[LayoutNode] = []
   for i in 0..<drawn.length() {
     let (d, _, _) = drawn[i]
@@ -809,7 +1069,8 @@ pub fn inspect_layout(
   Ok(LayoutDump::{
     spec_id: spec.id,
     frame: frame_idx,
-    time_ns: t_ns,
+    time_ns: eff_t_ns,
+    raw_time_ns: raw_t_ns,
     width: spec.width,
     height: spec.height,
     nodes,

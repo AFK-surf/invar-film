@@ -216,7 +216,7 @@ jobs:
             exit 1
           fi
           pionc build -o out/hardware_showcase_3d examples/hardware_showcase_3d
-          ./out/hardware_showcase_3d verify --json
+          ./out/hardware_showcase_3d verify --all-frames --json
           ./out/hardware_showcase_3d scout --out-dir out/hw_scout --json
           test -s out/hw_scout/scout.json
           ./out/hardware_showcase_3d render --at f0 --transparent --profile png --out out/hw_alpha.png
@@ -226,7 +226,7 @@ jobs:
           REPO_ROOT="$PWD"
           HEAD_SHA=$(git rev-parse HEAD)
           ./out/invar-film init "$TMPDIR_EXT/product_3d" --template product_3d
-          for pkg in film_core film_audio film_encode film_host film_stage film_3d; do
+          for pkg in film_core film_audio film_encode film_host film_stage film_verify film_3d; do
             sed -i "s|{ git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/${pkg}\" }|{ git = \"file://${REPO_ROOT}\", rev = \"${HEAD_SHA}\", subdir = \"packages/${pkg}\" }|g" "$TMPDIR_EXT/product_3d/pion.toml"
           done
           pionc check "$TMPDIR_EXT/product_3d"
@@ -375,15 +375,16 @@ jobs:
           ./out/invar-film render relay_pulse --chunk 2/2 --out out/c2.mp4
           ./out/invar-film join --inputs out/c1.mp4,out/c2.mp4 --audio out/mix.wav --out out/joined.mp4
           ./out/invar-film catalog qa --json | grep -q '"qa"'
-          ./out/invar-film verify architecture_blueprint --json
-          ./out/invar-film verify relay_pulse --json
-          ./out/invar-film verify stage_showcase --json
-          ./out/hardware_showcase_3d verify --json
+          ./out/invar-film verify architecture_blueprint --all-frames --json
+          ./out/invar-film verify relay_pulse --all-frames --json
+          ./out/invar-film verify stage_showcase --all-frames --json
+          ./out/hardware_showcase_3d verify --all-frames --json
           ./out/hardware_showcase_3d scout --out-dir out/hw_scout --json
           test -s out/hw_scout/scout.json
           ./out/hardware_showcase_3d render --at f0 --transparent --profile png --out out/hw_alpha.png
           test -s out/hw_alpha.png
-          ./out/invar-film qa out/joined.mp4 --audio-wav out/mix.wav --json
+          ./out/invar-film qa out/joined.mp4 --require-audio --expect-white-255 --target-lufs -18.9 --lufs-tol 1.5 --json
+          ./out/invar-film qa out/joined.mp4 --audio-wav out/mix.wav --require-audio --json
           ./out/invar-film sheet out/joined.mp4 --cols 3 --audio-wav out/mix.wav --out out/sheet.png --json
           test -s out/sheet.png
           ls -lh out/
@@ -400,16 +401,23 @@ jobs:
           HEAD_SHA=$(git rev-parse HEAD)
           for tpl in motion concept diagram promo ui-demo product_3d; do
             ./out/invar-film init "$TMPDIR_EXT/$tpl" --template "$tpl"
-            for pkg in film_core film_audio film_encode film_host film_stage film_3d; do
+            for pkg in film_core film_audio film_encode film_host film_stage film_verify film_3d; do
               sed -i '' "s|{ git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/${pkg}\" }|{ git = \"file://${REPO_ROOT}\", rev = \"${HEAD_SHA}\", subdir = \"packages/${pkg}\" }|g" "$TMPDIR_EXT/$tpl/pion.toml"
             done
             pionc check "$TMPDIR_EXT/$tpl"
           done
-          pionc build -o "$TMPDIR_EXT/motion/ext_motion" "$TMPDIR_EXT/motion"
-          "$TMPDIR_EXT/motion/ext_motion" --params --json | grep -q '"accent"'
-          "$TMPDIR_EXT/motion/ext_motion" --set accent=#2563EB --stills --at f0 --out "$TMPDIR_EXT/motion/out/f0.png"
-          test -s "$TMPDIR_EXT/motion/out/f0.png"
+          pionc build -o "$TMPDIR_EXT/diagram/ext_diagram" "$TMPDIR_EXT/diagram"
+          if [ -x "$TMPDIR_EXT/diagram/ext_diagram-arm64_apple" ] && [ ! -e "$TMPDIR_EXT/diagram/ext_diagram" ]; then
+            ln -s ext_diagram-arm64_apple "$TMPDIR_EXT/diagram/ext_diagram"
+          fi
+          "$TMPDIR_EXT/diagram/ext_diagram" verify --all-frames --json
+          "$TMPDIR_EXT/diagram/ext_diagram" params --json | grep -q '"accent"'
+          "$TMPDIR_EXT/diagram/ext_diagram" render --set accent=#2563EB --stills --at f0 --out "$TMPDIR_EXT/diagram/out/f0.png"
+          test -s "$TMPDIR_EXT/diagram/out/f0.png"
           pionc build -o "$TMPDIR_EXT/ui-demo/ext_ui" "$TMPDIR_EXT/ui-demo"
+          if [ -x "$TMPDIR_EXT/ui-demo/ext_ui-arm64_apple" ] && [ ! -e "$TMPDIR_EXT/ui-demo/ext_ui" ]; then
+            ln -s ext_ui-arm64_apple "$TMPDIR_EXT/ui-demo/ext_ui"
+          fi
           "$TMPDIR_EXT/ui-demo/ext_ui" --script "wait 100" --fps 30 --max-frames 30 --profile draft --out "$TMPDIR_EXT/ui-demo/out/ui.mp4"
           test -s "$TMPDIR_EXT/ui-demo/out/ui.mp4"
           dt=$(( $(date +%s) - t0 ))

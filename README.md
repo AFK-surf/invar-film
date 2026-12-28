@@ -10,8 +10,8 @@ A deterministic, pure-Pion motion graphics, architecture diagram, and interactiv
 ## Architecture
 
 ```
-film_core  →  film_audio  →  film_encode  →  film_host  →  film_verify  →  invar_film_cli
-(pure math)   (48kHz DSP)    (LGPL FFmpeg)   (Metal/GLES3) (QA/diff/NLE)  (native CLI)
+film_core  →  film_audio  →  film_encode  →  film_host  →  film_stage  →  film_verify  →  invar_film_cli
+(pure math)   (48kHz DSP)    (LGPL FFmpeg)   (Metal/GLES3) (stage/assets) (QA/diff/CLI)   (native CLI)
 ```
 
 | Package | Role |
@@ -19,12 +19,26 @@ film_core  →  film_audio  →  film_encode  →  film_host  →  film_verify  
 | `packages/film_core` | `Int64` ns clock, `BeatGrid`, `Seq`/cut/hold windows, easing & analytical springs, linear-light color, `FilmParams`. |
 | `packages/film_audio` | 48 kHz stereo `AudioBuffer`, 6 zero-DC procedural synths, sidechain ducking, WAV I/O, BS.1770-4 loudness & true-peak mastering. |
 | `packages/film_encode` | LGPL FFmpeg encoder probing & fallback chains, H.264/ProRes 4444/VP9 alpha/GIF profiles, pure-Pion PNG/WebP stills, lossless `Remuxer` join. |
-| `packages/film_host` | Offscreen GPU backend (`FilmSpec` stateless + `AppSpec` interactive), 180° shutter blur, frame dedup, slow-mo sampling, contact strips. |
-| `packages/film_verify` | Zero-GPU CPU layout verifier, `inspect`/`state-diff`, 0.5× `scout`, `frames`/`sheet` contact sheets, pixel/video `diff`, A/B `lab`, WCAG 2.3.1 & audio `qa`, `proof`, `catalog`, multi-clip JSON `project` NLE. |
+| `packages/film_host` | Offscreen GPU backend (`FilmSpec` stateless + `AppSpec` interactive), 180° shutter blur, frame dedup, slow-mo sampling, contact strips, `canonical_hold_time_ns`. |
+| `packages/film_stage` | Stage presets, `studio_backdrop`, macOS/iPhone/Android device frames, `connector_view`, `callout_badge_view`, `spotlight_mask_view`, `loupe_lens_view`, cursor/touch/keystroke HUD, `code_card_view`, `tex_view`, `mermaid_view`, `qr_view`, `CameraRig`, `VideoPlate`, `PostPass`. |
+| `packages/film_verify` | Zero-GPU CPU layout verifier (`--all-frames`, `max_frame_step_px`, `--bleed`, canonical hold-time alignment), `inspect`/`state-diff`, smart 0.5× `scout`, `frames`/`sheet`, pixel/video `diff`, A/B `lab`, WCAG 2.3.1 & embedded audio `qa` (`luma_range`, `--expect-white-255`, `--require-audio`, `--target-lufs`, mid-clip onset skew), `proof`, `catalog`, JSON `project` NLE, and shared `run_single_film_cli`. |
 | `packages/invar_film_cli` | `invar-film` binary (zero 3D dependencies): `doctor`, `calib`, `init`, `params`, `render`, `join`, `verify`, `inspect`, `state-diff`, `scout`, `frames`, `sheet`, `diff`, `lab`, `qa`, `proof`, `catalog`, `project`. |
-| `packages/film_3d` *(optional)* | Pure-Pion 3D studio layer over `AFK-surf/pion-packages` (`threep-v0.1.0`, `chisel-v0.1.0`) and `AFK-surf/pion-native` (`threep_gpu-v0.1.0`): `Studio3D`, `mount_3d_viewport`, `Studio3D::as_slot`, `StudioPost`, `CameraPose3D`/`CameraRig3D`, `seek_clip_at`, `project_to_2d`, `StudioLights`/`add_studio_lights`/`add_shadow_floor`, `studio_ibl_texture`/`install_studio_ibl`, `load_glb_bytes`/`load_obj_bytes`/`load_stl_bytes`, `chisel_to_glb`/`chisel_to_scene`, `dispose_object3d`/`dispose_scene`. |
+| `packages/film_3d` *(optional)* | Pure-Pion 3D studio layer over `AFK-surf/pion-packages` (`threep-v0.1.0`, `chisel-v0.1.0`) and `AFK-surf/pion-native` (`threep_gpu-v0.1.1`): `Studio3D`, `mount_3d_viewport`, `Studio3D::as_slot`, `StudioPost`, `CameraPose3D`/`CameraRig3D`, `seek_clip_at`, `project_to_2d`, `StudioLights`/`add_studio_lights`/`add_shadow_floor`, `studio_ibl_texture`/`install_studio_ibl`, `load_glb_bytes`/`load_obj_bytes`/`load_stl_bytes`, `chisel_to_glb`/`chisel_to_scene`, `dispose_object3d`/`dispose_scene`. |
 
 The 7 core/2D packages (`film_core`, `film_audio`, `film_encode`, `film_host`, `film_stage`, `film_verify`, `invar_film_cli`) have zero `threep`, `chisel`, or `film_3d` dependencies or linked symbols; `invar-film init --template product_3d` emits a pure-text scaffold only.
+
+## Templates (`invar-film init <dir> --template <name>`)
+
+Static mirrors live under `templates/<name>/` and match the CLI's embedded scaffolds byte-for-byte. All five `FilmSpec` templates share `film_verify::run_single_film_cli` (`verify`, `inspect`, `state-diff`, `scout`, `sheet`, `proof`, `qa`, `diff`, `params`, `render`) and honor `--transparent`:
+
+| Template | Mode | Built With |
+| --- | --- | --- |
+| `motion` | `FilmSpec` | `film_stage` + `BeatGrid`/`window`/`stagger`/spring kinetic title & beat cards |
+| `diagram` | `FilmSpec` | `film_stage` nodes, `connector_view` animated arrows, and `callout_badge_view` |
+| `concept` | `FilmSpec` | `film_stage` `spotlight_mask_view`, `loupe_lens_view`, `code_card_view`, and `tex_view` |
+| `promo` | `FilmSpec` | `film_stage` macOS/iPhone device frames, cursor/touch ripples, keystroke HUD, and `CameraRig` dolly |
+| `product_3d` | `FilmSpec` | `film_3d` Chisel-Pipe CAD + ThreeP AgX/IBL/Bloom + Frosted Glass `project_to_2d` callout |
+| `ui-demo` | `AppSpec` | `film_host::run_app_cli` scripted interactive UI capture (`--script`, `--stills --at`, verify via `invar-film qa`/`sheet`/`diff`) |
 
 ## 3D Studio Semantics (`packages/film_3d`)
 
@@ -98,23 +112,26 @@ pionc build --release -o out/hardware_showcase_3d examples/hardware_showcase_3d
 ### Studio Verification, Diff, Lab, QA, Proof, Catalog & Project CLI
 
 ```sh
-# Zero-GPU CPU preflight & layout inspection
-./out/invar-film verify relay_pulse --json
-./out/invar-film inspect relay_pulse --frame f90 --json
+# Zero-GPU CPU preflight (aligned with GPU canonical hold time) & layout inspection
+./out/invar-film verify relay_pulse --all-frames --json
+./out/invar-film verify relay_pulse --all-frames --max-frame-step-px 120 --bleed 0 --json
+./out/invar-film inspect relay_pulse --frame f359 --json
 ./out/invar-film state-diff relay_pulse --from f0 --to f90 --json
 
-# Fast 0.5x beat scout, frame extraction, and contact sheet with audio peak strip
+# Fast 0.5x smart beat scout (cues, cuts, peak motion, tightest clearance), frame extraction & sheet
 ./out/invar-film scout relay_pulse --out-dir out/scout --json
 ./out/invar-film frames out/relay_pulse.mp4 --at f0,f90,f180 --out-dir out/frames
 ./out/invar-film sheet out/relay_pulse.mp4 --cols 3 --audio-wav out/mix.wav --out out/sheet.png
 
-# Pixel/video diff, A/B side-by-side lab MP4, and automated WCAG 2.3.1 / audio QA
+# Pixel/video diff, A/B side-by-side lab MP4, and automated WCAG 2.3.1 / embedded audio QA
 ./out/invar-film diff before.png after.png --heatmap out/heat.png --json
 ./out/invar-film diff before.mp4 after.mp4 --video --json
 ./out/invar-film lab before.mp4 after.mp4 --out out/ab_lab.mp4
-./out/invar-film qa out/relay_pulse.mp4 --audio-wav out/mix.wav --json
+# relay_pulse masters at -18.90 LUFS after its -1.5 dBTP true-peak ceiling (targets of -16 LUFS fail -16 +-1.5)
+./out/invar-film qa out/relay_pulse.mp4 --require-audio --target-lufs -18.9 --lufs-tol 1.5 --json
+./out/invar-film qa out/relay_pulse.mp4 --audio-wav out/mix.wav --require-audio --expect-white-255 --json
 
-# Determinism proof receipt, machine-readable catalog, and multi-clip JSON NLE
+# Determinism proof receipt, machine-readable catalog (templates, examples, primitives, easings, palettes), and NLE
 ./out/invar-film proof relay_pulse --out out/proof.json
 ./out/invar-film catalog qa --json
 ./out/invar-film project timeline.json --out out/final.mp4

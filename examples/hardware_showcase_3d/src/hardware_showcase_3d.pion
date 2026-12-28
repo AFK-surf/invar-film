@@ -2,7 +2,7 @@
 // - Sculpted in memory with Chisel-Pipe DSL -> glTF 2.0 `.glb` -> `threep`
 // - Studio softbox IBL + AgX tone mapping + 4x MSAA + PCF soft shadows + Bloom
 // - Stateless absolute-clock `t_ns` orbit + staggered exploded-view choreography
-// - Sub-pixel `project_to_2d` anchors driving Liquid Glass callout cards & leader lines
+// - Sub-pixel `project_to_2d` anchors driving Frosted Glass callout cards & leader lines
 // - Beat-synchronized `film_audio` soundtrack mastered to -16 LUFS / -1.5 dBTP
 
 import "film_3d"
@@ -526,7 +526,7 @@ pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamVal
     let _ = tick.over_xy(40.0, 91.5).size(72.0, 2.0).bg(accent)
   })
 
-  // Dynamic 3D -> 2D Liquid Glass callout cards & leader lines during exploded view.
+  // Dynamic 3D -> 2D Frosted Glass callout cards & leader lines during exploded view.
   if rig.callout_alpha > 0.01 {
     let card_w = 248.0
     let card_h = 84.0

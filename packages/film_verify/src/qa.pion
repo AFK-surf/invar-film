@@ -31,6 +31,8 @@ pub struct QaReport {
   pub av_end_offset_ms : Double
   pub min_luma : Double
   pub max_luma : Double
+  pub min_black_u8 : Int
+  pub max_white_u8 : Int
   pub max_flashes_per_sec : Int
   pub solid_frames : Array[Int]
   pub spike_frames : Array[Int]
@@ -40,6 +42,11 @@ pub struct QaReport {
   pub click_count : Int
   pub head_peak_dbfs : Double
   pub tail_peak_dbfs : Double
+  pub sidecar_offset_ms : Double
+  pub sidecar_corr : Double
+  pub local_max_offset_ms : Double
+  pub local_skew_start_ms : Double
+  pub local_skew_end_ms : Double
   pub loop_seam_video_mad : Double
   pub loop_seam_audio_delta : Double
   pub checks : Array[QaCheck]
@@ -76,6 +83,8 @@ pub fn QaReport::to_json(self : QaReport) -> String {
   "\"av_end_offset_ms\":" + fmt_fixed(self.av_end_offset_ms, 2) + "," +
   "\"min_luma\":" + fmt_fixed(self.min_luma, 4) + "," +
   "\"max_luma\":" + fmt_fixed(self.max_luma, 4) + "," +
+  "\"min_black_u8\":" + self.min_black_u8.to_string() + "," +
+  "\"max_white_u8\":" + self.max_white_u8.to_string() + "," +
   "\"max_flashes_per_sec\":" + self.max_flashes_per_sec.to_string() + "," +
   "\"solid_frames\":" + json_int_array(self.solid_frames) + "," +
   "\"spike_frames\":" + json_int_array(self.spike_frames) + "," +
@@ -85,6 +94,11 @@ pub fn QaReport::to_json(self : QaReport) -> String {
   "\"click_count\":" + self.click_count.to_string() + "," +
   "\"head_peak_dbfs\":" + fmt_fixed(self.head_peak_dbfs, 2) + "," +
   "\"tail_peak_dbfs\":" + fmt_fixed(self.tail_peak_dbfs, 2) + "," +
+  "\"sidecar_offset_ms\":" + fmt_fixed(self.sidecar_offset_ms, 2) + "," +
+  "\"sidecar_corr\":" + fmt_fixed(self.sidecar_corr, 3) + "," +
+  "\"local_max_offset_ms\":" + fmt_fixed(self.local_max_offset_ms, 2) + "," +
+  "\"local_skew_start_ms\":" + fmt_fixed(self.local_skew_start_ms, 1) + "," +
+  "\"local_skew_end_ms\":" + fmt_fixed(self.local_skew_end_ms, 1) + "," +
   "\"loop_seam_video_mad\":" + fmt_fixed(self.loop_seam_video_mad, 3) + "," +
   "\"loop_seam_audio_delta\":" + fmt_fixed(self.loop_seam_audio_delta, 4) + "," +
   "\"checks\":" + csb.to_string() +
@@ -594,13 +608,578 @@ pub fn FlickerTracker::push_frame(
   }
 }
 
+/// Continuous 1ms-stride, 5ms-sliding RMS onset envelope built on 64-bit rational 1ms
+/// sample boundaries (zero drift across 48k/44.1k/32k and zero sub-bin aliasing).
+fn onset_envelope_1ms(buf : film_audio::AudioBuffer) -> Array[Double] {
+  let n = buf.frames()
+  let sr = if buf.sample_rate > 0 { buf.sample_rate } else { 48000 }
+  let sr64 = sr.to_int64()
+  let n64 = n.to_int64()
+  let ms_total = ((n64 * 1000L) / sr64).to_int()
+  let bins = ms_total - 4
+  if bins <= 5 {
+    return []
+  }
+  let blk_sq = FixedArray::make(ms_total, 0.0)
+  let blk_cnt = FixedArray::make(ms_total, 0)
+  for m in 0..<ms_total {
+    let i0 = ((m.to_int64() * sr64) / 1000L).to_int()
+    let raw_i1 = (((m + 1).to_int64() * sr64) / 1000L).to_int()
+    let i1 = if raw_i1 > n { n } else { raw_i1 }
+    let cnt = i1 - i0
+    blk_cnt[m] = if cnt > 0 { cnt } else { 0 }
+    if cnt > 0 {
+      let mut sum_sq = 0.0
+      for i in i0..<i1 {
+        let s = 0.5 * (buf.left[i] + buf.right[i])
+        sum_sq = sum_sq + s * s
+      }
+      blk_sq[m] = sum_sq
+    }
+  }
+  let rms = FixedArray::make(bins, 0.0)
+  for b in 0..<bins {
+    let mut sq_sum = 0.0
+    let mut c_sum = 0
+    for k in 0..<5 {
+      sq_sum = sq_sum + blk_sq[b + k]
+      c_sum = c_sum + blk_cnt[b + k]
+    }
+    if c_sum > 0 {
+      rms[b] = (sq_sum / c_sum.to_double()).sqrt()
+    }
+  }
+  let out : Array[Double] = []
+  for b in 0..<bins {
+    if b < 5 {
+      out.push(0.0)
+    } else {
+      let d = rms[b] - rms[b - 5]
+      out.push(if d > 0.0 { d } else { 0.0 })
+    }
+  }
+  out
+}
+
+/// Choose the smallest-|lag| local maximum (within +-5ms) whose score is within 0.03 of `best`,
+/// preserving physical offsets (+30/+82/+150ms) while suppressing periodic beat aliases.
+fn pick_physical_lag(scores : FixedArray[Double], max_lag : Int, best : Double) -> (Int, Double) {
+  let len = scores.length()
+  let mut picked = false
+  let mut best_lag = 0
+  let mut best_score = 0.0
+  let thr = best - 0.03
+  for idx in 0..<len {
+    let c = scores[idx]
+    if c < 0.0 || c < thr { continue }
+    let lag = idx - max_lag
+    let lo = if idx - 5 < 0 { 0 } else { idx - 5 }
+    let hi = if idx + 5 >= len { len - 1 } else { idx + 5 }
+    let mut is_local_max = true
+    for j in lo..=hi {
+      if j == idx { continue }
+      let nc = scores[j]
+      if nc < 0.0 { continue }
+      let nlag = j - max_lag
+      if nc > c + 1.0e-12 || ((nc - c).abs() <= 1.0e-12 && nlag.abs() < lag.abs()) {
+        is_local_max = false
+        break
+      }
+    }
+    if is_local_max {
+      if !picked ||
+        lag.abs() < best_lag.abs() ||
+        (lag.abs() == best_lag.abs() && c > best_score + 1.0e-6) {
+        picked = true
+        best_lag = lag
+        best_score = c
+      }
+    }
+  }
+  if picked {
+    return (best_lag, best_score)
+  }
+  let mut fb_picked = false
+  let mut fb_lag = 0
+  let mut fb_score = 0.0
+  for idx in 0..<len {
+    let c = scores[idx]
+    if c < 0.0 || c < best - 1.0e-6 { continue }
+    let lag = idx - max_lag
+    if !fb_picked ||
+      lag.abs() < fb_lag.abs() ||
+      (lag.abs() == fb_lag.abs() && c > fb_score + 1.0e-6) {
+      fb_picked = true
+      fb_lag = lag
+      fb_score = c
+    }
+  }
+  (fb_lag, fb_score)
+}
+
+struct OnsetSkewStats {
+  has_events : Bool
+  global_lag_ms : Double
+  global_best_corr : Double
+  global_zero_corr : Double
+  global_in_tol_corr : Double
+  local_skew : Bool
+  local_max_offset_ms : Double
+  local_skew_start_ms : Double
+  local_skew_end_ms : Double
+  local_best_corr : Double
+  local_zero_corr : Double
+}
+
+/// Measure both global and local onset envelope offsets (ms) between embedded audio and a
+/// sidecar WAV on a continuous 1ms-stride, 5ms-sliding RMS onset grid. Global offset uses
+/// energy-weighted Dice similarity (`+-25ms` tolerance); local offset runs a `+-500ms` banded
+/// monotonic 1-to-1 DP over 5ms RMS blocks with Dice-weighted energy scoring, clusters contiguous
+/// active pairs, and refines each cluster at 1ms precision via continuous Dice.
+/// Positive lag means sidecar events occur later than embedded audio events.
+fn measure_onset_offset_ms(emb : film_audio::AudioBuffer, wav : film_audio::AudioBuffer) -> OnsetSkewStats {
+  let oe = onset_envelope_1ms(emb)
+  let ow = onset_envelope_1ms(wav)
+  let n = if oe.length() < ow.length() { oe.length() } else { ow.length() }
+  if n < 20 {
+    return OnsetSkewStats::{
+      has_events: false,
+      global_lag_ms: 0.0,
+      global_best_corr: 1.0,
+      global_zero_corr: 1.0,
+      global_in_tol_corr: 1.0,
+      local_skew: false,
+      local_max_offset_ms: 0.0,
+      local_skew_start_ms: 0.0,
+      local_skew_end_ms: 0.0,
+      local_best_corr: 1.0,
+      local_zero_corr: 1.0,
+    }
+  }
+  let mut max_e = 0.0
+  let mut max_w = 0.0
+  let mut sq_e = 0.0
+  let mut sq_w = 0.0
+  for i in 0..<n {
+    if oe[i] > max_e { max_e = oe[i] }
+    if ow[i] > max_w { max_w = ow[i] }
+    sq_e = sq_e + oe[i] * oe[i]
+    sq_w = sq_w + ow[i] * ow[i]
+  }
+  if max_e <= 0.02 || max_w <= 0.02 || sq_e <= 5.0e-6 || sq_w <= 5.0e-6 {
+    return OnsetSkewStats::{
+      has_events: false,
+      global_lag_ms: 0.0,
+      global_best_corr: 1.0,
+      global_zero_corr: 1.0,
+      global_in_tol_corr: 1.0,
+      local_skew: false,
+      local_max_offset_ms: 0.0,
+      local_skew_start_ms: 0.0,
+      local_skew_end_ms: 0.0,
+      local_best_corr: 1.0,
+      local_zero_corr: 1.0,
+    }
+  }
+  let max_lag_raw = n / 3
+  let max_lag = if max_lag_raw > 500 { 500 } else { max_lag_raw } // +-500ms at 1ms stride
+  let tol_ms = 25
+  let g_len = 2 * max_lag + 1
+  let g_scores = FixedArray::make(g_len, -1.0)
+  let g_dice = fn(lag : Int) -> Double {
+    let mut num = 0.0
+    let mut de = 0.0
+    let mut dw = 0.0
+    let mut i = 0
+    while i < n {
+      let j = i + lag
+      if j >= 0 && j < n {
+        let ei = oe[i]
+        let wj = ow[j]
+        num = num + ei * wj
+        de = de + ei * ei
+        dw = dw + wj * wj
+      }
+      i = i + 2
+    }
+    let denom = de + dw
+    if denom <= 1.0e-12 { 0.0 } else { (2.0 * num) / denom }
+  }
+  let g_eval = fn(lag : Int) -> Double {
+    let idx = lag + max_lag
+    let prev = g_scores[idx]
+    if prev >= 0.0 {
+      return prev
+    }
+    let v = g_dice(lag)
+    g_scores[idx] = v
+    v
+  }
+  let zero_corr = g_eval(0)
+  let mut top_c = zero_corr
+  let mut lag = -max_lag
+  while lag <= max_lag {
+    let c = g_eval(lag)
+    if c > top_c {
+      top_c = c
+    }
+    lag = lag + 2
+  }
+  let refine_seeds : Array[Int] = [0]
+  lag = -max_lag
+  while lag <= max_lag {
+    if g_scores[lag + max_lag] >= top_c - 0.10 {
+      refine_seeds.push(lag)
+    }
+    lag = lag + 2
+  }
+  for seed in refine_seeds {
+    for d in -2..=2 {
+      let rl = seed + d
+      if rl >= -max_lag && rl <= max_lag {
+        let _ = g_eval(rl)
+      }
+    }
+  }
+  let in_tol_lim = if tol_ms < max_lag { tol_ms } else { max_lag }
+  let mut global_in_tol_corr = zero_corr
+  for tl in -in_tol_lim..=in_tol_lim {
+    let c = g_eval(tl)
+    if c > global_in_tol_corr {
+      global_in_tol_corr = c
+    }
+  }
+  let mut best_corr = zero_corr
+  for idx in 0..<g_len {
+    if g_scores[idx] > best_corr {
+      best_corr = g_scores[idx]
+    }
+  }
+  let (best_lag, _best_lag_corr) = pick_physical_lag(g_scores, max_lag, best_corr)
+
+  // Bounded-memory segmented banded monotonic 1-to-1 DP (+-500ms) over 5ms RMS blocks derived from
+  // onset_envelope_1ms, followed by time-adjacent active-pair clustering and 1ms continuous Dice
+  // refinement per event cluster (with multi-candidate + small-|lag| physical peak selection).
+  let mut local_skew = false
+  let mut best_w_tot = 0.0
+  let mut best_local_lag_abs = 0
+  let mut local_max_offset_ms = 0.0
+  let mut local_skew_start_ms = 0.0
+  let mut local_skew_end_ms = 0.0
+  let mut local_best_corr = 0.0
+  let mut local_zero_corr = 1.0
+
+  let m_blocks = n / 5
+  if m_blocks >= 2 {
+    let a = FixedArray::make(m_blocks, 0.0)
+    let b = FixedArray::make(m_blocks, 0.0)
+    let a_max = FixedArray::make(m_blocks, 0.0)
+    let b_max = FixedArray::make(m_blocks, 0.0)
+    for u in 0..<m_blocks {
+      let base = u * 5
+      let mut sq_a = 0.0
+      let mut mx_a = 0.0
+      let mut sq_b = 0.0
+      let mut mx_b = 0.0
+      for k in 0..<5 {
+        let ev = oe[base + k]
+        let wv = ow[base + k]
+        sq_a = sq_a + ev * ev
+        sq_b = sq_b + wv * wv
+        if ev > mx_a { mx_a = ev }
+        if wv > mx_b { mx_b = wv }
+      }
+      a[u] = (sq_a / 5.0).sqrt()
+      b[u] = (sq_b / 5.0).sqrt()
+      a_max[u] = mx_a
+      b_max[u] = mx_b
+    }
+
+    let rad = if m_blocks / 2 < 100 { m_blocks / 2 } else { 100 } // +-500ms at 5ms/block
+    let bw = 2 * rad + 1
+    let seg_len = 12000 // 60s per segment
+    let seg_overlap = 400 // 2s overlap (4x +-500ms band)
+    let seg_step = seg_len - seg_overlap // 11600 blocks (58s)
+    let max_seg_m = if m_blocks < seg_len { m_blocks } else { seg_len }
+    let neg_inf = -1.0e30
+    let mut dp_prev = FixedArray::make(bw, neg_inf)
+    let mut dp_cur = FixedArray::make(bw, neg_inf)
+    // Backtrack table reused across segments (<= ~2.4 MB for 12000 * 201):
+    // 0 = match (u-1,v-1), 1 = skip_u (u-1,v), 2 = skip_v (u,v-1).
+    let bt = Bytes::new(max_seg_m * bw)
+    let cl_scores = FixedArray::make(1001, -1.0) // lags -500..=500
+
+    let mut seg_start = 0
+    while seg_start < m_blocks {
+      let seg_end = if seg_start + seg_len < m_blocks { seg_start + seg_len } else { m_blocks }
+      let seg_m = seg_end - seg_start
+      let core_lo = if seg_start == 0 { 0 } else { seg_start + seg_overlap / 2 }
+      let core_hi = if seg_end == m_blocks { m_blocks } else { seg_end - seg_overlap / 2 }
+
+      for u in 0..<seg_m {
+        for di in 0..<bw {
+          dp_cur[di] = neg_inf
+        }
+        let gu = seg_start + u
+        let au = a[gu]
+        let au2 = au * au
+        let row = u * bw
+        for di in 0..<bw {
+          let d = di - rad
+          let v = u + d
+          if v < 0 || v >= seg_m { continue }
+
+          let mut best_val = neg_inf
+          let mut best_dir = 1
+
+          // Skip u: from (u - 1, v) -> diagonal index di + 1
+          if u == 0 {
+            best_val = 0.0
+            best_dir = 1
+          } else if di + 1 < bw {
+            let su = dp_prev[di + 1]
+            if su > best_val {
+              best_val = su
+              best_dir = 1
+            }
+          }
+
+          // Skip v: from (u, v - 1) -> diagonal index di - 1
+          if v == 0 {
+            if 0.0 > best_val {
+              best_val = 0.0
+              best_dir = 2
+            }
+          } else if di - 1 >= 0 {
+            let sv = dp_cur[di - 1]
+            if sv > best_val {
+              best_val = sv
+              best_dir = 2
+            }
+          }
+
+          // 1-to-1 match: from (u - 1, v - 1) -> diagonal index di
+          let bv = b[seg_start + v]
+          if au > 1.0e-5 && bv > 1.0e-5 {
+            let prev_m = if u == 0 || v == 0 { 0.0 } else { dp_prev[di] }
+            if prev_m > neg_inf * 0.5 {
+              let bv2 = bv * bv
+              let min_sq = if au2 < bv2 { au2 } else { bv2 }
+              let sc = ((2.0 * au * bv) / (au2 + bv2)) * min_sq - 1.0e-7 * d.abs().to_double()
+              let cand = prev_m + sc
+              if cand > best_val {
+                best_val = cand
+                best_dir = 0
+              }
+            }
+          }
+
+          dp_cur[di] = best_val
+          bt[row + di] = best_dir.to_byte()
+        }
+        let tmp = dp_prev
+        dp_prev = dp_cur
+        dp_cur = tmp
+      }
+
+      // Backtrack strictly monotonic 1-to-1 matches from best endpoint at u = seg_m - 1.
+      let end_u = seg_m - 1
+      let mut end_di = rad
+      let mut end_val = neg_inf
+      for di in 0..<bw {
+        let v = end_u + (di - rad)
+        if v < 0 || v >= seg_m { continue }
+        let val_d = dp_prev[di]
+        if val_d > end_val + 1.0e-12 ||
+          ((val_d - end_val).abs() <= 1.0e-12 && (di - rad).abs() < (end_di - rad).abs()) {
+          end_val = val_d
+          end_di = di
+        }
+      }
+
+      let rev_u : Array[Int] = []
+      let rev_v : Array[Int] = []
+      let mut cu = end_u
+      let mut cv = end_u + (end_di - rad)
+      while cu >= 0 && cv >= 0 {
+        let di = (cv - cu) + rad
+        if di < 0 || di >= bw { break }
+        let dir = bt[cu * bw + di].to_int() & 0xFF
+        if dir == 0 {
+          rev_u.push(seg_start + cu)
+          rev_v.push(seg_start + cv)
+          cu = cu - 1
+          cv = cv - 1
+        } else if dir == 1 {
+          cu = cu - 1
+        } else {
+          cv = cv - 1
+        }
+      }
+
+      // Filter active pairs (a_max > 0.02 && b_max > 0.02) in chronological order.
+      let act_u : Array[Int] = []
+      let act_v : Array[Int] = []
+      let mut ri = rev_u.length() - 1
+      while ri >= 0 {
+        let pu = rev_u[ri]
+        let pv = rev_v[ri]
+        if a_max[pu] > 0.02 && b_max[pv] > 0.02 {
+          act_u.push(pu)
+          act_v.push(pv)
+        }
+        ri = ri - 1
+      }
+
+      // Cluster active pairs with matching coarse lag within 60ms (12 blocks), or adjacent blocks
+      // (du <= 2, <= 10ms) so a single onset split by the 5ms DP still shares candidate lags.
+      let n_act = act_u.length()
+      let mut ci = 0
+      while ci < n_act {
+        let mut cj = ci
+        while cj + 1 < n_act {
+          let du = act_u[cj + 1] - act_u[cj]
+          let d_diff = ((act_v[cj + 1] - act_u[cj + 1]) - (act_v[cj] - act_u[cj])).abs()
+          if (du <= 12 && d_diff <= 4) || du <= 2 {
+            cj = cj + 1
+          } else {
+            break
+          }
+        }
+
+        let center_u = (act_u[ci] + act_u[cj]) / 2
+        if center_u < core_lo || center_u >= core_hi {
+          ci = cj + 1
+          continue
+        }
+
+        let raw_lo = act_u[ci] * 5 - 10
+        let raw_hi = (act_u[cj] + 1) * 5 + 10
+        let u_lo = if raw_lo < 0 { 0 } else { raw_lo }
+        let u_hi = if raw_hi > n { n } else { raw_hi }
+
+        let mut w_tot = 0.0
+        let cand_lags : Array[Int] = []
+        for p in ci..=cj {
+          let au_p = a[act_u[p]]
+          w_tot = w_tot + au_p * au_p
+          let dl = (act_v[p] - act_u[p]) * 5
+          let mut seen = false
+          for prev_l in cand_lags {
+            if prev_l == dl {
+              seen = true
+              break
+            }
+          }
+          if !seen {
+            cand_lags.push(dl)
+          }
+        }
+
+        let cl_dice = fn(clag : Int) -> Double {
+          let mut num = 0.0
+          let mut de = 0.0
+          let mut dw = 0.0
+          for i in u_lo..<u_hi {
+            let ei = oe[i]
+            de = de + ei * ei
+            let j = i + clag
+            if j >= 0 && j < n {
+              let wj = ow[j]
+              num = num + ei * wj
+              dw = dw + wj * wj
+            }
+          }
+          let denom = de + dw
+          if denom <= 1.0e-12 { 0.0 } else { (2.0 * num) / denom }
+        }
+
+        for k in 0..<1001 {
+          cl_scores[k] = -1.0
+        }
+        let cl_eval = fn(clag : Int) -> Double {
+          let idx = clag + 500
+          let prev = cl_scores[idx]
+          if prev >= 0.0 {
+            return prev
+          }
+          let v = cl_dice(clag)
+          cl_scores[idx] = v
+          v
+        }
+
+        let mut raw_best_s = -1.0
+        for clag in cand_lags {
+          let r_lo = if clag - 15 < -500 { -500 } else { clag - 15 }
+          let r_hi = if clag + 15 > 500 { 500 } else { clag + 15 }
+          for rl in r_lo..=r_hi {
+            let s = cl_eval(rl)
+            if s > raw_best_s {
+              raw_best_s = s
+            }
+          }
+        }
+
+        let (best_l, best_s) = pick_physical_lag(cl_scores, 500, raw_best_s)
+        if best_l.abs() > tol_ms && best_s >= 0.70 {
+          let mut in_tol_s = 0.0
+          for tl in -tol_ms..=tol_ms {
+            let ts = cl_eval(tl)
+            if ts > in_tol_s { in_tol_s = ts }
+          }
+          if best_s - in_tol_s >= 0.04 {
+            if !local_skew ||
+              w_tot > best_w_tot + 1.0e-12 ||
+              ((w_tot - best_w_tot).abs() <= 1.0e-12 && best_l.abs() < best_local_lag_abs) {
+              local_skew = true
+              best_w_tot = w_tot
+              best_local_lag_abs = best_l.abs()
+              local_max_offset_ms = best_l.to_double()
+              local_skew_start_ms = u_lo.to_double()
+              local_skew_end_ms = u_hi.to_double()
+              local_best_corr = best_s
+              local_zero_corr = cl_eval(0)
+            }
+          }
+        }
+
+        ci = cj + 1
+      }
+
+      if seg_end == m_blocks { break }
+      seg_start = seg_start + seg_step
+    }
+  }
+
+  OnsetSkewStats::{
+    has_events: true,
+    global_lag_ms: best_lag.to_double(),
+    global_best_corr: best_corr,
+    global_zero_corr: zero_corr,
+    global_in_tol_corr,
+    local_skew,
+    local_max_offset_ms,
+    local_skew_start_ms,
+    local_skew_end_ms,
+    local_best_corr,
+    local_zero_corr,
+  }
+}
+
 /// Run full automated video and audio QA checks on `video_path`.
-/// Uses `audio_wav` if provided, otherwise inspects the embedded audio stream when present.
+/// When an embedded audio stream exists, it is ALWAYS decoded and verified directly; passing
+/// `audio_wav` additionally performs a sidecar comparison (duration, LUFS, true peak, and
+/// mid-clip onset envelope offset) instead of bypassing embedded-audio verification.
 pub fn run_video_qa(
   w : World,
   video_path : String,
   audio_wav : String = "",
   check_loop : Bool = false,
+  require_audio : Bool = false,
+  has_target_lufs : Bool = false,
+  target_lufs : Double = -16.0,
+  lufs_tol : Double = 1.5,
+  expect_white_255 : Bool = false,
 ) -> Result[QaReport, String] {
   let info = match ffmpeg::probe(video_path) {
     Ok(mi) => mi
@@ -632,6 +1211,8 @@ pub fn run_video_qa(
   let spike_frames : Array[Int] = []
   let mut min_luma = 1.0
   let mut max_luma = 0.0
+  let mut min_black_u8 = 255
+  let mut max_white_u8 = 0
   let mut frame_count = 0
   let mut analysis_w = vs.width
   let mut analysis_h = vs.height
@@ -683,21 +1264,28 @@ pub fn run_video_qa(
           v_has_last_dur = true
         }
 
-        // Compute luma range and RGB max-channel variance (avoids flagging isoluminant color art).
+        // Compute luma range, black/white u8 bounds, and RGB max-channel variance.
         let mut r_sum = 0.0; let mut r_sq = 0.0
         let mut g_sum = 0.0; let mut g_sq = 0.0
         let mut b_sum = 0.0; let mut b_sq = 0.0
         for p in 0..<px {
           let off = p * 4
-          let rn = (vf.rgba[off].to_int() & 0xFF).to_double() / 255.0
-          let gn = (vf.rgba[off + 1].to_int() & 0xFF).to_double() / 255.0
-          let bn = (vf.rgba[off + 2].to_int() & 0xFF).to_double() / 255.0
+          let r_u8 = vf.rgba[off].to_int() & 0xFF
+          let g_u8 = vf.rgba[off + 1].to_int() & 0xFF
+          let b_u8 = vf.rgba[off + 2].to_int() & 0xFF
+          let blk = if r_u8 >= g_u8 && r_u8 >= b_u8 { r_u8 } else if g_u8 >= b_u8 { g_u8 } else { b_u8 }
+          let wht = if r_u8 <= g_u8 && r_u8 <= b_u8 { r_u8 } else if g_u8 <= b_u8 { g_u8 } else { b_u8 }
+          if blk < min_black_u8 { min_black_u8 = blk }
+          if wht > max_white_u8 { max_white_u8 = wht }
+          let rn = r_u8.to_double() / 255.0
+          let gn = g_u8.to_double() / 255.0
+          let bn = b_u8.to_double() / 255.0
           r_sum = r_sum + rn; r_sq = r_sq + rn * rn
           g_sum = g_sum + gn; g_sq = g_sq + gn * gn
           b_sum = b_sum + bn; b_sq = b_sq + bn * bn
-          let rl = lut[vf.rgba[off].to_int() & 0xFF]
-          let gl = lut[vf.rgba[off + 1].to_int() & 0xFF]
-          let bl = lut[vf.rgba[off + 2].to_int() & 0xFF]
+          let rl = lut[r_u8]
+          let gl = lut[g_u8]
+          let bl = lut[b_u8]
           let l = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
           if l < min_luma { min_luma = l }
           if l > max_luma { max_luma = l }
@@ -818,10 +1406,22 @@ pub fn run_video_qa(
       "spike_frames=" + json_int_array(spike_frames)
     },
   )
+  let luma_span = max_luma - min_luma
+  let luma_basic_ok = film_core::is_finite(min_luma) &&
+    film_core::is_finite(max_luma) &&
+    min_luma >= 0.0 &&
+    max_luma <= 1.0 &&
+    min_luma <= max_luma &&
+    luma_span > 1.0e-4
+  let white_ok = !expect_white_255 || max_white_u8 >= 250
   add_check(
     "luma_range",
-    true,
-    "min=" + fmt_fixed(min_luma, 4) + " max=" + fmt_fixed(max_luma, 4),
+    luma_basic_ok && white_ok,
+    "min=" + fmt_fixed(min_luma, 4) +
+    " max=" + fmt_fixed(max_luma, 4) +
+    " min_black_u8=" + min_black_u8.to_string() +
+    " max_white_u8=" + max_white_u8.to_string() +
+    (if expect_white_255 { " (expect_white_255 >= 250)" } else { "" }),
   )
 
   let mut loop_video_mad = 0.0
@@ -835,9 +1435,17 @@ pub fn run_video_qa(
     )
   }
 
-  // Audio QA (external WAV or embedded track).
-  let mut audio_source = "none"
-  let mut abuf_opt : Option[EmbeddedAudioInfo] = None
+  // Audio QA: always verify embedded audio stream when present; `--audio-wav` runs as a
+  // sidecar comparison when embedded audio exists (or as primary only when no embedded track exists).
+  let has_emb = has_audio_stream(info)
+  if require_audio && !has_emb {
+    add_check(
+      "audio_present",
+      false,
+      "required embedded audio stream is missing in '" + video_path + "'",
+    )
+  }
+  let mut wav_sidecar_opt : Option[EmbeddedAudioInfo] = None
   if !audio_wav.is_empty() {
     let bytes = match fs::read_file(w, audio_wav) {
       Ok(b) => b
@@ -846,8 +1454,7 @@ pub fn run_video_qa(
     let ch = read_wav_channel_count(bytes)?
     let buf = film_audio::AudioBuffer::from_wav_bytes(bytes)?
     let dur_us = (buf.duration_ns() + 500L) / 1000L
-    audio_source = "wav"
-    abuf_opt = Some(EmbeddedAudioInfo::{
+    wav_sidecar_opt = Some(EmbeddedAudioInfo::{
       buf,
       is_mono: ch == 1,
       start_pts_us: 0L,
@@ -855,10 +1462,27 @@ pub fn run_video_qa(
       has_pts: false,
       gap_detected: false,
     })
-  } else if has_audio_stream(info) {
+  }
+  let mut audio_source = "none"
+  let mut abuf_opt : Option[EmbeddedAudioInfo] = None
+  if has_emb {
     let ea = decode_embedded_audio(video_path)?
-    audio_source = "embedded"
+    if ea.buf.frames() == 0 {
+      add_check("audio_present", false, "embedded audio stream decoded 0 samples")
+    }
+    audio_source = match wav_sidecar_opt {
+      Some(_) => "embedded+wav"
+      None => "embedded"
+    }
     abuf_opt = Some(ea)
+  } else {
+    match wav_sidecar_opt {
+      Some(wv) => {
+        audio_source = "wav"
+        abuf_opt = Some(wv)
+      }
+      None => ()
+    }
   }
 
   let mut audio_ms = 0.0
@@ -870,6 +1494,11 @@ pub fn run_video_qa(
   let mut clicks = 0
   let mut head_dbfs = -120.0
   let mut tail_dbfs = -120.0
+  let mut sidecar_offset_ms = 0.0
+  let mut sidecar_corr = 1.0
+  let mut local_max_offset_ms = 0.0
+  let mut local_skew_start_ms = 0.0
+  let mut local_skew_end_ms = 0.0
 
   match abuf_opt {
     Some(ea) => {
@@ -917,6 +1546,16 @@ pub fn run_video_qa(
         "true_peak_dbtp=" + fmt_fixed(tp_dbtp, 2) + " (limit <= -1.0 dBTP, lufs=" + fmt_fixed(lufs, 2) +
         (if ea.is_mono { ", mono" } else { ", stereo" }) + ")",
       )
+      if has_target_lufs {
+        let tol = if film_core::is_finite(lufs_tol) && lufs_tol >= 0.0 { lufs_tol } else { 1.5 }
+        let lufs_ok = film_core::is_finite(target_lufs) && lufs > -100.0 && (lufs - target_lufs).abs() <= tol
+        add_check(
+          "audio_loudness",
+          lufs_ok,
+          "lufs=" + fmt_fixed(lufs, 2) + " target=" + fmt_fixed(target_lufs, 2) +
+          " tol=+-" + fmt_fixed(tol, 2) + " LU",
+        )
+      }
       add_check(
         "audio_clicks",
         clicks == 0,
@@ -951,8 +1590,61 @@ pub fn run_video_qa(
         (if v_cfr_drift { " video_cfr_drift=true" } else { "" }) +
         " (limit +-50ms)",
       )
+      if has_emb {
+        match wav_sidecar_opt {
+          Some(wv) => {
+            let wav_ms = film_core::ms_of_ns(wv.buf.duration_ns())
+            let wav_lufs = measure_lufs_mono_aware(wv.buf, wv.is_mono)?
+            let wav_tp = film_audio::try_true_peak_dbtp(wv.buf)?
+            let dur_diff = wav_ms - audio_ms
+            let lufs_diff = wav_lufs - lufs
+            let tp_diff = wav_tp - tp_dbtp
+            let skew = measure_onset_offset_ms(buf, wv.buf)
+            sidecar_offset_ms = skew.global_lag_ms
+            sidecar_corr = skew.global_best_corr
+            local_max_offset_ms = skew.local_max_offset_ms
+            local_skew_start_ms = skew.local_skew_start_ms
+            local_skew_end_ms = skew.local_skew_end_ms
+            let global_skew = skew.has_events &&
+              skew.global_lag_ms.abs() > 25.0 &&
+              skew.global_best_corr > 0.35 &&
+              skew.global_best_corr > skew.global_in_tol_corr + 0.15
+            let mid_clip_skew = global_skew || skew.local_skew
+            let sidecar_ok = dur_diff.abs() <= 50.0 &&
+              (wav_lufs <= -100.0 && lufs <= -100.0 || lufs_diff.abs() <= 1.5) &&
+              (wav_tp <= -100.0 && tp_dbtp <= -100.0 || tp_diff.abs() <= 2.0) &&
+              !mid_clip_skew
+            add_check(
+              "audio_sidecar_match",
+              sidecar_ok,
+              "dur_diff_ms=" + fmt_fixed(dur_diff, 2) +
+              " lufs_diff=" + fmt_fixed(lufs_diff, 2) +
+              " tp_diff=" + fmt_fixed(tp_diff, 2) +
+              " mid_clip_offset_ms=" + fmt_fixed(skew.global_lag_ms, 1) +
+              " corr=" + fmt_fixed(skew.global_best_corr, 3) +
+              " zero_corr=" + fmt_fixed(skew.global_zero_corr, 3) +
+              " local_max_offset_ms=" + fmt_fixed(skew.local_max_offset_ms, 1) +
+              (if skew.local_skew {
+                " local_skew_window=[" + fmt_fixed(skew.local_skew_start_ms, 0) + "," +
+                fmt_fixed(skew.local_skew_end_ms, 0) + "]ms" +
+                " local_corr=" + fmt_fixed(skew.local_best_corr, 3) +
+                " local_zero_corr=" + fmt_fixed(skew.local_zero_corr, 3)
+              } else { "" }),
+            )
+          }
+          None => ()
+        }
+      }
     }
-    None => ()
+    None => {
+      if has_target_lufs {
+        add_check(
+          "audio_loudness",
+          false,
+          "target_lufs=" + fmt_fixed(target_lufs, 2) + " requested but no audio stream is present",
+        )
+      }
+    }
   }
   if !v_timeline_ok && abuf_opt.is_none() {
     add_check(
@@ -982,6 +1674,8 @@ pub fn run_video_qa(
     av_end_offset_ms,
     min_luma,
     max_luma,
+    min_black_u8,
+    max_white_u8,
     max_flashes_per_sec: max_flashes,
     solid_frames,
     spike_frames,
@@ -991,6 +1685,11 @@ pub fn run_video_qa(
     click_count: clicks,
     head_peak_dbfs: head_dbfs,
     tail_peak_dbfs: tail_dbfs,
+    sidecar_offset_ms,
+    sidecar_corr,
+    local_max_offset_ms,
+    local_skew_start_ms,
+    local_skew_end_ms,
     loop_seam_video_mad: loop_video_mad,
     loop_seam_audio_delta: loop_audio_delta,
     checks,

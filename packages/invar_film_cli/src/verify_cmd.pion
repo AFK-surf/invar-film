@@ -1,35 +1,10 @@
 // Studio CLI subcommands backed by `film_verify`:
 // verify, inspect, state-diff, scout, frames, sheet, diff, lab, qa, proof, catalog, project.
 
-import "film_core"
-import "film_host"
 import "film_verify"
-import "fs"
 
 fn parse_single_frame(raw : String) -> Result[Int, String] {
-  let frames = film_host::parse_frame_list(raw)?
-  if frames.length() != 1 {
-    return Err("expected a single frame index like f0, got '" + raw + "'")
-  }
-  Ok(frames[0])
-}
-
-fn load_example_params(
-  w : World,
-  spec : film_host::FilmSpec,
-  kv_overrides : Array[(String, String)],
-  params_json_path : String,
-  params_json_set : Bool,
-) -> Result[film_core::ParamValues, String] {
-  let json_text = if !params_json_set {
-    ""
-  } else {
-    match fs::read_to_string(w, params_json_path) {
-      Ok(txt) => txt
-      Err(_) => return Err("failed to read --params-json " + params_json_path)
-    }
-  }
-  film_core::resolve_params(spec.param_specs, kv_overrides, json_text, json_provided=params_json_set)
+  film_verify::parse_single_frame_selector(raw)
 }
 
 fn cmd_verify(w : World, args : Array[String]) -> Int {
@@ -41,49 +16,7 @@ fn cmd_verify(w : World, args : Array[String]) -> Int {
     Ok(s) => s
     Err(e) => { println_out(w, "error: " + e); return 1 }
   }
-  let kv : Array[(String, String)] = []
-  let mut pjson = ""
-  let mut pjson_set = false
-  let mut frames_raw = ""
-  let mut as_json = false
-  let mut i = 3
-  while i < args.length() {
-    let a = args[i]
-    if a == "--set" && i + 1 < args.length() {
-      match film_core::parse_kv_override(args[i + 1]) {
-        Ok(p) => kv.push(p)
-        Err(e) => { println_out(w, "error: " + e); return 1 }
-      }
-      i = i + 2
-    } else if a == "--params-json" && i + 1 < args.length() {
-      pjson = args[i + 1]; pjson_set = true; i = i + 2
-    } else if a == "--frames" && i + 1 < args.length() {
-      frames_raw = args[i + 1]; i = i + 2
-    } else if a == "--json" {
-      as_json = true; i = i + 1
-    } else {
-      println_out(w, "error: unknown verify flag '" + a + "'"); return 1
-    }
-  }
-  let params = match load_example_params(w, spec, kv, pjson, pjson_set) {
-    Ok(p) => p
-    Err(e) => { println_out(w, "error: " + e); return 1 }
-  }
-  let sample_frames = if frames_raw.is_empty() {
-    []
-  } else {
-    match film_host::parse_frame_list(frames_raw) {
-      Ok(fl) => fl
-      Err(e) => { println_out(w, "error: " + e); return 1 }
-    }
-  }
-  let rep = film_verify::verify_film(spec, params, sample_frames=sample_frames)
-  if as_json {
-    println_out(w, rep.to_json())
-  } else {
-    println_out(w, rep.format_text())
-  }
-  if rep.ok { 0 } else { 1 }
+  film_verify::run_verify_args(w, spec, args, 3)
 }
 
 fn cmd_inspect(w : World, args : Array[String]) -> Int {
@@ -95,41 +28,7 @@ fn cmd_inspect(w : World, args : Array[String]) -> Int {
     Ok(s) => s
     Err(e) => { println_out(w, "error: " + e); return 1 }
   }
-  let kv : Array[(String, String)] = []
-  let mut pjson = ""
-  let mut pjson_set = false
-  let mut frame_raw = "f0"
-  let mut i = 3
-  while i < args.length() {
-    let a = args[i]
-    if a == "--set" && i + 1 < args.length() {
-      match film_core::parse_kv_override(args[i + 1]) {
-        Ok(p) => kv.push(p)
-        Err(e) => { println_out(w, "error: " + e); return 1 }
-      }
-      i = i + 2
-    } else if a == "--params-json" && i + 1 < args.length() {
-      pjson = args[i + 1]; pjson_set = true; i = i + 2
-    } else if (a == "--frame" || a == "--dump-layout") && i + 1 < args.length() {
-      frame_raw = args[i + 1]; i = i + 2
-    } else if a == "--json" {
-      i = i + 1
-    } else {
-      println_out(w, "error: unknown inspect flag '" + a + "'"); return 1
-    }
-  }
-  let frame_idx = match parse_single_frame(frame_raw) {
-    Ok(f) => f
-    Err(e) => { println_out(w, "error: " + e); return 1 }
-  }
-  let params = match load_example_params(w, spec, kv, pjson, pjson_set) {
-    Ok(p) => p
-    Err(e) => { println_out(w, "error: " + e); return 1 }
-  }
-  match film_verify::inspect_layout(spec, params, frame_idx) {
-    Ok(dump) => { println_out(w, dump.to_json()); 0 }
-    Err(e) => { println_out(w, "error: " + e); 1 }
-  }
+  film_verify::run_inspect_args(w, spec, args, 3)
 }
 
 fn cmd_state_diff(w : World, args : Array[String]) -> Int {
@@ -141,45 +40,7 @@ fn cmd_state_diff(w : World, args : Array[String]) -> Int {
     Ok(s) => s
     Err(e) => { println_out(w, "error: " + e); return 1 }
   }
-  let kv : Array[(String, String)] = []
-  let mut pjson = ""
-  let mut pjson_set = false
-  let mut from_raw = ""
-  let mut to_raw = ""
-  let mut i = 3
-  while i < args.length() {
-    let a = args[i]
-    if a == "--set" && i + 1 < args.length() {
-      match film_core::parse_kv_override(args[i + 1]) {
-        Ok(p) => kv.push(p)
-        Err(e) => { println_out(w, "error: " + e); return 1 }
-      }
-      i = i + 2
-    } else if a == "--params-json" && i + 1 < args.length() {
-      pjson = args[i + 1]; pjson_set = true; i = i + 2
-    } else if a == "--from" && i + 1 < args.length() {
-      from_raw = args[i + 1]; i = i + 2
-    } else if a == "--to" && i + 1 < args.length() {
-      to_raw = args[i + 1]; i = i + 2
-    } else if a == "--json" {
-      i = i + 1
-    } else {
-      println_out(w, "error: unknown state-diff flag '" + a + "'"); return 1
-    }
-  }
-  if from_raw.is_empty() || to_raw.is_empty() {
-    println_out(w, "error: state-diff requires --from fA --to fB"); return 1
-  }
-  let fa = match parse_single_frame(from_raw) { Ok(f) => f, Err(e) => { println_out(w, "error: " + e); return 1 } }
-  let fb = match parse_single_frame(to_raw) { Ok(f) => f, Err(e) => { println_out(w, "error: " + e); return 1 } }
-  let params = match load_example_params(w, spec, kv, pjson, pjson_set) {
-    Ok(p) => p
-    Err(e) => { println_out(w, "error: " + e); return 1 }
-  }
-  let da = match film_verify::inspect_layout(spec, params, fa) { Ok(d) => d, Err(e) => { println_out(w, "error: " + e); return 1 } }
-  let db = match film_verify::inspect_layout(spec, params, fb) { Ok(d) => d, Err(e) => { println_out(w, "error: " + e); return 1 } }
-  println_out(w, film_verify::diff_layout(da, db).to_json())
-  0
+  film_verify::run_state_diff_args(w, spec, args, 3)
 }
 
 fn cmd_scout(w : World, args : Array[String]) -> Int {
@@ -191,46 +52,7 @@ fn cmd_scout(w : World, args : Array[String]) -> Int {
     Ok(s) => s
     Err(e) => { println_out(w, "error: " + e); return 1 }
   }
-  let kv : Array[(String, String)] = []
-  let mut pjson = ""
-  let mut pjson_set = false
-  let mut out_dir = spec.id + "_scout"
-  let mut as_json = false
-  let mut i = 3
-  while i < args.length() {
-    let a = args[i]
-    if a == "--set" && i + 1 < args.length() {
-      match film_core::parse_kv_override(args[i + 1]) {
-        Ok(p) => kv.push(p)
-        Err(e) => { println_out(w, "error: " + e); return 1 }
-      }
-      i = i + 2
-    } else if a == "--params-json" && i + 1 < args.length() {
-      pjson = args[i + 1]; pjson_set = true; i = i + 2
-    } else if (a == "--out-dir" || a == "--out") && i + 1 < args.length() {
-      out_dir = args[i + 1]; i = i + 2
-    } else if a == "--json" {
-      as_json = true; i = i + 1
-    } else {
-      println_out(w, "error: unknown scout flag '" + a + "'"); return 1
-    }
-  }
-  let params = match load_example_params(w, spec, kv, pjson, pjson_set) {
-    Ok(p) => p
-    Err(e) => { println_out(w, "error: " + e); return 1 }
-  }
-  let protected_in : Array[String] = if pjson_set { [pjson] } else { [] }
-  match film_verify::scout_film(w, spec, params, out_dir, protected_inputs=protected_in) {
-    Ok(rep) => {
-      if as_json {
-        println_out(w, rep.to_json())
-      } else {
-        println_out(w, "scout: " + rep.json_path + " (" + rep.image_paths.length().to_string() + " stills, " + rep.scout_width.to_string() + "x" + rep.scout_height.to_string() + ")")
-      }
-      0
-    }
-    Err(e) => { println_out(w, "error: " + e); 1 }
-  }
+  film_verify::run_scout_args(w, spec, args, 3)
 }
 
 fn cmd_frames(w : World, args : Array[String]) -> Int {
@@ -272,103 +94,11 @@ fn cmd_frames(w : World, args : Array[String]) -> Int {
 }
 
 fn cmd_sheet(w : World, args : Array[String]) -> Int {
-  if args.length() < 3 {
-    println_out(w, "error: sheet requires <video> --out sheet.png")
-    return 1
-  }
-  let video_path = args[2]
-  let mut cols = 3
-  let mut num_frames = 6
-  let mut audio_wav = ""
-  let mut out_png = ""
-  let mut as_json = false
-  let mut i = 3
-  while i < args.length() {
-    let a = args[i]
-    if a == "--cols" && i + 1 < args.length() {
-      match args[i + 1].to_int() { Some(n) if n > 0 => cols = n, _ => { println_out(w, "error: invalid --cols"); return 1 } }
-      i = i + 2
-    } else if a == "--frames" && i + 1 < args.length() {
-      match args[i + 1].to_int() { Some(n) if n > 0 => num_frames = n, _ => { println_out(w, "error: invalid --frames"); return 1 } }
-      i = i + 2
-    } else if a == "--audio-wav" && i + 1 < args.length() {
-      audio_wav = args[i + 1]; i = i + 2
-    } else if a == "--out" && i + 1 < args.length() {
-      out_png = args[i + 1]; i = i + 2
-    } else if a == "--json" {
-      as_json = true; i = i + 1
-    } else {
-      println_out(w, "error: unknown sheet flag '" + a + "'"); return 1
-    }
-  }
-  if out_png.is_empty() {
-    println_out(w, "error: sheet requires --out sheet.png"); return 1
-  }
-  match film_verify::build_contact_sheet(w, video_path, cols, out_png, audio_wav=audio_wav, num_frames=num_frames) {
-    Ok(rep) => {
-      if as_json {
-        println_out(w, rep.to_json())
-      } else {
-        println_out(w, "sheet: " + rep.out_png + " (" + rep.width.to_string() + "x" + rep.height.to_string() + ", frames=" + rep.sampled_frames.length().to_string() + ")")
-      }
-      0
-    }
-    Err(e) => { println_out(w, "error: " + e); 1 }
-  }
+  film_verify::run_sheet_args(w, args, 2)
 }
 
 fn cmd_diff(w : World, args : Array[String]) -> Int {
-  if args.length() < 4 {
-    println_out(w, "error: diff requires <before> <after> [--video] [--heatmap out.png] [--json]")
-    return 1
-  }
-  let before_path = args[2]
-  let after_path = args[3]
-  let mut is_video = false
-  let mut heatmap = ""
-  let mut as_json = false
-  let mut i = 4
-  while i < args.length() {
-    let a = args[i]
-    if a == "--video" {
-      is_video = true; i = i + 1
-    } else if a == "--heatmap" && i + 1 < args.length() {
-      heatmap = args[i + 1]; i = i + 2
-    } else if a == "--json" {
-      as_json = true; i = i + 1
-    } else {
-      println_out(w, "error: unknown diff flag '" + a + "'"); return 1
-    }
-  }
-  if is_video {
-    if !heatmap.is_empty() {
-      println_out(w, "error: --heatmap cannot be combined with --video")
-      return 1
-    }
-    match film_verify::diff_videos(w, before_path, after_path) {
-      Ok(rep) => {
-        if as_json {
-          println_out(w, rep.to_json())
-        } else {
-          println_out(w, "video-diff: identical=" + (if rep.frames_identical { "true" } else { "false" }) + " packets_identical=" + (if rep.packets_identical { "true" } else { "false" }) + " changed_frames=" + rep.changed_frames.to_string())
-        }
-        0
-      }
-      Err(e) => { println_out(w, "error: " + e); 1 }
-    }
-  } else {
-    match film_verify::diff_images(w, before_path, after_path, out_heatmap=heatmap) {
-      Ok(rep) => {
-        if as_json {
-          println_out(w, rep.to_json())
-        } else {
-          println_out(w, "image-diff: identical=" + (if rep.identical { "true" } else { "false" }) + " changed_pixels=" + rep.changed_pixels.to_string() + " max_delta=" + rep.max_channel_delta.to_string())
-        }
-        0
-      }
-      Err(e) => { println_out(w, "error: " + e); 1 }
-    }
-  }
+  film_verify::run_diff_args(w, args, 2)
 }
 
 fn cmd_lab(w : World, args : Array[String]) -> Int {
@@ -408,38 +138,7 @@ fn cmd_lab(w : World, args : Array[String]) -> Int {
 }
 
 fn cmd_qa(w : World, args : Array[String]) -> Int {
-  if args.length() < 3 {
-    println_out(w, "error: qa requires <video> [--audio-wav path] [--loop] [--json]")
-    return 1
-  }
-  let video_path = args[2]
-  let mut audio_wav = ""
-  let mut check_loop = false
-  let mut as_json = false
-  let mut i = 3
-  while i < args.length() {
-    let a = args[i]
-    if a == "--audio-wav" && i + 1 < args.length() {
-      audio_wav = args[i + 1]; i = i + 2
-    } else if a == "--loop" {
-      check_loop = true; i = i + 1
-    } else if a == "--json" {
-      as_json = true; i = i + 1
-    } else {
-      println_out(w, "error: unknown qa flag '" + a + "'"); return 1
-    }
-  }
-  match film_verify::run_video_qa(w, video_path, audio_wav=audio_wav, check_loop=check_loop) {
-    Ok(rep) => {
-      if as_json {
-        println_out(w, rep.to_json())
-      } else {
-        println_out(w, rep.format_text())
-      }
-      if rep.ok { 0 } else { 1 }
-    }
-    Err(e) => { println_out(w, "error: " + e); 1 }
-  }
+  film_verify::run_qa_args(w, args, 2)
 }
 
 fn cmd_proof(w : World, args : Array[String]) -> Int {
@@ -451,46 +150,7 @@ fn cmd_proof(w : World, args : Array[String]) -> Int {
     Ok(s) => s
     Err(e) => { println_out(w, "error: " + e); return 1 }
   }
-  let kv : Array[(String, String)] = []
-  let mut pjson = ""
-  let mut pjson_set = false
-  let mut out_json = spec.id + "_proof.json"
-  let mut as_json = false
-  let mut i = 3
-  while i < args.length() {
-    let a = args[i]
-    if a == "--set" && i + 1 < args.length() {
-      match film_core::parse_kv_override(args[i + 1]) {
-        Ok(p) => kv.push(p)
-        Err(e) => { println_out(w, "error: " + e); return 1 }
-      }
-      i = i + 2
-    } else if a == "--params-json" && i + 1 < args.length() {
-      pjson = args[i + 1]; pjson_set = true; i = i + 2
-    } else if a == "--out" && i + 1 < args.length() {
-      out_json = args[i + 1]; i = i + 2
-    } else if a == "--json" {
-      as_json = true; i = i + 1
-    } else {
-      println_out(w, "error: unknown proof flag '" + a + "'"); return 1
-    }
-  }
-  let params = match load_example_params(w, spec, kv, pjson, pjson_set) {
-    Ok(p) => p
-    Err(e) => { println_out(w, "error: " + e); return 1 }
-  }
-  let protected_in : Array[String] = if pjson_set { [pjson] } else { [] }
-  match film_verify::generate_proof_receipt(w, spec, params, out_json, protected_inputs=protected_in) {
-    Ok(rep) => {
-      if as_json {
-        println_out(w, rep.to_json())
-      } else {
-        println_out(w, "proof: " + rep.out_json + " deterministic=true sha256=" + rep.combined_sha256)
-      }
-      0
-    }
-    Err(e) => { println_out(w, "error: " + e); 1 }
-  }
+  film_verify::run_proof_args(w, spec, args, 3)
 }
 
 fn cmd_catalog(w : World, args : Array[String]) -> Int {

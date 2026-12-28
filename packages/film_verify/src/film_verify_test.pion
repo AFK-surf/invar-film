@@ -1374,3 +1374,645 @@ test "proof cold double-run determinism receipt (GPU-backed)" (w : World) {
   assert(generate_proof_receipt(w, flaky, params, out_json).is_err(), "non-deterministic render must fail proof")
   cleanup_dir(w, dir, [out_json])
 }
+
+test "verify canonical hold+cut time, --all-frames mid-clip fault, max_frame_step_px, bleed, and smart scout" {
+  let params = match film_core::resolve_params([], [], "") { Ok(p) => p, Err(e) => { assert(false, e); return } }
+
+  // 1. Cut window inside a hold window: live during cut, pinned to cut.end after cut, pinned to hold.start before cut.
+  let hold_cut_spec = film_host::FilmSpec::{
+    ..make_base_spec("hold_cut_align", fn(root : view::View, t_ns : Int64, _p : film_core::ParamValues) {
+      let ms = film_core::ms_of_ns(t_ns)
+      let x = 20.0 + ms * 0.1
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.over_xy(x, 60.0).size(40.0, 40.0).bg(0x38BDF8FFL)
+      })
+    }),
+    duration_ns: film_core::ns_of_sec(5.0),
+    cuts: [film_core::cut_window(film_core::ns_of_ms_i64(2500L), film_core::ns_of_ms_i64(2800L), "mid_cut")],
+    holds: [film_core::hold_window(film_core::ns_of_ms_i64(2000L), film_core::ns_of_ms_i64(4000L), "hold_wrap")],
+  }
+  let d_pre = match inspect_layout(hold_cut_spec, params, 66) { Ok(d) => d, Err(e) => { assert(false, e); return } } // 2200ms -> 2000ms
+  let d_in = match inspect_layout(hold_cut_spec, params, 78) { Ok(d) => d, Err(e) => { assert(false, e); return } } // 2600ms -> live 2600ms
+  let d_post = match inspect_layout(hold_cut_spec, params, 93) { Ok(d) => d, Err(e) => { assert(false, e); return } } // 3100ms -> 2800ms
+  assert(d_pre.time_ns == 2000000000L, "pre-cut inside hold must pin to 2000ms, got " + d_pre.time_ns.to_string())
+  assert(d_in.time_ns == 2600000000L, "inside cut within hold must stay live at 2600ms, got " + d_in.time_ns.to_string())
+  assert(d_post.time_ns == 2800000000L, "post-cut inside hold must pin to cut.end 2800ms, got " + d_post.time_ns.to_string())
+
+  // 2. Single middle non-cue/non-cut frame OOB + jump missed by default sampling, caught 100% by
+  //    all_frames=true AND by max_frame_step_px>0 (which implicitly enables all_frames when
+  //    sample_frames is empty, and evaluates f-1 for sparse explicit sample_frames).
+  let spike_spec = film_host::FilmSpec::{
+    ..make_base_spec("mid_frame_fault", fn(root : view::View, t_ns : Int64, _p : film_core::ParamValues) {
+      let f = film_core::frame_index_at(t_ns, 30, 1)
+      let x = if f == 13 { -18.0 } else { 100.0 + f.to_double() * 2.0 }
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.over_xy(x, 60.0).size(40.0, 40.0).bg(0x38BDF8FFL)
+      })
+    }),
+    duration_ns: film_core::ns_of_sec(1.0),
+  }
+  let def_rep = verify_film(spike_spec, params)
+  assert(def_rep.ok, "default sparse sampling without max_frame_step_px misses non-cue frame 13")
+  let impl_step_rep = verify_film(spike_spec, params, max_frame_step_px=40.0)
+  assert(!impl_step_rep.ok && impl_step_rep.all_frames && impl_step_rep.checked_frames.length() == 30, "max_frame_step_px>0 without --frames must implicitly enable all_frames")
+  assert(has_issue_code(impl_step_rep, "frame_step_jump") && has_issue_code(impl_step_rep, "out_of_bounds"), "implicit all_frames step check must catch f13: " + impl_step_rep.format_text())
+  let sparse_step_rep = verify_film(spike_spec, params, sample_frames=[0, 13], max_frame_step_px=40.0)
+  assert(!sparse_step_rep.ok && !sparse_step_rep.all_frames && sparse_step_rep.checked_frames.length() == 2, "sparse --frames with max_frame_step_px must check f-1 without expanding checked_frames")
+  assert(has_issue_code(sparse_step_rep, "frame_step_jump") && sparse_step_rep.max_observed_step_px > 100.0, "sparse --frames must evaluate f12->f13 step jump: " + sparse_step_rep.format_text())
+  let all_rep = verify_film(spike_spec, params, all_frames=true, max_frame_step_px=40.0)
+  assert(!all_rep.ok, "--all-frames must catch frame 13 fault")
+  assert(has_issue_code(all_rep, "out_of_bounds"), "--all-frames must report out_of_bounds at f13: " + all_rep.format_text())
+  assert(has_issue_code(all_rep, "frame_step_jump"), "--all-frames must report frame_step_jump at f13: " + all_rep.format_text())
+
+  // 3. Declarative bleed exemption passes node protruding 12px when bleed_px=16.0, fails when bleed_px=0.0.
+  let bleed_spec = make_base_spec("bleed_card", fn(root : view::View, _t_ns : Int64, _p : film_core::ParamValues) {
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.over_xy(-12.0, 60.0).size(60.0, 40.0).bg(0x38BDF8FFL)
+    })
+  })
+  assert(!verify_film(bleed_spec, params, sample_frames=[0], bleed_px=0.0).ok, "bleed_px=0 must fail -12px node")
+  assert(verify_film(bleed_spec, params, sample_frames=[0], bleed_px=16.0).ok, "bleed_px=16 must exempt -12px node")
+
+  // 4. Declared cut exempts cross-frame jump check on max_frame_step_px.
+  let cut_jump_spec = film_host::FilmSpec::{
+    ..make_base_spec("cut_jump", fn(root : view::View, t_ns : Int64, _p : film_core::ParamValues) {
+      let f = film_core::frame_index_at(t_ns, 30, 1)
+      let x = if f >= 10 { 220.0 } else { 40.0 }
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.over_xy(x, 60.0).size(40.0, 40.0).bg(0x38BDF8FFL)
+      })
+    }),
+    duration_ns: film_core::ns_of_sec(1.0),
+    cuts: [film_core::cut_window(film_core::frame_time_ns(10, 30, 1), film_core::frame_time_ns(10, 30, 1), "snap_cut")],
+  }
+  let cj_rep = verify_film(cut_jump_spec, params, all_frames=true, max_frame_step_px=40.0)
+  assert(cj_rep.ok && !has_issue_code(cj_rep, "frame_step_jump"), "declared cut must exempt jump: " + cj_rep.format_text())
+
+  // 5. Smart scout selects mid-clip peak motion frame (f9) and tightest safe-margin clearance frame (f21).
+  let scout_spec = film_host::FilmSpec::{
+    ..make_base_spec("smart_scout_test", fn(root : view::View, t_ns : Int64, _p : film_core::ParamValues) {
+      let f = film_core::frame_index_at(t_ns, 30, 1)
+      let x = if f < 9 { 100.0 } else if f == 9 { 270.0 } else if f <= 21 { 180.0 + (f - 10).to_double() * 9.0 } else { 200.0 }
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.over_xy(x, 60.0).size(40.0, 40.0).bg(0x38BDF8FFL)
+      })
+    }),
+    duration_ns: film_core::ns_of_sec(1.0),
+  }
+  let (sf, sr) = smart_scout_frames(scout_spec, params, 30)
+  let mut saw_motion = false
+  let mut saw_clr = false
+  for i in 0..<sf.length() {
+    if sf[i] == 9 && sr[i].contains("fastest_motion") { saw_motion = true }
+    if sf[i] == 21 && sr[i].contains("tightest_clearance") { saw_clr = true }
+  }
+  assert(saw_motion, "smart scout must pick fastest_motion frame 9: " + json_int_array(sf) + " " + json_str_array(sr))
+  assert(saw_clr, "smart scout must pick tightest_clearance frame 21: " + json_int_array(sf) + " " + json_str_array(sr))
+  assert(scout_stride_for_total(150) == 1 && scout_stride_for_total(480) == 1, "scout_stride must be 1 for <= 480 frames")
+  assert(scout_stride_for_total(481) == 2 && scout_stride_for_total(961) == 3, "scout_stride must scale up above 480 frames")
+
+  // 6. Transient fade-in/out passes --all-frames only when same node settles at high alpha within 0.75s;
+  //    static low alpha and long low-alpha holds STILL fail contrast_aa.
+  let fade_ok_spec = film_host::FilmSpec::{
+    ..make_base_spec("fade_ok", fn(root : view::View, t_ns : Int64, _p : film_core::ParamValues) {
+      let f = film_core::frame_index_at(t_ns, 30, 1)
+      let a = if f < 10 { (f + 1).to_double() / 10.0 } else { 1.0 }
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.over_xy(40.0, 40.0).size(200.0, 40.0).alpha(view::live(a))
+          .label("FADING IN", size=14.0, color=0xF8FAFCFFL, weight=700)
+      })
+    }),
+    duration_ns: film_core::ns_of_sec(1.0),
+  }
+  assert(verify_film(fade_ok_spec, params, all_frames=true).ok, "short smooth fade-in must pass --all-frames")
+
+  let faint_static_spec = film_host::FilmSpec::{
+    ..make_base_spec("faint_static", fn(root : view::View, _t_ns : Int64, _p : film_core::ParamValues) {
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.over_xy(40.0, 40.0).size(200.0, 40.0).alpha(0.35)
+          .label("ALWAYS FAINT", size=14.0, color=0xF8FAFCFFL, weight=700)
+      })
+    }),
+    duration_ns: film_core::ns_of_sec(1.0),
+  }
+  let fs_rep = verify_film(faint_static_spec, params, all_frames=true)
+  assert(!fs_rep.ok && has_issue_code(fs_rep, "contrast_aa"), "static low-alpha text must still fail --all-frames")
+
+  let faint_hold_spec = film_host::FilmSpec::{
+    ..make_base_spec("faint_hold", fn(root : view::View, t_ns : Int64, _p : film_core::ParamValues) {
+      let f = film_core::frame_index_at(t_ns, 30, 1)
+      let a = if f >= 58 { 1.0 } else { 0.35 }
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.over_xy(40.0, 40.0).size(200.0, 40.0).alpha(view::live(a))
+          .label("HELD FAINT", size=14.0, color=0xF8FAFCFFL, weight=700)
+      })
+    }),
+    duration_ns: film_core::ns_of_sec(2.0),
+  }
+  let fh_rep = verify_film(faint_hold_spec, params, all_frames=true)
+  assert(!fh_rep.ok && has_issue_code(fh_rep, "contrast_aa"), "long low-alpha hold (>0.75s) must still fail --all-frames")
+}
+
+test "qa P1-3: luma_range white-255, embedded audio required, loudness tol, sidecar non-masking, mid-clip onset skew" (w : World) {
+  let dir = match film_encode::make_temp_dir(w, "fv-qa-p13") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let extra : Array[String] = []
+  let track = fn(name : String) -> String { let p = dir + "/" + name; extra.push(p); p }
+
+  // 1. TV-range white compressed to 235 fails --expect-white-255; full-range 255 passes.
+  let tv_mp4 = track("tv235.mp4")
+  let full_mp4 = track("full255.mp4")
+  let tv_frames : Array[Bytes] = []
+  let full_frames : Array[Bytes] = []
+  for i in 0..<10 {
+    let tf = make_gradient_frame(160, 90, i)
+    fill_rect_rgba(tf, 160, 90, 20, 20, 40, 40, 235, 235, 235, 255)
+    tv_frames.push(tf)
+    let ff = make_gradient_frame(160, 90, i)
+    fill_rect_rgba(ff, 160, 90, 20, 20, 40, 40, 255, 255, 255, 255)
+    full_frames.push(ff)
+  }
+  match write_test_mp4(tv_mp4, 160, 90, 30, 1, tv_frames) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match write_test_mp4(full_mp4, 160, 90, 30, 1, full_frames) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+
+  let r_tv = match run_video_qa(w, tv_mp4, expect_white_255=true) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  assert(!r_tv.ok, "TV-range white 235 must fail expect_white_255: " + r_tv.format_text())
+  match find_qa_check(r_tv, "luma_range") {
+    Some(c) => assert(c.status == "fail" && r_tv.max_white_u8 < 250, c.detail)
+    None => { cleanup_dir(w, dir, extra); assert(false, "missing luma_range"); return }
+  }
+  let r_full = match run_video_qa(w, full_mp4, expect_white_255=true) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  assert(r_full.ok && r_full.max_white_u8 >= 250, "Full-range white 255 must pass expect_white_255: " + r_full.format_text())
+
+  // 2. Missing embedded audio fails require_audio=true even when --audio-wav is supplied.
+  let clean_wav = track("clean.wav")
+  match film_encode::write_wav_file(w, clean_wav, make_clean_wav(333.3)) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  let r_req = match run_video_qa(w, full_mp4, audio_wav=clean_wav, require_audio=true) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  assert(!r_req.ok, "missing embedded audio must fail require_audio=true even with sidecar wav")
+  match find_qa_check(r_req, "audio_present") {
+    Some(c) => assert(c.status == "fail", c.detail)
+    None => { cleanup_dir(w, dir, extra); assert(false, "missing audio_present"); return }
+  }
+
+  // 3. Embedded audio with broken click MUST fail even when clean sidecar --audio-wav is supplied.
+  let click_buf = make_clean_wav(333.3)
+  for k in 0..<64 {
+    click_buf.left[8000 + k] = -0.95; click_buf.right[8000 + k] = -0.95
+    click_buf.left[8064 + k] = 0.95; click_buf.right[8064 + k] = 0.95
+  }
+  let click_wav = track("click.wav")
+  let click_mp4 = track("click_muxed.mp4")
+  match film_encode::write_wav_file(w, click_wav, click_buf) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match film_encode::join_clips(w, [full_mp4], Some(click_wav), click_mp4) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  let r_mask = match run_video_qa(w, click_mp4, audio_wav=clean_wav, require_audio=true) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  assert(r_mask.audio_source == "embedded+wav" && !r_mask.ok, "sidecar wav must NOT mask broken embedded audio: " + r_mask.format_text())
+  match find_qa_check(r_mask, "audio_clicks") {
+    Some(c) => assert(c.status == "fail", c.detail)
+    None => { cleanup_dir(w, dir, extra); assert(false, "missing audio_clicks"); return }
+  }
+
+  // 4. Target LUFS gate + equal-duration mid-clip beat/event offset detection.
+  let mk_burst = fn(burst_ms : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(1000.0))
+    let sr = 48000.0
+    let start_i = (burst_ms * 48.0).to_int()
+    let len_i = 4800 // 100ms tone burst
+    for i in 0..<len_i {
+      let idx = start_i + i
+      if idx >= 0 && idx < b.frames() {
+        let env = (3.1415926535897932 * i.to_double() / len_i.to_double()).sin()
+        let s = (6.283185307179586 * 520.0 * i.to_double() / sr).sin() * 0.45 * env
+        b.left[idx] = s
+        b.right[idx] = s
+      }
+    }
+    b
+  }
+  let v30 : Array[Bytes] = []
+  for i in 0..<30 { v30.push(make_gradient_frame(160, 90, i)) }
+  let base_1s = track("base1s.mp4")
+  let burst_a_wav = track("burst_a.wav")
+  let burst_b_wav = track("burst_b.wav")
+  let mux_a_mp4 = track("mux_a.mp4")
+  match write_test_mp4(base_1s, 160, 90, 30, 1, v30) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match film_encode::write_wav_file(w, burst_a_wav, mk_burst(350.0)) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match film_encode::write_wav_file(w, burst_b_wav, mk_burst(500.0)) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match film_encode::join_clips(w, [base_1s], Some(burst_a_wav), mux_a_mp4) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+
+  // Matching sidecar passes target LUFS near measured loudness, fails out-of-tolerance target LUFS.
+  let r_a = match run_video_qa(w, mux_a_mp4, audio_wav=burst_a_wav, require_audio=true) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  assert(r_a.ok, "aligned burst sidecar must pass: " + r_a.format_text())
+  let r_lufs_bad = match run_video_qa(w, mux_a_mp4, require_audio=true, has_target_lufs=true, target_lufs=r_a.lufs + 5.0, lufs_tol=1.5) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  assert(!r_lufs_bad.ok, "out-of-tolerance target LUFS must fail")
+  match find_qa_check(r_lufs_bad, "audio_loudness") {
+    Some(c) => assert(c.status == "fail", c.detail)
+    None => { cleanup_dir(w, dir, extra); assert(false, "missing audio_loudness"); return }
+  }
+
+  // Shifted mid-clip burst (+150ms, identical total duration 1000ms) MUST fail audio_sidecar_match!
+  let r_skew = match run_video_qa(w, mux_a_mp4, audio_wav=burst_b_wav, require_audio=true) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  assert(!r_skew.ok && r_skew.av_offset_ms.abs() < 40.0, "equal-duration mid-clip shift must fail QA: " + r_skew.format_text())
+  assert((r_skew.sidecar_offset_ms - 150.0).abs() <= 20.0, "expected ~+150ms mid-clip onset offset, got " + fmt_fixed(r_skew.sidecar_offset_ms, 1))
+  match find_qa_check(r_skew, "audio_sidecar_match") {
+    Some(c) => assert(c.status == "fail", c.detail)
+    None => { cleanup_dir(w, dir, extra); assert(false, "missing audio_sidecar_match"); return }
+  }
+
+  // 4b. R11-3 full matrix: rational 5ms bins (48k/44.1k/32k) and peak-pairing anti-alias skew detection.
+  let mk_multibeat_6s_sr = fn(sr_hz : Int, shift_mid_ms : Double, mid_amp : Double, global_shift_ms : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(6000.0), sample_rate=sr_hz)
+    let sr = sr_hz.to_double()
+    let len_i = ((0.1 * sr) + 0.5).to_int() // 100ms pulse
+    let beats_ms : Array[Double] = [250.0, 750.0, 1250.0, 1750.0, 2250.0, 2750.0, 3250.0, 3750.0, 4250.0, 4750.0, 5250.0, 5750.0]
+    for bm in beats_ms {
+      let in_mid = bm >= 2250.0 && bm < 3750.0
+      let start_ms = bm + global_shift_ms + (if in_mid { shift_mid_ms } else { 0.0 })
+      let amp = if in_mid { mid_amp } else { 0.45 }
+      let start_i = ((start_ms * sr / 1000.0) + 0.5).to_int()
+      for i in 0..<len_i {
+        let idx = start_i + i
+        if idx >= 0 && idx < b.frames() {
+          let env = (3.1415926535897932 * i.to_double() / len_i.to_double()).sin()
+          let s = (6.283185307179586 * 520.0 * i.to_double() / sr).sin() * amp * env
+          b.left[idx] = s
+          b.right[idx] = s
+        }
+      }
+    }
+    b
+  }
+  assert(onset_envelope_1ms(mk_multibeat_6s_sr(48000, 0.0, 0.45, 0.0)).length() == 5996, "48kHz 6s must yield 5996 1ms bins")
+  assert(onset_envelope_1ms(mk_multibeat_6s_sr(44100, 0.0, 0.45, 0.0)).length() == 5996, "44.1kHz 6s must yield 5996 1ms bins")
+  assert(onset_envelope_1ms(mk_multibeat_6s_sr(32000, 0.0, 0.45, 0.0)).length() == 5996, "32kHz 6s must yield 5996 1ms bins")
+
+  let v180 : Array[Bytes] = []
+  for i in 0..<180 { v180.push(make_gradient_frame(160, 90, i)) }
+  let base_6s = track("base6s.mp4")
+  let mb_emb_wav = track("mb_emb.wav")
+  let mb_mux_mp4 = track("mb_mux.mp4")
+  match write_test_mp4(base_6s, 160, 90, 30, 1, v180) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match film_encode::write_wav_file(w, mb_emb_wav, mk_multibeat_6s_sr(48000, 0.0, 0.45, 0.0)) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match film_encode::join_clips(w, [base_6s], Some(mb_emb_wav), mb_mux_mp4) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+
+  // Cross-sample-rate zero-offset MUST PASS (48k vs 44.1k = 264,600 frames and 32k = 192,000 frames).
+  for sr_hz in [44100, 32000] {
+    let sr_wav = track("mb_sr_" + sr_hz.to_string() + ".wav")
+    let buf_sr = mk_multibeat_6s_sr(sr_hz, 0.0, 0.45, 0.0)
+    match film_encode::write_wav_file(w, sr_wav, buf_sr) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+    let r_sr = match run_video_qa(w, mb_mux_mp4, audio_wav=sr_wav, require_audio=true) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+    assert(r_sr.ok && r_sr.local_skew_end_ms == 0.0, "zero-offset " + sr_hz.to_string() + "Hz sidecar must pass: " + r_sr.format_text())
+  }
+
+  // Mid-clip shifts within +-25ms tolerance (+5/-5/+20/-20/+25/-25ms) MUST PASS without periodic alias.
+  for ms in [0.0, 5.0, -5.0, 20.0, -20.0, 25.0, -25.0] {
+    let w_ok = track("mb_mid_ok_" + fmt_fixed(ms, 0) + ".wav")
+    match film_encode::write_wav_file(w, w_ok, mk_multibeat_6s_sr(48000, ms, 0.45, 0.0)) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+    let r_ok = match run_video_qa(w, mb_mux_mp4, audio_wav=w_ok, require_audio=true) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+    assert(r_ok.ok && r_ok.local_skew_end_ms == 0.0, "mid shift " + fmt_fixed(ms, 0) + "ms within +-25ms must pass: " + r_ok.format_text())
+  }
+
+  // Global shifts within +-25ms tolerance (+5ms/+20ms/+25ms) MUST PASS.
+  for gms in [5.0, 20.0, 25.0] {
+    let w_g = track("mb_g_" + fmt_fixed(gms, 0) + ".wav")
+    match film_encode::write_wav_file(w, w_g, mk_multibeat_6s_sr(48000, 0.0, 0.45, gms)) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+    let r_g = match run_video_qa(w, mb_mux_mp4, audio_wav=w_g, require_audio=true) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+    assert(r_g.ok && r_g.local_skew_end_ms == 0.0 && r_g.sidecar_offset_ms.abs() <= 25.0, "global shift " + fmt_fixed(gms, 0) + "ms must pass: " + r_g.format_text())
+  }
+
+  // Mid-clip shifts beyond +-25ms (+30/-30/+150/-150ms) MUST FAIL and report physical offset (not +-470/500ms).
+  for ms in [30.0, -30.0, 150.0, -150.0] {
+    let w_bad = track("mb_mid_bad_" + fmt_fixed(ms, 0) + ".wav")
+    match film_encode::write_wav_file(w, w_bad, mk_multibeat_6s_sr(48000, ms, 0.45, 0.0)) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+    let r_bad = match run_video_qa(w, mb_mux_mp4, audio_wav=w_bad, require_audio=true) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+    assert(!r_bad.ok, "localized [2250,3750)ms " + fmt_fixed(ms, 0) + "ms shift must fail QA: " + r_bad.format_text())
+    assert(r_bad.sidecar_offset_ms.abs() <= 15.0, "expected global lag near 0ms for " + fmt_fixed(ms, 0) + "ms mid shift, got " + fmt_fixed(r_bad.sidecar_offset_ms, 1))
+    assert((r_bad.local_max_offset_ms - ms).abs() <= 15.0, "expected physical local_max_offset_ms ~" + fmt_fixed(ms, 0) + "ms, got " + fmt_fixed(r_bad.local_max_offset_ms, 1))
+    assert(r_bad.local_skew_start_ms >= 1500.0 && r_bad.local_skew_end_ms <= 4500.0 && r_bad.local_skew_end_ms > r_bad.local_skew_start_ms, "unexpected local skew window: " + fmt_fixed(r_bad.local_skew_start_ms, 1) + "-" + fmt_fixed(r_bad.local_skew_end_ms, 1))
+    let r_json = r_bad.to_json()
+    assert(r_json.contains("\"local_max_offset_ms\":") && r_json.contains("\"local_skew_start_ms\":") && r_json.contains("\"local_skew_end_ms\":"), "QA JSON missing local skew fields: " + r_json)
+    match find_qa_check(r_bad, "audio_sidecar_match") {
+      Some(c) => assert(c.status == "fail" && c.detail.contains("local_skew_window="), c.detail)
+      None => { cleanup_dir(w, dir, extra); assert(false, "missing audio_sidecar_match"); return }
+    }
+  }
+
+  // Low-energy mid shift (amp=0.02, +150ms) and silence control MUST PASS.
+  let mb_quiet_emb_wav = track("mb_quiet_emb.wav")
+  let mb_quiet_shift_wav = track("mb_quiet_shift.wav")
+  let mb_quiet_mp4 = track("mb_quiet.mp4")
+  let mb_sil_wav = track("mb_sil.wav")
+  let mb_sil_mp4 = track("mb_sil.mp4")
+  match film_encode::write_wav_file(w, mb_quiet_emb_wav, mk_multibeat_6s_sr(48000, 0.0, 0.02, 0.0)) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match film_encode::write_wav_file(w, mb_quiet_shift_wav, mk_multibeat_6s_sr(48000, 150.0, 0.02, 0.0)) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match film_encode::join_clips(w, [base_6s], Some(mb_quiet_emb_wav), mb_quiet_mp4) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match film_encode::write_wav_file(w, mb_sil_wav, film_audio::AudioBuffer::silence(film_core::ns_of_ms(6000.0))) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  match film_encode::join_clips(w, [base_6s], Some(mb_sil_wav), mb_sil_mp4) { Ok(()) => (), Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+
+  let r_mb_quiet = match run_video_qa(w, mb_quiet_mp4, audio_wav=mb_quiet_shift_wav, require_audio=true) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  assert(r_mb_quiet.ok, "low-energy mid window must not false-positive: " + r_mb_quiet.format_text())
+  let r_mb_sil = match run_video_qa(w, mb_sil_mp4, audio_wav=mb_sil_wav, require_audio=true) { Ok(r) => r, Err(e) => { cleanup_dir(w, dir, extra); assert(false, e); return } }
+  assert(r_mb_sil.ok && r_mb_sil.local_skew_end_ms == 0.0, "silence control must pass: " + r_mb_sil.format_text())
+
+  // 5. Catalog SSOT check lists all 6 templates, all 4 examples (exact dims), primitives, easings, palettes.
+  let cat = catalog_json()
+  for tok in ["\"motion\"", "\"diagram\"", "\"concept\"", "\"ui-demo\"", "\"promo\"", "\"product_3d\"", "\"relay_pulse\"", "\"architecture_blueprint\"", "\"stage_showcase\"", "\"hardware_showcase_3d\"", "\"primitives\"", "\"easings\"", "\"palettes\"", "\"width\":2400,\"height\":1350", "\"width\":2560,\"height\":1440"] {
+    assert(cat.contains(tok), "catalog_json missing expected SSOT entry: " + tok)
+  }
+
+  cleanup_dir(w, dir, extra)
+}
+
+test "qa R11-4: energy-weighted Dice similarity rejects -80ms residual echo and -150ms weak secondary peak" {
+  let add_pulse = fn(b : film_audio::AudioBuffer, start_ms : Double, amp : Double) -> Unit {
+    let start_i = ((start_ms * 48.0) + 0.5).to_int()
+    let len_i = 240 // 5ms half-sine 1000Hz pulse at 48kHz
+    for i in 0..<len_i {
+      let idx = start_i + i
+      if idx >= 0 && idx < b.frames() {
+        let env = (3.1415926535897932 * i.to_double() / len_i.to_double()).sin()
+        let s = (6.283185307179586 * 1000.0 * i.to_double() / 48000.0).sin() * amp * env
+        b.left[idx] = b.left[idx] + s
+        b.right[idx] = b.right[idx] + s
+      }
+    }
+  }
+  let mk_scene = fn(shift_ms : Double, tail_ms : Double, tail_amp : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(6000.0))
+    for bm in [500.0, 1200.0, 1900.0, 4100.0, 4800.0, 5500.0] {
+      add_pulse(b, bm, 0.4)
+    }
+    add_pulse(b, 3000.0 + shift_ms, 0.4)
+    add_pulse(b, tail_ms + shift_ms, tail_amp)
+    b
+  }
+
+  // Case 1: 3000ms pulse + 3080ms weak tail (amp=0.004) shifted -80ms must NOT tie at lag=0.
+  let emb80 = mk_scene(0.0, 3080.0, 0.004)
+  let wav80 = mk_scene(-80.0, 3080.0, 0.004)
+  let s80 = measure_onset_offset_ms(emb80, wav80)
+  assert(s80.local_skew, "expected local_skew=true for -80ms residual echo")
+  assert((s80.local_max_offset_ms - (-80.0)).abs() <= 5.0, "expected local_max_offset_ms ~-80.0ms, got " + fmt_fixed(s80.local_max_offset_ms, 1))
+  assert(s80.local_zero_corr < 0.05, "expected local_zero_corr < 0.05 under Dice similarity, got " + fmt_fixed(s80.local_zero_corr, 4))
+  assert(s80.local_best_corr >= 0.95, "expected local_best_corr >= 0.95, got " + fmt_fixed(s80.local_best_corr, 4))
+
+  // Case 2: 3000ms pulse + 3070ms weak secondary peak (amp=0.04) shifted -150ms must NOT snap to -70ms.
+  let emb150 = mk_scene(0.0, 3070.0, 0.04)
+  let wav150 = mk_scene(-150.0, 3070.0, 0.04)
+  let s150 = measure_onset_offset_ms(emb150, wav150)
+  assert(s150.local_skew, "expected local_skew=true for -150ms weak secondary peak")
+  assert((s150.local_max_offset_ms - (-150.0)).abs() <= 5.0, "expected local_max_offset_ms ~-150.0ms, got " + fmt_fixed(s150.local_max_offset_ms, 1))
+  assert(s150.local_best_corr >= 0.95, "expected local_best_corr >= 0.95, got " + fmt_fixed(s150.local_best_corr, 4))
+
+  // Case 3 (P1-2): 0.8-amplitude 5ms transient at 500ms must NOT mask 0.45-amplitude mid beats.
+  let is_skew = fn(s : OnsetSkewStats) -> Bool {
+    let global_skew = s.has_events &&
+      s.global_lag_ms.abs() > 25.0 &&
+      s.global_best_corr > 0.35 &&
+      s.global_best_corr > s.global_in_tol_corr + 0.15
+    global_skew || s.local_skew
+  }
+  let mk_loud_head = fn(shift_mid_ms : Double, global_shift_ms : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(6000.0))
+    let len_i = 4800 // 100ms half-sine 520Hz beats at 48kHz
+    let beats_ms : Array[Double] = [250.0, 750.0, 1250.0, 1750.0, 2250.0, 2750.0, 3250.0, 3750.0, 4250.0, 4750.0, 5250.0, 5750.0]
+    for bm in beats_ms {
+      let in_mid = bm >= 2250.0 && bm < 3750.0
+      let start_i = (((bm + global_shift_ms + (if in_mid { shift_mid_ms } else { 0.0 })) * 48.0) + 0.5).to_int()
+      for i in 0..<len_i {
+        let idx = start_i + i
+        if idx >= 0 && idx < b.frames() {
+          let env = (3.1415926535897932 * i.to_double() / len_i.to_double()).sin()
+          let s = (6.283185307179586 * 520.0 * i.to_double() / 48000.0).sin() * 0.45 * env
+          b.left[idx] = b.left[idx] + s
+          b.right[idx] = b.right[idx] + s
+        }
+      }
+    }
+    add_pulse(b, 500.0 + global_shift_ms, 0.8)
+    b
+  }
+  let emb_lh = mk_loud_head(0.0, 0.0)
+  let s_lh_20 = measure_onset_offset_ms(emb_lh, mk_loud_head(20.0, 0.0))
+  assert(!is_skew(s_lh_20), "loud-head +20ms mid shift within +-25ms must pass")
+  for bad_ms in [30.0, 80.0, 150.0, -150.0] {
+    let s_bad = measure_onset_offset_ms(emb_lh, mk_loud_head(bad_ms, 0.0))
+    assert(s_bad.local_skew && is_skew(s_bad), "loud-head " + fmt_fixed(bad_ms, 0) + "ms mid shift must fail")
+    assert((s_bad.local_max_offset_ms - bad_ms).abs() <= 5.0, "loud-head expected ~" + fmt_fixed(bad_ms, 0) + "ms, got " + fmt_fixed(s_bad.local_max_offset_ms, 1))
+  }
+
+  // Case 4 (P2): unified +-25ms global/local tolerance boundary (+25ms PASS, +30ms FAIL).
+  let s_g25 = measure_onset_offset_ms(emb_lh, mk_loud_head(0.0, 25.0))
+  assert(!is_skew(s_g25) && s_g25.global_lag_ms.abs() <= 25.0, "global +25ms must pass: lag=" + fmt_fixed(s_g25.global_lag_ms, 1))
+  let s_g30 = measure_onset_offset_ms(emb_lh, mk_loud_head(0.0, 30.0))
+  assert(is_skew(s_g30) && (s_g30.global_lag_ms - 30.0).abs() <= 3.0, "global +30ms must fail with ~30ms lag: lag=" + fmt_fixed(s_g30.global_lag_ms, 1) + " local=" + s_g30.local_skew.to_string())
+
+  // Case 5 (R5 P1-1): paired close weak pulses beside loud anchors, non-integer/sub-bin shifts.
+  let add_pulse_sr = fn(b : film_audio::AudioBuffer, sr_hz : Int, start_ms : Double, len_ms : Double, amp : Double) -> Unit {
+    let sr = sr_hz.to_double()
+    let start_i = ((start_ms * sr / 1000.0) + 0.5).to_int()
+    let len_i = ((len_ms * sr / 1000.0) + 0.5).to_int()
+    for i in 0..<len_i {
+      let idx = start_i + i
+      if idx >= 0 && idx < b.frames() {
+        let env = (3.1415926535897932 * i.to_double() / len_i.to_double()).sin()
+        let s = (6.283185307179586 * 1000.0 * i.to_double() / sr).sin() * amp * env
+        b.left[idx] = b.left[idx] + s
+        b.right[idx] = b.right[idx] + s
+      }
+    }
+  }
+  let mk_r5_p11 = fn(mid_shift : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(6000.0))
+    add_pulse_sr(b, 48000, 500.0, 5.0, 0.8)
+    add_pulse_sr(b, 48000, 2995.0 + mid_shift, 5.0, 0.08)
+    add_pulse_sr(b, 48000, 3019.0 + mid_shift, 5.0, 0.10)
+    add_pulse_sr(b, 48000, 4200.0, 5.0, 0.8)
+    b
+  }
+  let emb_p11 = mk_r5_p11(0.0)
+  for ok_ms in [-5.0, -6.0, -10.0, -11.0, -25.0] {
+    let s = measure_onset_offset_ms(emb_p11, mk_r5_p11(ok_ms))
+    assert(!is_skew(s), "R5 P1-1 shift " + fmt_fixed(ok_ms, 1) + "ms must pass: local=" + fmt_fixed(s.local_max_offset_ms, 1) + " glob=" + fmt_fixed(s.global_lag_ms, 1))
+  }
+  let s_p11_bad = measure_onset_offset_ms(emb_p11, mk_r5_p11(-30.0))
+  assert(s_p11_bad.local_skew && is_skew(s_p11_bad), "R5 P1-1 -30ms shift must fail")
+  assert((s_p11_bad.local_max_offset_ms - (-30.0)).abs() <= 3.0, "R5 P1-1 expected ~-30ms, got " + fmt_fixed(s_p11_bad.local_max_offset_ms, 1))
+
+  // Case 6 (R5 P1-2): sub-bin offsets (+30/+80/+82/+83/+85/+150/+152ms, 32kHz -147ms).
+  let mk_r5_p12 = fn(sr_hz : Int, mid_shift : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(6000.0), sample_rate=sr_hz)
+    add_pulse_sr(b, sr_hz, 500.0, 5.0, 0.5)
+    add_pulse_sr(b, sr_hz, 3003.0 + mid_shift, 6.0, 0.4)
+    add_pulse_sr(b, sr_hz, 4500.0, 5.0, 0.5)
+    b
+  }
+  let emb_p12 = mk_r5_p12(48000, 0.0)
+  for ok_ms in [0.0, 25.0] {
+    let s = measure_onset_offset_ms(emb_p12, mk_r5_p12(48000, ok_ms))
+    assert(!is_skew(s), "R5 P1-2 shift " + fmt_fixed(ok_ms, 1) + "ms must pass: local=" + fmt_fixed(s.local_max_offset_ms, 1))
+  }
+  for bad_ms in [30.0, 80.0, 82.0, 83.0, 85.0, 150.0, 152.0] {
+    let s = measure_onset_offset_ms(emb_p12, mk_r5_p12(48000, bad_ms))
+    assert(s.local_skew && is_skew(s), "R5 P1-2 shift " + fmt_fixed(bad_ms, 1) + "ms must fail")
+    assert((s.local_max_offset_ms - bad_ms).abs() <= 3.0, "R5 P1-2 expected ~" + fmt_fixed(bad_ms, 1) + "ms, got " + fmt_fixed(s.local_max_offset_ms, 1))
+  }
+  let s_p12_32k = measure_onset_offset_ms(emb_p12, mk_r5_p12(32000, -147.0))
+  assert(s_p12_32k.local_skew && is_skew(s_p12_32k), "R5 P1-2 32kHz -147ms must fail")
+  assert((s_p12_32k.local_max_offset_ms - (-147.0)).abs() <= 3.0, "R5 P1-2 32kHz expected ~-147ms, got " + fmt_fixed(s_p12_32k.local_max_offset_ms, 1))
+
+  // Case 7 (R5 sub-bin 2ms sharp pulses): fractional ms offsets.
+  let mk_sharp2 = fn(mid_shift : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(6000.0))
+    add_pulse_sr(b, 48000, 500.0, 2.0, 0.5)
+    add_pulse_sr(b, 48000, 3000.0 + mid_shift, 2.0, 0.4)
+    add_pulse_sr(b, 48000, 4500.0, 2.0, 0.5)
+    b
+  }
+  let emb_s2 = mk_sharp2(0.0)
+  for ok_ms in [-3.5, -12.5, 24.5, -24.5] {
+    let s = measure_onset_offset_ms(emb_s2, mk_sharp2(ok_ms))
+    assert(!is_skew(s), "2ms sharp pulse shift " + fmt_fixed(ok_ms, 1) + "ms must pass: local=" + fmt_fixed(s.local_max_offset_ms, 1))
+  }
+  for bad_ms in [30.5, 82.5, -147.5] {
+    let s = measure_onset_offset_ms(emb_s2, mk_sharp2(bad_ms))
+    assert(s.local_skew && is_skew(s), "2ms sharp pulse shift " + fmt_fixed(bad_ms, 1) + "ms must fail")
+    assert((s.local_max_offset_ms - bad_ms).abs() <= 3.0, "2ms sharp pulse expected ~" + fmt_fixed(bad_ms, 1) + "ms, got " + fmt_fixed(s.local_max_offset_ms, 1))
+  }
+
+  // Case 8 (R6 3-pulse minimal): 1200 / 1450 / 1700ms (amp=0.4, 5ms), middle moved to 1530 (+80) / 1600 (+150).
+  let mk_r6_tri = fn(mid_ms : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(3000.0))
+    add_pulse_sr(b, 48000, 1200.0, 5.0, 0.4)
+    add_pulse_sr(b, 48000, mid_ms, 5.0, 0.4)
+    add_pulse_sr(b, 48000, 1700.0, 5.0, 0.4)
+    b
+  }
+  let emb_tri = mk_r6_tri(1450.0)
+  for pair in [(1530.0, 80.0), (1600.0, 150.0)] {
+    let s = measure_onset_offset_ms(emb_tri, mk_r6_tri(pair.0))
+    assert(s.local_skew && is_skew(s), "R6 3-pulse +" + fmt_fixed(pair.1, 0) + "ms must fail")
+    assert((s.local_max_offset_ms - pair.1).abs() <= 3.0, "R6 3-pulse expected +" + fmt_fixed(pair.1, 0) + "ms, got " + fmt_fixed(s.local_max_offset_ms, 1))
+  }
+
+  // Case 9 (R6 3D close pair): 1880 / 2040ms shifted +30 / +80 / +150ms (must not report -160 or miss).
+  let mk_r6_pair = fn(shift_ms : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(4000.0))
+    add_pulse_sr(b, 48000, 500.0, 5.0, 0.5)
+    add_pulse_sr(b, 48000, 1880.0 + shift_ms, 5.0, 0.4)
+    add_pulse_sr(b, 48000, 2040.0 + shift_ms, 5.0, 0.4)
+    add_pulse_sr(b, 48000, 3400.0, 5.0, 0.5)
+    b
+  }
+  let emb_pair = mk_r6_pair(0.0)
+  for bad_ms in [30.0, 80.0, 150.0] {
+    let s = measure_onset_offset_ms(emb_pair, mk_r6_pair(bad_ms))
+    assert(s.local_skew && is_skew(s), "R6 3D pair +" + fmt_fixed(bad_ms, 0) + "ms must fail")
+    assert((s.local_max_offset_ms - bad_ms).abs() <= 3.0, "R6 3D pair expected +" + fmt_fixed(bad_ms, 0) + "ms, got " + fmt_fixed(s.local_max_offset_ms, 1))
+  }
+
+  // Case 10 (R6 relay [2250, 3250) periodic beats): +30 / +80 / +150ms (must not alias to -470/-420/-350).
+  let mk_r6_relay = fn(shift_ms : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(6000.0))
+    let len_i = 4800 // 100ms half-sine 520Hz
+    for bm in [250.0, 750.0, 1250.0, 1750.0, 2250.0, 2750.0, 3250.0, 3750.0, 4250.0, 4750.0, 5250.0, 5750.0] {
+      let in_win = bm >= 2250.0 && bm < 3250.0
+      let start_i = (((bm + (if in_win { shift_ms } else { 0.0 })) * 48.0) + 0.5).to_int()
+      for i in 0..<len_i {
+        let idx = start_i + i
+        if idx >= 0 && idx < b.frames() {
+          let env = (3.1415926535897932 * i.to_double() / len_i.to_double()).sin()
+          let s = (6.283185307179586 * 520.0 * i.to_double() / 48000.0).sin() * 0.45 * env
+          b.left[idx] = b.left[idx] + s
+          b.right[idx] = b.right[idx] + s
+        }
+      }
+    }
+    b
+  }
+  let emb_rel = mk_r6_relay(0.0)
+  for bad_ms in [30.0, 80.0, 150.0] {
+    let s = measure_onset_offset_ms(emb_rel, mk_r6_relay(bad_ms))
+    assert(s.local_skew && is_skew(s), "R6 relay [2250,3250) +" + fmt_fixed(bad_ms, 0) + "ms must fail")
+    assert((s.local_max_offset_ms - bad_ms).abs() <= 3.0, "R6 relay expected +" + fmt_fixed(bad_ms, 0) + "ms, got " + fmt_fixed(s.local_max_offset_ms, 1))
+  }
+
+  // Case 11 (R5 fractional weak tail): -81.75ms / -151.75ms must fail with ~-82ms / ~-152ms.
+  let s8175 = measure_onset_offset_ms(emb80, mk_scene(-81.75, 3080.0, 0.004))
+  assert(s8175.local_skew && is_skew(s8175), "R5 -81.75ms weak tail must fail")
+  assert((s8175.local_max_offset_ms - (-82.0)).abs() <= 3.0, "R5 -81.75ms expected ~-82ms, got " + fmt_fixed(s8175.local_max_offset_ms, 1))
+  let s15175 = measure_onset_offset_ms(emb150, mk_scene(-151.75, 3070.0, 0.04))
+  assert(s15175.local_skew && is_skew(s15175), "R5 -151.75ms weak secondary peak must fail")
+  assert((s15175.local_max_offset_ms - (-152.0)).abs() <= 3.0, "R5 -151.75ms expected ~-152ms, got " + fmt_fixed(s15175.local_max_offset_ms, 1))
+
+  // Case 12 (R11-7 P1-1): 5-beat periodic pulses (500, 2500, 3000, 3500, 5000ms) shifted
+  // +27/+32/+52/+82/+147/+152/-82ms must report exact physical lag (never -418ms alias).
+  let mk_r7_5beat = fn(shift_ms : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(6000.0))
+    add_pulse_sr(b, 48000, 500.0, 5.0, 0.4)
+    add_pulse_sr(b, 48000, 2500.0 + shift_ms, 5.0, 0.4)
+    add_pulse_sr(b, 48000, 3000.0 + shift_ms, 5.0, 0.4)
+    add_pulse_sr(b, 48000, 3500.0 + shift_ms, 5.0, 0.4)
+    add_pulse_sr(b, 48000, 5000.0, 5.0, 0.4)
+    b
+  }
+  let emb_r7_5 = mk_r7_5beat(0.0)
+  for bad_ms in [27.0, 32.0, 52.0, 82.0, 147.0, 152.0, -82.0] {
+    let s = measure_onset_offset_ms(emb_r7_5, mk_r7_5beat(bad_ms))
+    assert(s.local_skew && is_skew(s), "R11-7 5-beat " + fmt_fixed(bad_ms, 0) + "ms must fail")
+    assert((s.local_max_offset_ms - bad_ms).abs() <= 2.0, "R11-7 5-beat expected " + fmt_fixed(bad_ms, 0) + "ms (+-2ms), got " + fmt_fixed(s.local_max_offset_ms, 1))
+  }
+
+  // Case 13 (R11-7 P1-2): >5min (300,009ms -> m_blocks=60,001 > 60,000) segmented DP at 8kHz,
+  // testing both mid-clip +100ms (150,000ms) and cross-60s-segment-boundary +150ms (59,900->60,050ms).
+  let mk_r7_long = fn(mid_shift_ms : Double, seam_shift_ms : Double) -> film_audio::AudioBuffer {
+    let sr = 8000
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(300009.0), sample_rate=sr)
+    add_pulse_sr(b, sr, 1500.0, 5.0, 0.4)
+    add_pulse_sr(b, sr, 59900.0 + seam_shift_ms, 5.0, 0.4)
+    add_pulse_sr(b, sr, 150000.0 + mid_shift_ms, 5.0, 0.4)
+    add_pulse_sr(b, sr, 298500.0, 5.0, 0.4)
+    b
+  }
+  let emb_long = mk_r7_long(0.0, 0.0)
+  let s_long_mid = measure_onset_offset_ms(emb_long, mk_r7_long(100.0, 0.0))
+  assert(s_long_mid.local_skew && is_skew(s_long_mid), "R11-7 300,009ms mid +100ms must fail")
+  assert((s_long_mid.local_max_offset_ms - 100.0).abs() <= 2.0, "R11-7 300,009ms mid expected +100ms, got " + fmt_fixed(s_long_mid.local_max_offset_ms, 1))
+  let s_long_seam = measure_onset_offset_ms(emb_long, mk_r7_long(0.0, 150.0))
+  assert(s_long_seam.local_skew && is_skew(s_long_seam), "R11-7 300,009ms cross-60s-seam +150ms must fail")
+  assert((s_long_seam.local_max_offset_ms - 150.0).abs() <= 2.0, "R11-7 300,009ms seam expected +150ms, got " + fmt_fixed(s_long_seam.local_max_offset_ms, 1))
+
+  // Case 14 (R11-8 P1-1): closely spaced independent pulses 1200 / (1200+sp) / 1700ms
+  // (sp in 40..65ms) must NOT merge when middle pulse shifts +27/+30/+80/+150/+200ms.
+  let mk_r8_sep = fn(sp_ms : Double, sh_ms : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(3000.0))
+    add_pulse_sr(b, 48000, 1200.0, 5.0, 0.4)
+    add_pulse_sr(b, 48000, 1200.0 + sp_ms + sh_ms, 5.0, 0.4)
+    add_pulse_sr(b, 48000, 1700.0, 5.0, 0.4)
+    b
+  }
+  for sp in [40.0, 50.0, 55.0, 60.0, 65.0] {
+    let emb_sep = mk_r8_sep(sp, 0.0)
+    for sh in [27.0, 30.0, 80.0, 150.0, 200.0] {
+      let s = measure_onset_offset_ms(emb_sep, mk_r8_sep(sp, sh))
+      assert(s.local_skew && is_skew(s), "R11-8 P1-1 sp=" + fmt_fixed(sp, 0) + " sh=+" + fmt_fixed(sh, 0) + " must fail")
+      assert((s.local_max_offset_ms - sh).abs() <= 2.0, "R11-8 P1-1 sp=" + fmt_fixed(sp, 0) + " expected +" + fmt_fixed(sh, 0) + "ms, got " + fmt_fixed(s.local_max_offset_ms, 1))
+    }
+  }
+
+  // Case 15 (R11-8 P1-2): 1720 (0.4) + 1880 (0.4) + 2040 (0.35), shifting last two pulses
+  // together (+25ms PASS; +26/+30/+80/+150/+160/+161/+200/+250/+300ms FAIL exact +sh, never -160).
+  let mk_r8_pair = fn(sh_ms : Double) -> film_audio::AudioBuffer {
+    let b = film_audio::AudioBuffer::silence(film_core::ns_of_ms(3000.0))
+    add_pulse_sr(b, 48000, 1720.0, 5.0, 0.4)
+    add_pulse_sr(b, 48000, 1880.0 + sh_ms, 5.0, 0.4)
+    add_pulse_sr(b, 48000, 2040.0 + sh_ms, 5.0, 0.35)
+    b
+  }
+  let emb_r8p = mk_r8_pair(0.0)
+  let s_r8p_ok = measure_onset_offset_ms(emb_r8p, mk_r8_pair(25.0))
+  assert(!is_skew(s_r8p_ok), "R11-8 P1-2 +25ms must pass: local=" + fmt_fixed(s_r8p_ok.local_max_offset_ms, 1))
+  for sh in [26.0, 30.0, 80.0, 150.0, 160.0, 161.0, 200.0, 250.0, 300.0] {
+    let s = measure_onset_offset_ms(emb_r8p, mk_r8_pair(sh))
+    assert(s.local_skew && is_skew(s), "R11-8 P1-2 +" + fmt_fixed(sh, 0) + "ms must fail")
+    assert((s.local_max_offset_ms - sh).abs() <= 2.0, "R11-8 P1-2 expected +" + fmt_fixed(sh, 0) + "ms, got " + fmt_fixed(s.local_max_offset_ms, 1))
+  }
+}

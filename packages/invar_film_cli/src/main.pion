@@ -17,12 +17,6 @@ import "fs"
 import "relay_pulse"
 import "stage_showcase"
 
-let pinned_invar_rev : String = "015cbdd5c5e7c3c855aabad417d4b09cebcdb53f"
-let invar_film_repo : String = "https://github.com/AFK-surf/invar-film"
-let invar_repo : String = "https://github.com/AFK-surf/invar.git"
-let pion_packages_repo : String = "https://github.com/AFK-surf/pion-packages.git"
-let pion_native_repo : String = "https://github.com/AFK-surf/pion-native.git"
-
 fn println_out(w : World, s : String) -> Unit {
   io_println(w, s)
 }
@@ -41,7 +35,7 @@ fn print_usage(w : World) -> Unit {
   println_out(w, "                    [--shutter N] [--speed S] [--chunk k/N]")
   println_out(w, "                    [--audio-wav path] [--no-audio] [--out path]")
   println_out(w, "  invar-film join --inputs a.mp4,b.mp4 [--audio mix.wav] --out final.mp4")
-  println_out(w, "  invar-film verify <example> [--set k=v ...] [--params-json path] [--frames f0,f30] [--json]")
+  println_out(w, "  invar-film verify <example> [--set k=v ...] [--params-json path] [--frames f0,f30] [--all-frames] [--max-frame-step-px N] [--bleed N] [--json]")
   println_out(w, "  invar-film inspect <example> --frame fN [--set k=v ...] [--params-json path] [--json]")
   println_out(w, "  invar-film state-diff <example> --from fA --to fB [--set k=v ...] [--params-json path] [--json]")
   println_out(w, "  invar-film scout <example> --out-dir <dir> [--set k=v ...] [--params-json path] [--json]")
@@ -49,7 +43,7 @@ fn print_usage(w : World) -> Unit {
   println_out(w, "  invar-film sheet <video> [--cols N] [--frames N] [--audio-wav path] --out sheet.png [--json]")
   println_out(w, "  invar-film diff <before> <after> [--video] [--heatmap out.png] [--json]")
   println_out(w, "  invar-film lab <before.mp4> <after.mp4> --out ab.mp4 [--json]")
-  println_out(w, "  invar-film qa <video> [--audio-wav path] [--loop] [--json]")
+  println_out(w, "  invar-film qa <video> [--audio-wav path] [--loop] [--require-audio] [--target-lufs val] [--lufs-tol tol] [--expect-white-255] [--json]")
   println_out(w, "  invar-film proof <example> [--set k=v ...] [--params-json path] --out proof.json [--json]")
   println_out(w, "  invar-film catalog [query] [--json]")
   println_out(w, "  invar-film project <project.json> --out final.mp4 [--json]")
@@ -139,271 +133,6 @@ fn cmd_calib(w : World) -> Int {
   }
 }
 
-fn template_pion_toml(template : String) -> String {
-  if template == "product_3d" {
-    "[package]\n" +
-    "name = \"my_product_3d\"\n" +
-    "version = \"0.1.0\"\n" +
-    "license = \"MIT\"\n" +
-    "description = \"Pure-Pion invar-film 3D project (product_3d)\"\n\n" +
-    "[dependencies]\n" +
-    "film_core = { git = \"" + invar_film_repo + "\", branch = \"main\", subdir = \"packages/film_core\" }\n" +
-    "film_audio = { git = \"" + invar_film_repo + "\", branch = \"main\", subdir = \"packages/film_audio\" }\n" +
-    "film_encode = { git = \"" + invar_film_repo + "\", branch = \"main\", subdir = \"packages/film_encode\" }\n" +
-    "film_host = { git = \"" + invar_film_repo + "\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
-    "film_stage = { git = \"" + invar_film_repo + "\", branch = \"main\", subdir = \"packages/film_stage\" }\n" +
-    "film_3d = { git = \"" + invar_film_repo + "\", branch = \"main\", subdir = \"packages/film_3d\" }\n" +
-    "threep = { workspace = true }\n" +
-    "hostapi = { git = \"" + invar_repo + "\", rev = \"" + pinned_invar_rev + "\", subdir = \"packages/hostapi\" }\n" +
-    "paint = { git = \"" + invar_repo + "\", rev = \"" + pinned_invar_rev + "\", subdir = \"packages/paint\" }\n" +
-    "ui_svg = { git = \"" + invar_repo + "\", rev = \"" + pinned_invar_rev + "\", subdir = \"packages/ui_svg\" }\n" +
-    "view = { git = \"" + invar_repo + "\", rev = \"" + pinned_invar_rev + "\", subdir = \"packages/view\" }\n" +
-    "fs = { std = true }\n\n" +
-    "[workspace.dependencies]\n" +
-    "chisel = { git = \"" + pion_packages_repo + "\", tag = \"chisel-v0.1.0\", subdir = \"packages/chisel\" }\n" +
-    "threep = { git = \"" + pion_packages_repo + "\", tag = \"threep-v0.1.0\", subdir = \"packages/threep\" }\n" +
-    "threep_gpu = { git = \"" + pion_native_repo + "\", tag = \"threep_gpu-v0.1.0\", subdir = \"packages/threep_gpu\" }\n" +
-    "\n[native]\n" +
-    "allow_deps = [\"film_host\", \"film_stage\", \"film_3d\", \"film\", \"halt\", \"host\", \"hostapi\", \"ffmpeg\", \"gpu\"]\n\n" +
-    "[link.macos]\n" +
-    "flags = [\"-Wl,-objc_stubs_small\"]\n" +
-    "frameworks = [\"Foundation\", \"Cocoa\", \"Metal\", \"QuartzCore\", \"CoreText\", \"CoreGraphics\", \"ImageIO\", \"AVFoundation\", \"CoreMedia\", \"CoreVideo\", \"WebKit\"]\n"
-  } else {
-    "[package]\n" +
-    "name = \"my_film\"\n" +
-    "version = \"0.1.0\"\n" +
-    "license = \"MIT\"\n" +
-    "description = \"Pure-Pion invar-film project (" + template + ")\"\n\n" +
-    "[dependencies]\n" +
-    "film_core = { git = \"" + invar_film_repo + "\", branch = \"main\", subdir = \"packages/film_core\" }\n" +
-    "film_audio = { git = \"" + invar_film_repo + "\", branch = \"main\", subdir = \"packages/film_audio\" }\n" +
-    "film_encode = { git = \"" + invar_film_repo + "\", branch = \"main\", subdir = \"packages/film_encode\" }\n" +
-    "film_host = { git = \"" + invar_film_repo + "\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
-    "view = { git = \"" + invar_repo + "\", rev = \"" + pinned_invar_rev + "\", subdir = \"packages/view\" }\n" +
-    "fs = { std = true }\n\n" +
-    "[native]\n" +
-    "allow_deps = [\"film_host\", \"film\", \"halt\", \"host\", \"hostapi\", \"ffmpeg\"]\n\n" +
-    "[link.macos]\n" +
-    "flags = [\"-Wl,-objc_stubs_small\"]\n" +
-    "frameworks = [\"Foundation\", \"Cocoa\", \"Metal\", \"QuartzCore\", \"CoreText\", \"CoreGraphics\", \"ImageIO\", \"AVFoundation\", \"CoreMedia\", \"CoreVideo\", \"WebKit\"]\n"
-  }
-}
-
-fn template_main_pion(template : String) -> String {
-  if template == "product_3d" {
-    "// Starter product_3d film generated by `invar-film init --template product_3d`.\n\n" +
-    "import \"film_3d\"\n" +
-    "import \"film_core\"\n" +
-    "import \"film_host\"\n" +
-    "import \"hostapi\"\n" +
-    "import \"paint\"\n" +
-    "import \"threep\"\n" +
-    "import \"view\"\n\n" +
-    "let logical_w : Double = 960.0\n" +
-    "let logical_h : Double = 540.0\n" +
-    "let stage_scale : Double = 2.0\n\n" +
-    "let product_dsl : String =\n" +
-    "  \"body = box(1.8, 1.2, 0.36) | bevel(vertical, 0.14, segs=3) | mat(\\\"slate\\\", color=(0.20, 0.24, 0.30), metallic=0.88, roughness=0.26)\\n\" +\n" +
-    "  \"core = cyl(0.32, 0.16, segs=28) | move(0.0, 0.0, 0.22) | mat(\\\"glow\\\", color=(0.22, 0.74, 0.97), metallic=0.15, roughness=0.18, emissive=(0.14, 0.72, 1.0))\\n\"\n\n" +
-    "struct ProductRuntime {\n" +
-    "  studio : film_3d::Studio3D\n" +
-    "  scene : threep::Object3D\n" +
-    "  camera : threep::Object3D\n" +
-    "  floor : threep::Object3D\n" +
-    "}\n\n" +
-    "let runtime_cache : Array[Option[ProductRuntime]] = [None]\n\n" +
-    "pub fn release_runtime() -> Unit {\n" +
-    "  match runtime_cache[0] {\n" +
-    "    Some(rt) => {\n" +
-    "      runtime_cache[0] = None\n" +
-    "      film_3d::dispose_scene(rt.scene)\n" +
-    "      rt.studio.dispose()\n" +
-    "    }\n" +
-    "    None => ()\n" +
-    "  }\n" +
-    "}\n\n" +
-    "pub fn param_specs() -> Array[film_core::ParamSpec] {\n" +
-    "  [\n" +
-    "    film_core::color_param(\"accent\", \"HUD accent color\", \"#38BDF8\"),\n" +
-    "    film_core::float_param(\"speed\", \"Turntable speed (rad/s)\", 0.55, 0.0, 2.0),\n" +
-    "  ]\n" +
-    "}\n\n" +
-    "fn get_or_init() -> Result[ProductRuntime, String] {\n" +
-    "  match runtime_cache[0] {\n" +
-    "    Some(r) => {\n" +
-    "      if !r.studio.is_disposed() {\n" +
-    "        return Ok(r)\n" +
-    "      }\n" +
-    "      runtime_cache[0] = None\n" +
-    "    }\n" +
-    "    None => ()\n" +
-    "  }\n" +
-    "  let pw = (logical_w * stage_scale + 0.5).to_int()\n" +
-    "  let ph = (logical_h * stage_scale + 0.5).to_int()\n" +
-    "  let studio = film_3d::Studio3D::new(pw, ph, antialias=true, clear_color=0x090D14, clear_alpha=1.0)?\n" +
-    "  let scene = threep::Scene::new()\n" +
-    "  let _ = film_3d::add_studio_lights(scene, preset=film_3d::StudioIblPreset::DarkKeynote)\n" +
-    "  let floor = film_3d::add_shadow_floor(scene, radius=12.0, y=-0.182)\n" +
-    "  studio.install_ibl(scene, preset=film_3d::StudioIblPreset::DarkKeynote, intensity=1.1)?\n" +
-    "  let model = film_3d::chisel_to_scene(product_dsl)?\n" +
-    "  model.traverse(fn(n) {\n" +
-    "    if n.drawable().is_some() {\n" +
-    "      n.cast_shadow = true\n" +
-    "      n.receive_shadow = true\n" +
-    "    }\n" +
-    "  })\n" +
-    "  scene.add(model)\n" +
-    "  let camera = threep::PerspectiveCamera::new(fov=35.0, aspect=logical_w / logical_h, near=0.1, far=50.0)\n" +
-    "  let post = film_3d::StudioPost::new(studio.renderer, scene, camera, enable_bloom=true, bloom_strength=0.16)?\n" +
-    "  studio.set_post(Some(post))\n" +
-    "  let rt = ProductRuntime::{ studio, scene, camera, floor }\n" +
-    "  runtime_cache[0] = Some(rt)\n" +
-    "  Ok(rt)\n" +
-    "}\n\n" +
-    "pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamValues) -> Unit {\n" +
-    "  let accent = params.get_color(\"accent\", 0x38BDF8FFL)\n" +
-    "  let speed = params.get_float(\"speed\", 0.55)\n" +
-    "  let _ = root.w(logical_w).h(logical_h).clip()\n" +
-    "  if !params.is_transparent() {\n" +
-    "    let _ = root.bg(0x090D14FFL)\n" +
-    "  }\n" +
-    "  let pose = film_3d::CameraRig3D::turntable(threep::Vector3::new(0.0, 0.05, 0.0), 3.8, 0.42, 0.55, speed, t_ns, fov=35.0, aspect=logical_w / logical_h)\n" +
-    "  if hostapi::layer_supported() {\n" +
-    "    let rt = match get_or_init() {\n" +
-    "      Ok(r) => r\n" +
-    "      Err(e) => panic(\"product_3d GPU init failed: \" + e)\n" +
-    "    }\n" +
-    "    match film_3d::mount_3d_viewport(root, rt.studio, rt.scene, rt.camera, logical_w, logical_h, t_ns, fn(_s, cam, _t) {\n" +
-    "      if params.is_transparent() {\n" +
-    "        rt.studio.set_clear_color(0x000000, alpha=0.0)\n" +
-    "        rt.floor.visible = false\n" +
-    "      } else {\n" +
-    "        rt.studio.set_clear_color(0x090D14, alpha=1.0)\n" +
-    "        rt.floor.visible = true\n" +
-    "      }\n" +
-    "      film_3d::apply_camera_pose(cam, pose)\n" +
-    "    }) {\n" +
-    "      Ok(_) => ()\n" +
-    "      Err(e) => panic(\"product_3d render failed: \" + e)\n" +
-    "    }\n" +
-    "  }\n" +
-    "  let _ = root.box(fn(hdr) {\n" +
-    "    let _ = hdr.over_xy(32.0, 24.0).as_col().gap_px(4.0)\n" +
-    "    let _ = hdr.box(fn(ey) { let _ = ey.label(\"PRODUCT 3D TEMPLATE\", size=9.5, color=accent, weight=700) })\n" +
-    "    let _ = hdr.box(fn(ttl) { let _ = ttl.label(\"Studio Hardware Turntable\", size=24.0, color=0xF8FAFCFFL, weight=700) })\n" +
-    "  })\n" +
-    "  let proj_cam = pose.to_camera()\n" +
-    "  match film_3d::project_to_2d(proj_cam, threep::Vector3::new(0.0, 0.30, 0.0), logical_w, logical_h) {\n" +
-    "    Some(p) if p.visible => {\n" +
-    "      let _ = root.box(fn(tag) {\n" +
-    "        let _ = tag.over_xy(p.x + 28.0, p.y - 24.0).pad_xy(10.0, 6.0).r(8.0)\n" +
-    "          .glass(view::live(Some(paint::Glass::frosted(blur=18.0, tint=0x0E1624B0L, solid=0x101827E8L))))\n" +
-    "          .border(0xFFFFFF24L, 1.0)\n" +
-    "        let _ = tag.box(fn(tx) { let _ = tx.label(\"Core Module\", size=10.5, color=0xF8FAFCFFL, weight=600) })\n" +
-    "      })\n" +
-    "    }\n" +
-    "    _ => ()\n" +
-    "  }\n" +
-    "}\n\n" +
-    "pub fn film_spec() -> film_host::FilmSpec {\n" +
-    "  film_host::FilmSpec::{\n" +
-    "    id: \"my_product_3d\",\n" +
-    "    title: \"My Product 3D Film\",\n" +
-    "    width: logical_w,\n" +
-    "    height: logical_h,\n" +
-    "    scale: stage_scale,\n" +
-    "    fps_num: 30,\n" +
-    "    fps_den: 1,\n" +
-    "    duration_ns: film_core::ns_of_sec(3.0),\n" +
-    "    dark: true,\n" +
-    "    clear_r: 9.0 / 255.0,\n" +
-    "    clear_g: 13.0 / 255.0,\n" +
-    "    clear_b: 20.0 / 255.0,\n" +
-    "    grid: film_core::BeatGrid::new(120.0),\n" +
-    "    cuts: [],\n" +
-    "    holds: [],\n" +
-    "    param_specs: param_specs(),\n" +
-    "    build: build_scene,\n" +
-    "    install_fonts: None,\n" +
-    "    required_glyphs: \"\",\n" +
-    "    audio: None,\n" +
-    "  }\n" +
-    "}\n\n" +
-    "pub fn main(w : World) -> Int {\n" +
-    "  let code = film_host::run_film_cli(w, film_spec(), world_args(w))\n" +
-    "  release_runtime()\n" +
-    "  code\n" +
-    "}\n"
-  } else if template == "ui-demo" {
-    "// Starter ui-demo app capture generated by `invar-film init`.\n\n" +
-    "import \"film_host\"\n" +
-    "import \"view\"\n\n" +
-    "pub fn build_app(root : view::View) -> Unit {\n" +
-    "  let _ = root.w(960.0).h(540.0).bg(0x0B0E14FFL)\n" +
-    "  let _ = root.box(fn(card : view::View) {\n" +
-    "    let _ = card.over_xy(280.0, 170.0).size(400.0, 200.0).r(20.0).bg(0x161D2BFFL).border(0xFFFFFF22L, 1.0)\n" +
-    "      .as_col().align_items(view::Along::Middle).justify(view::Lies::Middle).gap_px(10.0)\n" +
-    "    let _ = card.box(fn(t : view::View) { let _ = t.label(\"UI DEMO\", size=28.0, color=0xFFFFFFFFL, weight=700) })\n" +
-    "    let _ = card.box(fn(s : view::View) { let _ = s.label(\"Pure-Pion LGPL video capture\", size=13.0, color=0x94A3B8FFL, weight=500) })\n" +
-    "  })\n" +
-    "}\n\n" +
-    "pub fn main(w : World) -> Int {\n" +
-    "  let app = film_host::app_spec(\"ui_demo\", 960.0, 540.0, build_app, scale=2.0, dark=true)\n" +
-    "  film_host::run_app_cli(w, app, world_args(w), default_script=\"wait 200\", default_fps=60, default_max_frames=120)\n" +
-    "}\n"
-  } else {
-    "// Starter " + template + " film generated by `invar-film init`.\n\n" +
-    "import \"film_core\"\n" +
-    "import \"film_host\"\n" +
-    "import \"view\"\n\n" +
-    "pub fn param_specs() -> Array[film_core::ParamSpec] {\n" +
-    "  [\n" +
-    "    film_core::color_param(\"accent\", \"Accent color\", \"#2563EB\"),\n" +
-    "    film_core::float_param(\"zoom\", \"Zoom factor\", 1.0, 0.85, 1.18),\n" +
-    "  ]\n" +
-    "}\n\n" +
-    "pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamValues) -> Unit {\n" +
-    "  let accent = params.get_color(\"accent\", 0x2563EBFFL)\n" +
-    "  let zoom = params.get_float(\"zoom\", 1.0)\n" +
-    "  let t = film_core::sec_of_ns(t_ns)\n" +
-    "  let pulse = (0.94 + 0.06 * (t * 6.283185307179586).sin()) * zoom\n" +
-    "  let _ = root.w(960.0).h(540.0).bg(0x0B0E14FFL)\n" +
-    "  let _ = root.box(fn(b : view::View) {\n" +
-    "    let bw = 300.0 * pulse\n" +
-    "    let bh = 200.0 * pulse\n" +
-    "    let _ = b.over_xy(480.0 - bw * 0.5, 270.0 - bh * 0.5).size(bw, bh).r(24.0).bg(accent)\n" +
-    "  })\n" +
-    "}\n\n" +
-    "pub fn film_spec() -> film_host::FilmSpec {\n" +
-    "  film_host::FilmSpec::{\n" +
-    "    id: \"my_film\",\n" +
-    "    title: \"My " + template + " Film\",\n" +
-    "    width: 960.0,\n" +
-    "    height: 540.0,\n" +
-    "    scale: 2.0,\n" +
-    "    fps_num: 60,\n" +
-    "    fps_den: 1,\n" +
-    "    duration_ns: film_core::ns_of_sec(2.0),\n" +
-    "    dark: true,\n" +
-    "    clear_r: 11.0 / 255.0,\n" +
-    "    clear_g: 14.0 / 255.0,\n" +
-    "    clear_b: 20.0 / 255.0,\n" +
-    "    grid: film_core::BeatGrid::new(120.0),\n" +
-    "    cuts: [],\n" +
-    "    holds: [],\n" +
-    "    param_specs: param_specs(),\n" +
-    "    build: build_scene,\n" +
-    "    install_fonts: None,\n" +
-    "    required_glyphs: \"\",\n" +
-    "    audio: None,\n" +
-    "  }\n" +
-    "}\n\n" +
-    "pub fn main(w : World) -> Int {\n" +
-    "  film_host::run_film_cli(w, film_spec(), world_args(w))\n" +
-    "}\n"
-  }
-}
-
 /// Safely scaffold a new runnable pure-Pion project without overwriting any existing file.
 pub fn init_project(w : World, dir : String, template : String) -> Result[Unit, String] {
   let valid = template == "motion" || template == "concept" || template == "diagram" || template == "promo" || template == "ui-demo" || template == "product_3d"
@@ -427,7 +156,7 @@ pub fn init_project(w : World, dir : String, template : String) -> Result[Unit, 
   }
   let toml = template_pion_toml(template)
   let src = template_main_pion(template)
-  let readme = "# My invar-film Project (" + template + ")\n\nGenerated with `invar-film init --template " + template + "`.\n\nRun:\n\n```sh\npionc run .\n```\n"
+  let readme = template_readme_md(template)
   let contents = [(toml_path, toml), (src_path, src), (readme_path, readme)]
   let created : Array[String] = []
   for pair in contents {
