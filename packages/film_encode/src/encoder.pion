@@ -903,9 +903,84 @@ fn measure_audio_stream_duration_us(path : String, stream_index : Int) -> Result
   }
 }
 
-// Require exactly ONE non-attached-picture video stream; return `(stream_index, duration_us, frame_us)`.
-// Never falls back to container `info.duration_us` (which can include discarded longer audio tracks).
-fn probe_unique_video_timing(path : String) -> Result[(Int, Int64, Int64), String] {
+fn parent_dir_of(path : String) -> String {
+  let mut last = -1
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 47 || c == 92 {
+      last = i
+    }
+  }
+  if last < 0 {
+    "."
+  } else if last == 0 {
+    path.slice(0, 1)
+  } else {
+    path.slice(0, last)
+  }
+}
+
+fn ext_of(path : String) -> String {
+  let mut last_dot = -1
+  let mut last_sep = -1
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 47 || c == 92 {
+      last_sep = i
+    }
+    if c == 46 {
+      last_dot = i
+    }
+  }
+  if last_dot > last_sep {
+    path.slice(last_dot, path.length())
+  } else {
+    ""
+  }
+}
+
+fn cleanup_join_stage(w : World, tmp_audio : String, staged_out : String, stage_dir : String) -> Unit {
+  if !tmp_audio.is_empty() {
+    let _ = fs::remove_file(w, tmp_audio)
+  }
+  if !staged_out.is_empty() {
+    let _ = fs::remove_file(w, staged_out)
+  }
+  if !stage_dir.is_empty() {
+    let _ = fs::remove_dir(w, stage_dir)
+  }
+}
+
+// Compute round(n * fps_den * 1_000_000 / fps_num) without Int64 overflow.
+fn rational_frames_to_us(n : Int64, fps_num : Int64, fps_den : Int64) -> Option[Int64] {
+  if n < 0L || fps_num <= 0L || fps_den <= 0L {
+    return None
+  }
+  let max_i64 = 9223372036854775807L
+  if n > 0L && fps_den > max_i64 / n {
+    return None
+  }
+  let total_den = n * fps_den
+  let q = total_den / fps_num
+  let r = total_den % fps_num
+  if q > max_i64 / 1000000L {
+    return None
+  }
+  let q_us = q * 1000000L
+  let half = fps_num / 2L
+  if r > (max_i64 - half) / 1000000L {
+    return None
+  }
+  let r_us = (r * 1000000L + half) / fps_num
+  if q_us > max_i64 - r_us {
+    return None
+  }
+  Some(q_us + r_us)
+}
+
+// Require exactly ONE non-attached-picture video stream; return `(stream_index, frame_us)`.
+// Used before remux solely to guard stream uniqueness/index alignment and compute tolerance.
+fn probe_unique_video_stream(path : String) -> Result[(Int, Int64), String] {
   let info = match ffmpeg::probe(path) {
     Ok(i) => i
     Err(e) => return Err("failed to probe clip '" + path + "': " + e.message())
@@ -923,16 +998,111 @@ fn probe_unique_video_timing(path : String) -> Result[(Int, Int64, Int64), Strin
     return Err("clip '" + path + "' has " + matched.length().to_string() + " video streams (ambiguous; expected exactly 1)")
   }
   let st = matched[0]
-  let frame_us = if st.fps_num > 0 && st.fps_den > 0 {
-    (st.fps_den.to_int64() * 1000000L + st.fps_num.to_int64() / 2L) / st.fps_num.to_int64()
+  let fps_num = if st.fps_num > 0 && st.fps_den > 0 { st.fps_num.to_int64() } else { 0L }
+  let fps_den = if st.fps_num > 0 && st.fps_den > 0 { st.fps_den.to_int64() } else { 0L }
+  let frame_us = if fps_num > 0L && fps_den > 0L {
+    match rational_frames_to_us(1L, fps_num, fps_den) {
+      Some(us) => us
+      None => 33333L
+    }
   } else {
     33333L
   }
-  let dur_us = match st.duration_us {
-    Some(d) if d > 0L => d
-    _ => measure_video_stream_duration_us(path, st.index, frame_us)?
+  Ok((st.index, frame_us))
+}
+
+// Single-source-of-truth video duration measurement on the already-remuxed output file.
+// Uses stream metadata `duration_us` when present (never container duration); otherwise
+// inspects video packet headers (`data=false`) for a strictly CFR schedule, falling back to
+// full frame-span measurement when VFR or reordered.
+fn measure_remuxed_video_duration_us(path : String) -> Result[Int64, String] {
+  let info = match ffmpeg::probe(path) {
+    Ok(i) => i
+    Err(e) => return Err("failed to probe remuxed output '" + path + "': " + e.message())
   }
-  Ok((st.index, dur_us, frame_us))
+  let mut matched : Array[ffmpeg::StreamInfo] = []
+  for st in info.streams {
+    if st.kind == ffmpeg::StreamKind::Video && !st.attached_picture {
+      matched.push(st)
+    }
+  }
+  if matched.length() != 1 {
+    return Err("remuxed output '" + path + "' has " + matched.length().to_string() + " selectable video streams (expected 1)")
+  }
+  let st = matched[0]
+  let fps_num = if st.fps_num > 0 && st.fps_den > 0 { st.fps_num.to_int64() } else { 0L }
+  let fps_den = if st.fps_num > 0 && st.fps_den > 0 { st.fps_den.to_int64() } else { 0L }
+  let frame_us = if fps_num > 0L && fps_den > 0L {
+    match rational_frames_to_us(1L, fps_num, fps_den) {
+      Some(us) => us
+      None => 33333L
+    }
+  } else {
+    33333L
+  }
+  match st.duration_us {
+    Some(d) if d > 0L => return Ok(d)
+    _ => ()
+  }
+  if fps_num > 0L && fps_den > 0L {
+    let pr = match ffmpeg::PacketReader::open(
+      ffmpeg::Source::File(path),
+      stream=Some(st.index),
+      start_us=None,
+      end_us=None,
+      data=false,
+    ) {
+      Ok(v) => v
+      Err(e) => return Err("failed to inspect remuxed video packets of '" + path + "': " + e.message())
+    }
+    let mut k = 0L
+    let mut is_cfr = true
+    while true {
+      match pr.next() {
+        Ok(Some(pkt)) => {
+          if pkt.kind != ffmpeg::StreamKind::Video {
+            continue
+          }
+          let pts = match pkt.pts_us {
+            Some(p) => p
+            None => { is_cfr = false; break }
+          }
+          match pkt.dts_us {
+            Some(d) => {
+              if d != pts {
+                is_cfr = false
+                break
+              }
+            }
+            None => { is_cfr = false; break }
+          }
+          let exp_us = match rational_frames_to_us(k, fps_num, fps_den) {
+            Some(v) => v
+            None => { is_cfr = false; break }
+          }
+          let delta = if pts > exp_us { pts - exp_us } else { exp_us - pts }
+          if delta > 2000L {
+            is_cfr = false
+            break
+          }
+          k = k + 1L
+        }
+        Ok(None) => break
+        Err(e) => {
+          let _ = pr.close()
+          return Err("failed while inspecting remuxed video packets of '" + path + "': " + e.message())
+        }
+      }
+    }
+    let _ = pr.close()
+    if is_cfr && k > 0L {
+      match rational_frames_to_us(k, fps_num, fps_den) {
+        Some(exact_us) => return Ok(exact_us)
+        None => ()
+      }
+    }
+  }
+  measure_video_stream_duration_us(path, st.index, frame_us)
 }
 
 // Require exactly ONE audio stream; return `(stream_index, duration_us)`.
@@ -995,8 +1165,9 @@ fn check_av_duration_match(
 /// Losslessly concatenate video clips using `ffmpeg::Remuxer` and optionally mux a single
 /// audio track (encoding `.wav` once to AAC M4A for MP4/MOV, Opus WebM for WebM,
 /// or FLAC/PCM16 MKA for Matroska `.mkv`).
-/// Rejects colliding/aliased input/output paths, ambiguous multi-track inputs, and
-/// audio/video stream duration mismatches.
+/// Stages output in the destination directory, validates A/V duration against the actual
+/// remuxed video stream before atomically renaming into `out_path`, and preserves any
+/// pre-existing `out_path` byte-for-byte on error.
 pub fn join_clips(
   w : World,
   inputs : Array[String],
@@ -1017,18 +1188,20 @@ pub fn join_clips(
   }
   check_no_path_collisions(w, all_inputs, [out_path])?
 
-  let mut video_total_us = 0L
+  let is_mp4_like = ends_with_ci(out_path, ".mp4") || ends_with_ci(out_path, ".mov") || ends_with_ci(out_path, ".m4v")
+  let is_webm = ends_with_ci(out_path, ".webm")
+  let is_mkv = ends_with_ci(out_path, ".mkv")
+
   let mut max_frame_us = 0L
   let mut first_v_idx = -1
   let clips : Array[ffmpeg::Clip] = []
   for p in inputs {
-    let (v_idx, dur_us, frame_us) = probe_unique_video_timing(p)?
+    let (v_idx, frame_us) = probe_unique_video_stream(p)?
     if first_v_idx < 0 {
       first_v_idx = v_idx
     } else if v_idx != first_v_idx {
       return Err("clip '" + p + "' has video stream index " + v_idx.to_string() + " != first clip index " + first_v_idx.to_string())
     }
-    video_total_us = video_total_us + dur_us
     if frame_us > max_frame_us {
       max_frame_us = frame_us
     }
@@ -1037,11 +1210,12 @@ pub fn join_clips(
   if max_frame_us <= 0L {
     max_frame_us = 33333L
   }
-  let is_mp4_like = ends_with_ci(out_path, ".mp4") || ends_with_ci(out_path, ".mov") || ends_with_ci(out_path, ".m4v")
-  let is_webm = ends_with_ci(out_path, ".webm")
-  let is_mkv = ends_with_ci(out_path, ".mkv")
-  let mut tmp_dir = ""
+
+  let stage_dir = make_temp_dir_in(w, parent_dir_of(out_path), "join")?
+  let staged_out = stage_dir + "/joined" + ext_of(out_path)
   let mut tmp_audio = ""
+  let mut audio_us = 0L
+  let mut is_raw_pcm_wav = false
   let tracks : Array[ffmpeg::Track] = []
   let mut streams = ffmpeg::Streams::Only([first_v_idx])
   match audio_path {
@@ -1051,7 +1225,7 @@ pub fn join_clips(
     Some(ap) => {
       streams = ffmpeg::Streams::Only([first_v_idx])
       if ends_with_ci(ap, ".wav") {
-        tmp_dir = make_temp_dir(w, "join")?
+        is_raw_pcm_wav = true
         let (a_enc, fmt, ext, br) = if is_mp4_like {
           ("aac", "mp4", ".m4a", 192000L)
         } else if is_webm {
@@ -1063,58 +1237,84 @@ pub fn join_clips(
             ("pcm_s16le", "matroska", ".mka", 0L)
           }
         } else {
-          let _ = fs::remove_dir(w, tmp_dir)
+          cleanup_join_stage(w, "", "", stage_dir)
           return Err("unsupported output container for WAV muxing: " + out_path + " (expected .mp4/.mov/.m4v, .webm, or .mkv)")
         }
-        tmp_audio = tmp_dir + "/mux_audio" + ext
-        let audio_us = match encode_wav_for_mux(w, ap, tmp_audio, a_enc, fmt, br) {
+        tmp_audio = stage_dir + "/mux_audio" + ext
+        audio_us = match encode_wav_for_mux(w, ap, tmp_audio, a_enc, fmt, br) {
           Ok(us) => us
           Err(e) => {
-            let _ = fs::remove_file(w, tmp_audio)
-            let _ = fs::remove_dir(w, tmp_dir)
-            return Err(e)
-          }
-        }
-        match check_av_duration_match(video_total_us, audio_us, max_frame_us, true) {
-          Ok(()) => ()
-          Err(e) => {
-            let _ = fs::remove_file(w, tmp_audio)
-            let _ = fs::remove_dir(w, tmp_dir)
+            cleanup_join_stage(w, tmp_audio, staged_out, stage_dir)
             return Err(e)
           }
         }
         let (mux_a_idx, _mux_dur) = match probe_unique_audio_timing(tmp_audio) {
           Ok(v) => v
           Err(e) => {
-            let _ = fs::remove_file(w, tmp_audio)
-            let _ = fs::remove_dir(w, tmp_dir)
+            cleanup_join_stage(w, tmp_audio, staged_out, stage_dir)
             return Err(e)
           }
         }
         tracks.push(ffmpeg::Track::{ ..ffmpeg::track(tmp_audio), stream: Some(mux_a_idx) })
       } else {
-        let (a_idx, audio_us) = probe_unique_audio_timing(ap)?
-        check_av_duration_match(video_total_us, audio_us, max_frame_us, false)?
+        is_raw_pcm_wav = false
+        let (a_idx, probed_audio_us) = match probe_unique_audio_timing(ap) {
+          Ok(v) => v
+          Err(e) => {
+            cleanup_join_stage(w, tmp_audio, staged_out, stage_dir)
+            return Err(e)
+          }
+        }
+        audio_us = probed_audio_us
         tracks.push(ffmpeg::Track::{ ..ffmpeg::track(ap), stream: Some(a_idx) })
       }
     }
   }
+
   let res = ffmpeg::remux(
-    out_path,
+    staged_out,
     clips,
     streams=streams,
     index_first=index_first && is_mp4_like,
     tracks=tracks,
   )
+  match res {
+    Ok(_) => ()
+    Err(e) => {
+      cleanup_join_stage(w, tmp_audio, staged_out, stage_dir)
+      return Err("remux join failed: " + e.message())
+    }
+  }
+
+  if audio_path.is_some() {
+    let actual_video_us = match measure_remuxed_video_duration_us(staged_out) {
+      Ok(us) => us
+      Err(e) => {
+        cleanup_join_stage(w, tmp_audio, staged_out, stage_dir)
+        return Err(e)
+      }
+    }
+    match check_av_duration_match(actual_video_us, audio_us, max_frame_us, is_raw_pcm_wav) {
+      Ok(()) => ()
+      Err(e) => {
+        cleanup_join_stage(w, tmp_audio, staged_out, stage_dir)
+        return Err(e)
+      }
+    }
+  }
+
   if !tmp_audio.is_empty() {
     let _ = fs::remove_file(w, tmp_audio)
   }
-  if !tmp_dir.is_empty() {
-    let _ = fs::remove_dir(w, tmp_dir)
-  }
-  match res {
-    Ok(_) => Ok(())
-    Err(e) => Err("remux join failed: " + e.message())
+  match fs::rename(w, staged_out, out_path) {
+    Ok(()) => {
+      let _ = fs::remove_dir(w, stage_dir)
+      Ok(())
+    }
+    Err(_) => {
+      cleanup_join_stage(w, "", staged_out, stage_dir)
+      Err("failed to move joined output into place: " + out_path)
+    }
   }
 }
 

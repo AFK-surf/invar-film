@@ -1,0 +1,146 @@
+// Preroll halo & lookahead pure-math scheduler with strict cut-window clamping.
+// Guarantees chunk boundaries never bleed across shot cuts and temporal workers
+// receive exact bounded warmup/lookahead context identical to single-pass runs.
+
+import "film_core"
+
+pub struct HaloStep {
+  pub src_frame : Int
+  pub time_ns : Int64
+  pub dt_ns : Int64
+  pub is_warmup : Bool
+  pub is_lookahead : Bool
+  pub is_cut : Bool
+  pub reset_history : Bool
+}
+
+pub struct HaloPlan {
+  pub chunk_start : Int
+  pub chunk_end : Int
+  pub render_start : Int
+  pub render_end : Int
+  pub steps : Array[HaloStep]
+}
+
+/// True when any declared `CutWindow` sits between consecutive source frames `[prev_t_ns, cur_t_ns]`.
+/// Handles both zero-width point cuts (`start_ns == end_ns`) and interval cuts (`[start_ns, end_ns)`).
+pub fn cut_between(prev_t_ns : Int64, cur_t_ns : Int64, cuts : Array[film_core::CutWindow]) -> Bool {
+  let lo = if prev_t_ns <= cur_t_ns { prev_t_ns } else { cur_t_ns }
+  let hi = if prev_t_ns <= cur_t_ns { cur_t_ns } else { prev_t_ns }
+  for c in cuts {
+    if c.end_ns <= c.start_ns {
+      // Zero-width point cut at `c.start_ns`: blocks crossing from strictly before to at/after it.
+      if c.start_ns > lo && c.start_ns <= hi {
+        return true
+      }
+    } else {
+      // Non-zero interval cut `[c.start_ns, c.end_ns)`.
+      if hi >= c.start_ns && lo < c.end_ns {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn halo_frame_time_ns(
+  frame : Int,
+  fps_num : Int,
+  fps_den : Int,
+  speed : Double,
+) -> Result[Int64, String] {
+  step_time_ns(frame, fps_num, fps_den, speed)
+}
+
+/// Build a chunk halo schedule covering emitted source frames `[chunk_start, chunk_end)`
+/// extended backward by up to `warmup_frames` and forward by up to `lookahead_frames`,
+/// stopping immediately at any cut boundary.
+pub fn compute_halo_plan(
+  total_frames : Int,
+  chunk_start : Int,
+  chunk_end : Int,
+  warmup_frames : Int,
+  lookahead_frames : Int,
+  fps_num : Int,
+  fps_den : Int,
+  speed : Double,
+  cuts : Array[film_core::CutWindow],
+) -> Result[HaloPlan, String] {
+  if total_frames <= 0 {
+    return Err("compute_halo_plan: total_frames must be positive")
+  }
+  if chunk_start < 0 || chunk_end <= chunk_start || chunk_end > total_frames {
+    return Err("compute_halo_plan: invalid chunk range [" + chunk_start.to_string() + ", " + chunk_end.to_string() + ") for total=" + total_frames.to_string())
+  }
+  if warmup_frames < 0 || warmup_frames > 120 {
+    return Err("compute_halo_plan: warmup_frames out of bounds [0, 120]")
+  }
+  if lookahead_frames < 0 || lookahead_frames > 32 {
+    return Err("compute_halo_plan: lookahead_frames out of bounds [0, 32]")
+  }
+  if fps_num <= 0 || fps_den <= 0 {
+    return Err("compute_halo_plan: fps_num and fps_den must be positive")
+  }
+  if !film_core::is_finite(speed) || speed <= 0.0 {
+    return Err("compute_halo_plan: speed must be finite and > 0")
+  }
+
+  let mut render_start = chunk_start
+  while render_start > 0 && (chunk_start - render_start) < warmup_frames {
+    let prev_t = halo_frame_time_ns(render_start - 1, fps_num, fps_den, speed)?
+    let cur_t = halo_frame_time_ns(render_start, fps_num, fps_den, speed)?
+    if cut_between(prev_t, cur_t, cuts) {
+      break
+    }
+    render_start = render_start - 1
+  }
+
+  let mut render_end = chunk_end
+  while render_end < total_frames && (render_end - chunk_end) < lookahead_frames {
+    let prev_t = halo_frame_time_ns(render_end - 1, fps_num, fps_den, speed)?
+    let cur_t = halo_frame_time_ns(render_end, fps_num, fps_den, speed)?
+    if cut_between(prev_t, cur_t, cuts) {
+      break
+    }
+    render_end = render_end + 1
+  }
+
+  let steps : Array[HaloStep] = []
+  let mut prev_t_ns = 0L
+  for f in render_start..<render_end {
+    let t_ns = halo_frame_time_ns(f, fps_num, fps_den, speed)?
+    let is_first = f == render_start
+    let is_cut = if is_first {
+      if f > 0 {
+        let before_t = halo_frame_time_ns(f - 1, fps_num, fps_den, speed)?
+        cut_between(before_t, t_ns, cuts)
+      } else {
+        false
+      }
+    } else {
+      cut_between(prev_t_ns, t_ns, cuts)
+    }
+    let reset_history = is_first || is_cut
+    let dt_ns = if reset_history { 0L } else { t_ns - prev_t_ns }
+    let is_warmup = f < chunk_start
+    let is_lookahead = f >= chunk_end
+    steps.push(HaloStep::{
+      src_frame: f,
+      time_ns: t_ns,
+      dt_ns,
+      is_warmup,
+      is_lookahead,
+      is_cut,
+      reset_history,
+    })
+    prev_t_ns = t_ns
+  }
+
+  Ok(HaloPlan::{
+    chunk_start,
+    chunk_end,
+    render_start,
+    render_end,
+    steps,
+  })
+}

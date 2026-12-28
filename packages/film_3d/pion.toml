@@ -6,6 +6,7 @@ description = "Optional pure-Pion 3D studio rendering and procedural hard-surfac
 
 [dependencies]
 film_core = { path = "../film_core" }
+film_enhance = { path = "../film_enhance" }
 film_stage = { path = "../film_stage" }
 threep = { workspace = true }
 threep_gpu = { workspace = true }

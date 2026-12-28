@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "packages/film_core",
+  "packages/film_enhance",
   "packages/film_audio",
   "packages/film_encode",
   "packages/film_host",

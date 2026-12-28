@@ -4,7 +4,12 @@
 import "film_verify"
 
 pub fn main(w : World) -> Int {
-  let code = film_verify::run_single_film_cli(w, film_spec(), world_args(w))
+  let code = film_verify::run_single_film_cli(
+    w,
+    film_spec(),
+    world_args(w),
+    track3d_driver=Some(track3d_driver()),
+  )
   release_runtime()
   code
 }

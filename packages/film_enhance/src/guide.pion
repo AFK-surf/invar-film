@@ -1,0 +1,536 @@
+// Pure enhancement protocol types, capability negotiation, and fail-closed validation.
+// Zero GPU, FFmpeg, or 3D dependencies.
+
+import "film_core"
+
+#derive(Eq)
+pub enum EnhanceTarget {
+  FullFrame
+  Track3D
+}
+
+pub fn parse_enhance_target(s : String) -> Result[EnhanceTarget, String] {
+  if s == "full" {
+    Ok(EnhanceTarget::FullFrame)
+  } else if s == "3d-only" {
+    Ok(EnhanceTarget::Track3D)
+  } else {
+    Err("unknown enhance target '" + s + "' (expected full|3d-only)")
+  }
+}
+
+pub fn EnhanceTarget::name(self : EnhanceTarget) -> String {
+  match self {
+    FullFrame => "full"
+    Track3D => "3d-only"
+  }
+}
+
+#derive(Eq)
+pub enum PixelFormat {
+  Rgba8
+  Rgba16f
+}
+
+pub fn parse_pixel_format(s : String) -> Result[PixelFormat, String] {
+  if s == "rgba8" {
+    Ok(PixelFormat::Rgba8)
+  } else if s == "rgba16f" {
+    Ok(PixelFormat::Rgba16f)
+  } else {
+    Err("unsupported pixel_format '" + s + "' (expected rgba8|rgba16f)")
+  }
+}
+
+pub fn PixelFormat::name(self : PixelFormat) -> String {
+  match self {
+    Rgba8 => "rgba8"
+    Rgba16f => "rgba16f"
+  }
+}
+
+pub fn PixelFormat::bytes_per_pixel(self : PixelFormat) -> Int {
+  match self {
+    Rgba8 => 4
+    Rgba16f => 8
+  }
+}
+
+pub struct EnhancerCaps {
+  pub name : String
+  pub protocol_version : Int
+  pub kinds : Array[String]
+  pub scale : Double
+  pub fps_mult : Int
+  pub warmup_frames : Int
+  pub lookahead_frames : Int
+  pub pixel_format : PixelFormat
+  pub required_aovs : Array[String]
+  pub deterministic : Bool
+  pub preserves_alpha : Bool
+}
+
+pub struct FrameGuide {
+  pub frame_index : Int
+  pub time_ns : Int64
+  pub dt_ns : Int64
+  pub reset_history : Bool
+  pub is_cut : Bool
+  pub is_warmup : Bool
+  pub is_lookahead : Bool
+  pub render_w : Int
+  pub render_h : Int
+  pub out_w : Int
+  pub out_h : Int
+  pub exposure : Double
+  pub jitter_x : Double
+  pub jitter_y : Double
+  pub fps_num : Int
+  pub fps_den : Int
+}
+
+pub fn frame_guide(
+  frame_index : Int,
+  time_ns : Int64,
+  dt_ns : Int64,
+  render_w : Int,
+  render_h : Int,
+  out_w : Int,
+  out_h : Int,
+  fps_num : Int,
+  fps_den : Int,
+  reset_history : Bool = false,
+  is_cut : Bool = false,
+  is_warmup : Bool = false,
+  is_lookahead : Bool = false,
+  exposure : Double = 1.0,
+  jitter_x : Double = 0.0,
+  jitter_y : Double = 0.0,
+) -> FrameGuide {
+  FrameGuide::{
+    frame_index,
+    time_ns,
+    dt_ns,
+    reset_history,
+    is_cut,
+    is_warmup,
+    is_lookahead,
+    render_w,
+    render_h,
+    out_w,
+    out_h,
+    exposure,
+    jitter_x,
+    jitter_y,
+    fps_num,
+    fps_den,
+  }
+}
+
+pub fn caps_has_kind(caps : EnhancerCaps, target_kind : String) -> Bool {
+  for k in caps.kinds {
+    if k == target_kind {
+      return true
+    }
+  }
+  false
+}
+
+/// Fail-closed validation of worker capabilities for Phase 1.
+pub fn validate_caps(caps : EnhancerCaps) -> Result[Unit, String] {
+  if caps.protocol_version != 1 {
+    return Err("unsupported enhancer protocol version " + caps.protocol_version.to_string() + " (expected 1)")
+  }
+  if caps.name.trim().is_empty() {
+    return Err("enhancer caps.name must not be empty")
+  }
+  if !film_core::is_finite(caps.scale) || caps.scale <= 0.0 || caps.scale > 8.0 {
+    return Err("enhancer scale out of bounds (expected finite (0, 8.0], got " + caps.scale.to_string() + ")")
+  }
+  if caps.fps_mult < 1 || caps.fps_mult > 8 {
+    return Err("enhancer fps_mult out of bounds (expected 1..=8, got " + caps.fps_mult.to_string() + ")")
+  }
+  if caps.warmup_frames < 0 || caps.warmup_frames > 120 {
+    return Err("enhancer warmup_frames out of bounds (expected 0..=120, got " + caps.warmup_frames.to_string() + ")")
+  }
+  if caps.lookahead_frames < 0 || caps.lookahead_frames > 32 {
+    return Err("enhancer lookahead_frames out of bounds (expected 0..=32, got " + caps.lookahead_frames.to_string() + ")")
+  }
+  if caps.pixel_format != PixelFormat::Rgba8 {
+    return Err("Phase 1 enhancer requires pixel_format='rgba8' (worker declared '" + caps.pixel_format.name() + "')")
+  }
+  for aov in caps.required_aovs {
+    if aov != "color_rgba8" {
+      return Err("Phase 1 enhancer does not provide required AOV '" + aov + "' (supported: color_rgba8)")
+    }
+  }
+  Ok(())
+}
+
+/// Refuse combining frame generation (`fps_mult > 1` or kind `"frame_gen"`) with shutter motion blur.
+pub fn validate_enhancer_shutter(caps : EnhancerCaps, shutter_samples : Int) -> Result[Unit, String] {
+  if shutter_samples > 1 && (caps.fps_mult > 1 || caps_has_kind(caps, "frame_gen")) {
+    return Err(
+      "enhancer '" + caps.name + "' performs frame generation (fps_mult=" +
+      caps.fps_mult.to_string() + ") and cannot be combined with --shutter " +
+      shutter_samples.to_string() + " (> 1)",
+    )
+  }
+  Ok(())
+}
+
+/// Refuse `--transparent` when the enhancer worker does not preserve alpha.
+pub fn validate_enhancer_transparent(caps : EnhancerCaps, transparent : Bool) -> Result[Unit, String] {
+  if transparent && !caps.preserves_alpha {
+    return Err("enhancer '" + caps.name + "' does not preserve alpha and cannot be used with --transparent")
+  }
+  Ok(())
+}
+
+/// Compute rounded output pixel dimension `round(base * scale)` with overflow/bounds checks.
+pub fn scale_dim(base : Int, scale : Double) -> Result[Int, String] {
+  if base <= 0 || !film_core::is_finite(scale) || scale <= 0.0 || scale > 8.0 {
+    return Err("invalid dimension or scale for enhancer")
+  }
+  let v = base.to_double() * scale + 0.5
+  if !film_core::is_finite(v) || v < 0.0 || v > 2147483647.0 {
+    return Err("scaled dimension out of bounds [1, 32768]")
+  }
+  let r = v.to_int()
+  if r < 1 || r > 32768 {
+    return Err("scaled dimension out of bounds [1, 32768]")
+  }
+  Ok(r)
+}
+
+/// Compute reduced 3D internal render dimension `max(1, round(display / scale))`.
+pub fn inverse_scale_dim(display : Int, scale : Double) -> Result[Int, String] {
+  if display <= 0 || !film_core::is_finite(scale) || scale <= 0.0 || scale > 8.0 {
+    return Err("invalid display dimension or scale for 3D-only enhancer")
+  }
+  let v = display.to_double() / scale + 0.5
+  if !film_core::is_finite(v) || v < 0.0 || v > 2147483647.0 {
+    return Err("inverse-scaled 3D render dimension out of bounds")
+  }
+  let raw = v.to_int()
+  let r = if raw < 1 { 1 } else { raw }
+  if r > 32768 {
+    return Err("inverse-scaled 3D render dimension out of bounds [1, 32768]")
+  }
+  Ok(r)
+}
+
+/// Single-rounded timestamp for logical source frame `src_frame` at playback `speed`.
+pub fn step_time_ns(
+  src_frame : Int,
+  fps_num : Int,
+  fps_den : Int,
+  speed : Double,
+) -> Result[Int64, String] {
+  if src_frame < 0 || fps_num <= 0 || fps_den <= 0 || !film_core::is_finite(speed) || speed <= 0.0 {
+    return Err("invalid arguments for step_time_ns")
+  }
+  if speed == 1.0 {
+    return film_core::checked_frame_time_ns(src_frame, fps_num, fps_den)
+  }
+  let ns = (src_frame.to_double() * fps_den.to_double() * 1000000000.0 * speed) / fps_num.to_double()
+  if !film_core::is_finite(ns) || ns < 0.0 || ns > 9.0e18 {
+    return Err("frame timestamp overflow at speed=" + speed.to_string())
+  }
+  Ok((ns + 0.5).to_int64())
+}
+
+/// Single-rounded effective period between consecutive source frames at playback `speed`.
+pub fn step_period_ns(fps_num : Int, fps_den : Int, speed : Double) -> Result[Int64, String] {
+  if fps_num <= 0 || fps_den <= 0 || !film_core::is_finite(speed) || speed <= 0.0 {
+    return Err("invalid arguments for step_period_ns")
+  }
+  if speed == 1.0 {
+    return film_core::checked_frame_time_ns(1, fps_num, fps_den)
+  }
+  let ns = (fps_den.to_double() * 1000000000.0 * speed) / fps_num.to_double()
+  if !film_core::is_finite(ns) || ns < 0.0 || ns > 9.0e18 {
+    return Err("step period overflow at speed=" + speed.to_string())
+  }
+  let rounded = (ns + 0.5).to_int64()
+  Ok(if rounded < 1L { 1L } else { rounded })
+}
+
+/// Single-rounded global subframe timestamp for `(src_frame, sub_idx)` on the retimed timeline.
+/// Uses exact rational calculation across `fps_num * fps_mult` so consecutive subframes never drift.
+pub fn subframe_time_ns(
+  src_frame : Int,
+  sub_idx : Int,
+  fps_num : Int,
+  fps_den : Int,
+  fps_mult : Int,
+  speed : Double,
+) -> Result[Int64, String] {
+  if src_frame < 0 || fps_mult < 1 || sub_idx < 0 || sub_idx >= fps_mult {
+    return Err("invalid subframe index for subframe_time_ns")
+  }
+  if fps_num <= 0 || fps_den <= 0 || !film_core::is_finite(speed) || speed <= 0.0 {
+    return Err("invalid fps/speed for subframe_time_ns")
+  }
+  let eff_fps_num_i64 = film_core::checked_mul_i64(fps_num.to_int64(), fps_mult.to_int64())?
+  if eff_fps_num_i64 <= 0L || eff_fps_num_i64 > 2147483647L {
+    return Err("enhanced output fps_num overflows Int32")
+  }
+  let g_i64 = film_core::checked_add_i64(
+    film_core::checked_mul_i64(src_frame.to_int64(), fps_mult.to_int64())?,
+    sub_idx.to_int64(),
+  )?
+  if g_i64 < 0L || g_i64 > 2147483647L {
+    return Err("enhanced global frame index overflows Int32")
+  }
+  if speed == 1.0 {
+    return film_core::checked_frame_time_ns(g_i64.to_int(), eff_fps_num_i64.to_int(), fps_den)
+  }
+  let ns = (g_i64.to_double() * fps_den.to_double() * 1000000000.0 * speed) / eff_fps_num_i64.to_double()
+  if !film_core::is_finite(ns) || ns < 0.0 || ns > 9.0e18 {
+    return Err("subframe timestamp overflow at speed=" + speed.to_string())
+  }
+  Ok((ns + 0.5).to_int64())
+}
+
+/// Maximum allowed drift between a worker-reported frame timestamp and the host's
+/// authoritative single-rounded rational timestamp `canon_t` (0.1 ms).
+pub let worker_time_tolerance_ns : Int64 = 100000L
+
+/// Return a sorted, deduplicated copy of a string list for order-insensitive capability checks.
+pub fn normalize_string_set(xs : Array[String]) -> Array[String] {
+  let tmp : Array[String] = []
+  for x in xs {
+    tmp.push(x)
+  }
+  for i in 1..<tmp.length() {
+    let key = tmp[i]
+    let mut j = i
+    while j > 0 && tmp[j - 1] > key {
+      tmp[j] = tmp[j - 1]
+      j = j - 1
+    }
+    tmp[j] = key
+  }
+  let out : Array[String] = []
+  for s in tmp {
+    if out.length() == 0 || out[out.length() - 1] != s {
+      out.push(s)
+    }
+  }
+  out
+}
+
+fn string_set_eq(a : Array[String], b : Array[String]) -> Bool {
+  let na = normalize_string_set(a)
+  let nb = normalize_string_set(b)
+  if na.length() != nb.length() {
+    return false
+  }
+  for i in 0..<na.length() {
+    if na[i] != nb[i] {
+      return false
+    }
+  }
+  true
+}
+
+/// Compare two enhancer capability declarations across every protocol field,
+/// normalizing unordered string lists (`kinds`, `required_aovs`).
+pub fn caps_equal(a : EnhancerCaps, b : EnhancerCaps) -> Bool {
+  a.protocol_version == b.protocol_version &&
+  a.name == b.name &&
+  a.scale == b.scale &&
+  a.fps_mult == b.fps_mult &&
+  a.warmup_frames == b.warmup_frames &&
+  a.lookahead_frames == b.lookahead_frames &&
+  a.pixel_format == b.pixel_format &&
+  a.deterministic == b.deterministic &&
+  a.preserves_alpha == b.preserves_alpha &&
+  string_set_eq(a.kinds, b.kinds) &&
+  string_set_eq(a.required_aovs, b.required_aovs)
+}
+
+/// Strictly validates `(frame_index, sub_idx, time_ns)` ordering and completeness across
+/// `process_frame` and `flush` batches so dropped/duplicated/reordered frames can never cancel out.
+/// Clock contract: the host's single-rounded rational `canon_t` is authoritative for encoding and
+/// proof hashing; worker-reported `time_ns` must stay strictly monotonic and within
+/// `±worker_time_tolerance_ns` (0.1 ms) of `canon_t`.
+pub struct EmitOrderTracker {
+  pub render_start : Int
+  pub render_end : Int
+  pub chunk_start : Int
+  pub chunk_end : Int
+  pub fps_mult : Int
+  pub fps_num : Int
+  pub fps_den : Int
+  pub speed : Double
+  pub mut next_src_frame : Int
+  pub mut next_sub : Int
+  pub mut has_emitted : Bool
+  pub mut last_time_ns : Int64
+  pub mut emitted_in_chunk : Int
+}
+
+pub fn EmitOrderTracker::new(
+  render_start : Int,
+  render_end : Int,
+  chunk_start : Int,
+  chunk_end : Int,
+  fps_mult : Int,
+  fps_num : Int,
+  fps_den : Int,
+  speed : Double,
+) -> Result[EmitOrderTracker, String] {
+  if render_start < 0 || render_end <= render_start {
+    return Err("EmitOrderTracker: invalid render range")
+  }
+  if chunk_start < render_start || chunk_end <= chunk_start || chunk_end > render_end {
+    return Err("EmitOrderTracker: invalid chunk range")
+  }
+  if fps_mult < 1 || fps_mult > 8 {
+    return Err("EmitOrderTracker: invalid fps_mult")
+  }
+  if fps_num <= 0 || fps_den <= 0 || !film_core::is_finite(speed) || speed <= 0.0 {
+    return Err("EmitOrderTracker: invalid fps/speed")
+  }
+  Ok(EmitOrderTracker::{
+    render_start,
+    render_end,
+    chunk_start,
+    chunk_end,
+    fps_mult,
+    fps_num,
+    fps_den,
+    speed,
+    next_src_frame: render_start,
+    next_sub: 0,
+    has_emitted: false,
+    last_time_ns: -1L,
+    emitted_in_chunk: 0,
+  })
+}
+
+/// Number of un-emitted subframes strictly before source frame `src_frame`.
+pub fn EmitOrderTracker::remaining_before(self : EmitOrderTracker, src_frame : Int) -> Int {
+  if src_frame <= self.next_src_frame {
+    return 0
+  }
+  let diff = src_frame - self.next_src_frame
+  let rem = diff * self.fps_mult - self.next_sub
+  if rem < 0 { 0 } else { rem }
+}
+
+/// Total number of un-emitted subframes remaining in the planned range.
+pub fn EmitOrderTracker::remaining_subframes(self : EmitOrderTracker) -> Int {
+  self.remaining_before(self.render_end)
+}
+
+/// Validate one emitted frame and return `(in_chunk, sub_idx, canonical_time_ns)`.
+/// Clock contract: `canon_t` (host single-rounded rational clock) is authoritative;
+/// `worker_time_ns` must be non-negative, strictly monotonic, and within
+/// `±worker_time_tolerance_ns` (0.1 ms) of `canon_t`.
+pub fn EmitOrderTracker::accept(
+  self : EmitOrderTracker,
+  frame_index : Int,
+  worker_time_ns : Int64,
+) -> Result[(Bool, Int, Int64), String] {
+  if self.next_src_frame >= self.render_end {
+    return Err(
+      "enhancer emitted unexpected extra frame " + frame_index.to_string() +
+      " after planned end " + (self.render_end - 1).to_string(),
+    )
+  }
+  if frame_index != self.next_src_frame {
+    return Err(
+      "enhancer frame order mismatch: got frame " + frame_index.to_string() +
+      ", expected frame " + self.next_src_frame.to_string() +
+      " (subframe " + self.next_sub.to_string() + ")",
+    )
+  }
+  if worker_time_ns < 0L {
+    return Err(
+      "enhancer emitted negative timestamp " + worker_time_ns.to_string() +
+      " for frame " + frame_index.to_string(),
+    )
+  }
+  if self.has_emitted && worker_time_ns <= self.last_time_ns {
+    return Err(
+      "enhancer emitted non-monotonic timestamp " + worker_time_ns.to_string() +
+      " <= " + self.last_time_ns.to_string() +
+      " at frame " + frame_index.to_string() +
+      " subframe " + self.next_sub.to_string(),
+    )
+  }
+  let sub = self.next_sub
+  let canon_t = subframe_time_ns(
+    frame_index,
+    sub,
+    self.fps_num,
+    self.fps_den,
+    self.fps_mult,
+    self.speed,
+  )?
+  let clock_diff = if worker_time_ns > canon_t {
+    worker_time_ns - canon_t
+  } else {
+    canon_t - worker_time_ns
+  }
+  if clock_diff > worker_time_tolerance_ns {
+    return Err(
+      "enhancer timestamp drift exceeds 0.1ms tolerance at frame " +
+      frame_index.to_string() + " subframe " + sub.to_string() +
+      ": worker_time_ns=" + worker_time_ns.to_string() +
+      ", canonical_time_ns=" + canon_t.to_string(),
+    )
+  }
+  self.has_emitted = true
+  self.last_time_ns = worker_time_ns
+  let in_chunk = frame_index >= self.chunk_start && frame_index < self.chunk_end
+  if in_chunk {
+    self.emitted_in_chunk = self.emitted_in_chunk + 1
+  }
+  if sub + 1 >= self.fps_mult {
+    self.next_sub = 0
+    self.next_src_frame = self.next_src_frame + 1
+  } else {
+    self.next_sub = sub + 1
+  }
+  Ok((in_chunk, sub, canon_t))
+}
+
+/// Assert that all source frames strictly before `expected_next_src_frame` (and all their subframes)
+/// have been completely emitted. Used before mid-stream cut resets.
+pub fn EmitOrderTracker::verify_up_to(
+  self : EmitOrderTracker,
+  expected_next_src_frame : Int,
+) -> Result[Unit, String] {
+  if self.next_src_frame != expected_next_src_frame || self.next_sub != 0 {
+    return Err(
+      "enhancer incomplete emission before frame " + expected_next_src_frame.to_string() +
+      ": cursor at frame " + self.next_src_frame.to_string() +
+      " subframe " + self.next_sub.to_string(),
+    )
+  }
+  Ok(())
+}
+
+/// Assert that the entire planned range and exact output chunk count were emitted cleanly.
+pub fn EmitOrderTracker::finish(self : EmitOrderTracker) -> Result[Unit, String] {
+  if self.next_src_frame != self.render_end || self.next_sub != 0 {
+    return Err(
+      "enhancer did not emit full planned range [" + self.render_start.to_string() +
+      ", " + self.render_end.to_string() + "): stopped at frame " +
+      self.next_src_frame.to_string() + " subframe " + self.next_sub.to_string(),
+    )
+  }
+  let expected_chunk = (self.chunk_end - self.chunk_start) * self.fps_mult
+  if self.emitted_in_chunk != expected_chunk {
+    return Err(
+      "enhancer emitted " + self.emitted_in_chunk.to_string() +
+      " frames for chunk [" + self.chunk_start.to_string() + ", " +
+      self.chunk_end.to_string() + "), expected " + expected_chunk.to_string(),
+    )
+  }
+  Ok(())
+}

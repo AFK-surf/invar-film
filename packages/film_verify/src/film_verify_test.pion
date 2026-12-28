@@ -2016,3 +2016,178 @@ test "qa R11-4: energy-weighted Dice similarity rejects -80ms residual echo and 
     assert((s.local_max_offset_ms - sh).abs() <= 2.0, "R11-8 P1-2 expected +" + fmt_fixed(sh, 0) + "ms, got " + fmt_fixed(s.local_max_offset_ms, 1))
   }
 }
+
+test "compute_psnr_ssim, parse_cuts_ms, and enhance collision guard" (w : World) {
+  let w_px = 16
+  let h_px = 16
+  let n = w_px * h_px * 4
+  let a = Bytes::new(n)
+  let b = Bytes::new(n)
+  for i in 0..<(w_px * h_px) {
+    let off = i * 4
+    let v = ((i * 13) & 0xFF).to_byte()
+    a[off] = v; a[off + 1] = ((i * 7 + 20) & 0xFF).to_byte(); a[off + 2] = ((i * 5 + 40) & 0xFF).to_byte(); a[off + 3] = b'\xff'
+    b[off] = a[off]; b[off + 1] = a[off + 1]; b[off + 2] = a[off + 2]; b[off + 3] = a[off + 3]
+  }
+  let m_eq = match compute_psnr_ssim(w_px, h_px, a, b) {
+    Ok(m) => m
+    Err(e) => { assert(false, e); return }
+  }
+  assert(m_eq.exact_match && m_eq.psnr_db == 100.0 && m_eq.ssim == 1.0)
+
+  // Slight +/- 1 LSB perturbation on a few pixels stays well above perceptual thresholds (38 dB / 0.98)
+  for k in 0..<16 {
+    let off = (k * 13) * 4
+    let cur = b[off].to_int() & 0xFF
+    b[off] = (if cur < 255 { cur + 1 } else { cur - 1 }).to_byte()
+  }
+  let m_tiny = match compute_psnr_ssim(w_px, h_px, a, b) {
+    Ok(m) => m
+    Err(e) => { assert(false, e); return }
+  }
+  assert(!m_tiny.exact_match && m_tiny.psnr_db >= 45.0 && m_tiny.ssim >= 0.999,
+    "expected high PSNR/SSIM for tiny perturbation, got psnr=" + fmt_fixed(m_tiny.psnr_db, 2) + " ssim=" + fmt_fixed(m_tiny.ssim, 4))
+
+  // Severe corruption fails perceptual thresholds cleanly
+  for i in 0..<(w_px * h_px) {
+    let off = i * 4
+    b[off] = (255 - (a[off].to_int() & 0xFF)).to_byte()
+    b[off + 1] = (255 - (a[off + 1].to_int() & 0xFF)).to_byte()
+    b[off + 2] = (255 - (a[off + 2].to_int() & 0xFF)).to_byte()
+  }
+  let m_bad = match compute_psnr_ssim(w_px, h_px, a, b) {
+    Ok(m) => m
+    Err(e) => { assert(false, e); return }
+  }
+  assert(!m_bad.exact_match && m_bad.psnr_db < 20.0 && m_bad.ssim < 0.5)
+
+  // parse_cuts_ms preserves sub-millisecond precision (single rounding) and rejects invalid/overflowing values
+  let cuts = match parse_cuts_ms("0, 16.666667, 1250.5") {
+    Ok(cs) => cs
+    Err(e) => { assert(false, e); return }
+  }
+  assert(cuts.length() == 3)
+  assert(cuts[0].start_ns == 0L)
+  assert(cuts[1].start_ns == 16666667L, "expected 16666667L, got " + cuts[1].start_ns.to_string())
+  assert(cuts[2].start_ns == 1250500000L, "expected 1250500000L, got " + cuts[2].start_ns.to_string())
+  assert(parse_cuts_ms("-5").is_err())
+  assert(parse_cuts_ms("abc").is_err())
+  assert(parse_cuts_ms("NaN").is_err())
+  assert(parse_cuts_ms("inf").is_err())
+  assert(parse_cuts_ms("1e15").is_err())
+
+  // P1-2: 80x80 opaque gray checkerboard (120/136) with 2 of 100 8x8 windows inverted
+  // must average signed window SSIM (~0.972415 < 0.98) rather than clamping negative windows to 0.
+  let cw = 80
+  let ch = 80
+  let cb_a = Bytes::new(cw * ch * 4)
+  let cb_b = Bytes::new(cw * ch * 4)
+  for y in 0..<ch {
+    for x in 0..<cw {
+      let off = (y * cw + x) * 4
+      let is_hi = ((x + y) % 2) == 0
+      let va = if is_hi { 136 } else { 120 }
+      let flip = (y < 8 && x < 16)
+      let vb = if flip { if is_hi { 120 } else { 136 } } else { va }
+      cb_a[off] = va.to_byte(); cb_a[off + 1] = va.to_byte(); cb_a[off + 2] = va.to_byte(); cb_a[off + 3] = b'\xff'
+      cb_b[off] = vb.to_byte(); cb_b[off + 1] = vb.to_byte(); cb_b[off + 2] = vb.to_byte(); cb_b[off + 3] = b'\xff'
+    }
+  }
+  let m_cb = match compute_psnr_ssim(cw, ch, cb_a, cb_b) {
+    Ok(m) => m
+    Err(e) => { assert(false, e); return }
+  }
+  assert(m_cb.psnr_db > 40.5 && m_cb.psnr_db < 41.5, "unexpected checkerboard psnr=" + fmt_fixed(m_cb.psnr_db, 3))
+  assert(m_cb.ssim < 0.98 && m_cb.ssim > 0.97, "expected signed-mean ssim ~0.9724, got " + fmt_fixed(m_cb.ssim, 5))
+
+  // P1-3: proof caps drift detection (including kinds & required_aovs) and subframe hash sensitivity
+  let base_caps = film_enhance::EnhancerCaps::{
+    name: "w",
+    protocol_version: 1,
+    kinds: ["passthrough", "upscale"],
+    scale: 2.0,
+    fps_mult: 2,
+    warmup_frames: 0,
+    lookahead_frames: 1,
+    pixel_format: film_enhance::PixelFormat::Rgba8,
+    required_aovs: ["color_rgba8"],
+    deterministic: true,
+    preserves_alpha: true,
+  }
+  let c1 = ProofEnhancerCaps::{ caps: base_caps, out_w: 64, out_h: 64 }
+  let c_reord = ProofEnhancerCaps::{ caps: film_enhance::EnhancerCaps::{ ..base_caps, kinds: ["upscale", "passthrough", "upscale"] }, out_w: 64, out_h: 64 }
+  let c2 = ProofEnhancerCaps::{ caps: film_enhance::EnhancerCaps::{ ..base_caps, deterministic: false }, out_w: 64, out_h: 64 }
+  let c3 = ProofEnhancerCaps::{ caps: film_enhance::EnhancerCaps::{ ..base_caps, fps_mult: 1 }, out_w: 64, out_h: 64 }
+  let c4 = ProofEnhancerCaps::{ caps: film_enhance::EnhancerCaps::{ ..base_caps, kinds: ["frame_gen"] }, out_w: 64, out_h: 64 }
+  let c5 = ProofEnhancerCaps::{ caps: film_enhance::EnhancerCaps::{ ..base_caps, required_aovs: [] }, out_w: 64, out_h: 64 }
+  assert(check_proof_caps_match(c1, c1).is_ok())
+  assert(check_proof_caps_match(c1, c_reord).is_ok())
+  assert(check_proof_caps_match(c1, c2).is_err())
+  assert(check_proof_caps_match(c1, c3).is_err())
+  assert(check_proof_caps_match(c1, c4).is_err())
+  assert(check_proof_caps_match(c1, c5).is_err())
+  // P2-3: exact 32768 allowed, 32769 rejected
+  assert(checked_spec_pixel_dim(32768.0, 1.0, "width") == Ok(32768))
+  assert(checked_spec_pixel_dim(32769.0, 1.0, "width").is_err())
+  // P1-5: transparent VP9 selects libvpx-vp9 explicitly
+  if ffmpeg::has_decoder("libvpx-vp9") {
+    assert(select_transparent_video_decoder("vp9") == Ok("libvpx-vp9"))
+  }
+  let sh0 = hash_proof_subframe(0, 0L, a)
+  let sh1 = hash_proof_subframe(1, 0L, a)
+  let sh2 = hash_proof_subframe(0, 16666667L, a)
+  assert(sh0 != sh1 && sh0 != sh2 && sh1 != sh2)
+
+  // enhance_video_file refuses input/worker path collisions and invalid transparent profiles
+  let dir = match film_encode::make_temp_dir(w, "fv-enh-col") { Ok(d) => d, Err(e) => { assert(false, e); return } }
+  let in_p = dir + "/same.mp4"
+  let worker_p = dir + "/worker_sentinel"
+  let _ = fs::write_file(w, in_p, Bytes::new(4))
+  let _ = fs::write_file(w, worker_p, Bytes::new(4))
+  assert(enhance_video_file(w, in_p, in_p, [worker_p]).is_err())
+  assert(enhance_video_file(w, in_p, worker_p, [worker_p]).is_err())
+  assert(enhance_video_file(w, in_p, dir + "/out.mp4", [worker_p], profile=film_encode::EncodeProfile::High, transparent=true).is_err())
+
+  // P1-6: non-zero A/V presentation offset (video +50ms, audio 0ms) is rejected before overwriting output
+  let off_mkv = dir + "/offset50.mkv"
+  let off_sent = dir + "/off_sent.mkv"
+  let off_body = "OFFSET_SENTINEL"
+  let _ = fs::write_file(w, off_sent, off_body.to_bytes())
+  let off_cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    video: Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=64, height=64, fps=20), encoder: "ffv1", variable_rate: true }),
+    audio: [ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(sample_rate=48000, channels=2), sample_format: ffmpeg::SampleFormat::I16, encoder: "pcm_s16le" }],
+  }
+  match ffmpeg::Writer::open(off_mkv, off_cfg) {
+    Ok(wr) => {
+      let px = Bytes::new(64 * 64 * 4)
+      let pcm = Bytes::new(48000 * 2 * 2 / 2)
+      let mut wrote_ok = true
+      for i in 0..<10 {
+        if wr.write_video_at(px, 50000L + i.to_int64() * 50000L).is_err() { wrote_ok = false }
+      }
+      if wr.write_audio(pcm).is_err() { wrote_ok = false }
+      if wr.finish().is_err() { wrote_ok = false }
+      let _ = wr.close()
+      assert(wrote_ok, "failed writing offset50.mkv fixture")
+      match enhance_video_file(w, off_mkv, off_sent, [worker_p], profile=film_encode::EncodeProfile::Lossless) {
+        Ok(_) => assert(false, "expected +50ms video/audio offset MKV to be rejected")
+        Err(e) => assert(e.contains("not zero-aligned"), "unexpected offset error: " + e)
+      }
+      match fs::read_to_string(w, off_sent) {
+        Ok(got) => assert(got == off_body, "offset sentinel file was modified!")
+        Err(_) => assert(false, "offset sentinel file was deleted!")
+      }
+    }
+    Err(e) => assert(false, "failed opening offset50.mkv: " + e.message())
+  }
+  let _ = fs::remove_file(w, off_mkv)
+  let _ = fs::remove_file(w, off_sent)
+  let _ = fs::remove_file(w, in_p)
+  let _ = fs::remove_file(w, worker_p)
+  let _ = fs::remove_dir(w, dir)
+
+  // catalog lists enhance, worker-ref, and film_enhance primitives
+  let cat = catalog_json()
+  assert(cat.contains("\"enhance\"") && cat.contains("\"worker-ref\"") && cat.contains("\"EnhancerSession\""))
+}

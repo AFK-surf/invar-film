@@ -1030,3 +1030,68 @@ test "project_to_2d caps narrow orthographic slice tolerances to frustum span" {
     }
   }
 }
+
+test "Studio3D decouples display_width/display_height and defaults them to width/height" {
+  let studio = match Studio3D::new(64, 48) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  assert(studio.width == 64 && studio.height == 48)
+  assert(studio.display_width == 64 && studio.display_height == 48)
+  assert(!studio.has_enhancer())
+  match studio.resize(96, 72) {
+    Ok(()) => ()
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  assert(studio.width == 96 && studio.height == 72)
+  assert(studio.display_width == 96 && studio.display_height == 72)
+  assert(studio.detach_enhancer().is_ok())
+  assert(studio.display_width == 96 && studio.display_height == 72)
+  studio.dispose()
+}
+
+test "Studio3D attach_enhancer locks resize, rejects double attach, and detach restores dims" (w : World) {
+  let studio = match Studio3D::new(64, 48) {
+    Ok(s) => s
+    Err(e) => { assert(false, e); return }
+  }
+  let hello_sh = "printf '%s\\n' '{\"ok\":true,\"name\":\"mock\",\"protocol\":1,\"kinds\":[\"upscale\"],\"scale\":2.0,\"fps_mult\":1,\"warmup\":0,\"lookahead\":0,\"pixel_format\":\"rgba8\",\"aovs\":[],\"deterministic\":true,\"preserves_alpha\":true}'; cat >/dev/null"
+  let session = match film_enhance::EnhancerSession::start(w, ["env", "sh", "-c", hello_sh], timeout_ms=5000) {
+    Ok(s) => s
+    Err(e) => { studio.dispose(); assert(false, e); return }
+  }
+  // Invalid render dims must fail without corrupting Studio3D dimensions.
+  match studio.attach_enhancer(w, session, 0, 24, 64, 48, false) {
+    Ok(()) => { session.close(w); studio.dispose(); assert(false, "expected invalid render_w to fail"); return }
+    Err(_) => ()
+  }
+  assert(studio.width == 64 && studio.height == 48 && !studio.has_enhancer())
+  match studio.attach_enhancer(w, session, 32, 24, 64, 48, false) {
+    Ok(()) => ()
+    Err(e) => { session.close(w); studio.dispose(); assert(false, e); return }
+  }
+  assert(studio.has_enhancer())
+  assert(studio.width == 32 && studio.height == 24)
+  assert(studio.display_width == 64 && studio.display_height == 48)
+  // External resize while attached must fail closed.
+  match studio.resize(80, 60) {
+    Ok(()) => { let _ = studio.detach_enhancer(); session.close(w); studio.dispose(); assert(false, "expected resize while attached to fail"); return }
+    Err(_) => ()
+  }
+  assert(studio.width == 32 && studio.height == 24)
+  // Double attach must fail closed.
+  match studio.attach_enhancer(w, session, 16, 12, 32, 24, false) {
+    Ok(()) => { let _ = studio.detach_enhancer(); session.close(w); studio.dispose(); assert(false, "expected double attach to fail"); return }
+    Err(_) => ()
+  }
+  // Detach restores exact original render and display dimensions.
+  match studio.detach_enhancer() {
+    Ok(()) => ()
+    Err(e) => { session.close(w); studio.dispose(); assert(false, e); return }
+  }
+  assert(!studio.has_enhancer())
+  assert(studio.width == 64 && studio.height == 48)
+  assert(studio.display_width == 64 && studio.display_height == 48)
+  assert(session.close_checked(w).is_ok())
+  studio.dispose()
+}

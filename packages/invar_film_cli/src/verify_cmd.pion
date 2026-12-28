@@ -1,6 +1,7 @@
 // Studio CLI subcommands backed by `film_verify`:
 // verify, inspect, state-diff, scout, frames, sheet, diff, lab, qa, proof, catalog, project.
 
+import "film_enhance"
 import "film_verify"
 
 fn parse_single_frame(raw : String) -> Result[Int, String] {
@@ -205,4 +206,27 @@ fn cmd_project(w : World, args : Array[String]) -> Int {
     }
     Err(e) => { println_out(w, "error: " + e); 1 }
   }
+}
+
+fn cmd_enhance(w : World, args : Array[String]) -> Int {
+  film_verify::run_enhance_args(w, args, 2)
+}
+
+fn cmd_worker_ref(w : World, args : Array[String]) -> Int {
+  let mut mode = "passthrough"
+  let mut i = 2
+  while i < args.length() {
+    let a = args[i]
+    if a == "--mode" && i + 1 < args.length() {
+      mode = args[i + 1]
+      i = i + 2
+    } else if a == "--help" || a == "-h" {
+      println_out(w, "Usage: invar-film worker-ref --mode <passthrough|upscale2x|interp2x|temporal_ema|delay2|non_det|opaque_only>")
+      return 0
+    } else {
+      println_out(w, "error: unknown worker-ref flag '" + a + "'")
+      return 1
+    }
+  }
+  film_enhance::run_reference_worker_stdio(w, mode)
 }

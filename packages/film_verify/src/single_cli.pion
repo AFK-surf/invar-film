@@ -326,6 +326,15 @@ pub fn run_proof_args(w : World, spec : film_host::FilmSpec, args : Array[String
   let mut pjson = ""
   let mut pjson_set = false
   let mut out_json = spec.id + "_proof.json"
+  let mut enhancer_exe = ""
+  let enhancer_args : Array[String] = []
+  let mut enhancer_timeout_ms = 60000
+  let mut enhancer_timeout_set = false
+  let mut perceptual = false
+  let mut min_psnr = 38.0
+  let mut min_psnr_set = false
+  let mut min_ssim = 0.98
+  let mut min_ssim_set = false
   let mut as_json = false
   let mut i = start
   while i < args.length() {
@@ -340,23 +349,87 @@ pub fn run_proof_args(w : World, spec : film_host::FilmSpec, args : Array[String
       pjson = args[i + 1]; pjson_set = true; i = i + 2
     } else if a == "--out" && i + 1 < args.length() {
       out_json = args[i + 1]; i = i + 2
+    } else if a == "--enhancer" && i + 1 < args.length() {
+      enhancer_exe = args[i + 1]; i = i + 2
+    } else if a == "--enhancer-arg" && i + 1 < args.length() {
+      enhancer_args.push(args[i + 1]); i = i + 2
+    } else if a == "--enhancer-timeout-ms" && i + 1 < args.length() {
+      match args[i + 1].to_int() {
+        Some(n) if n > 0 => { enhancer_timeout_ms = n; enhancer_timeout_set = true }
+        _ => { io_println(w, "error: invalid --enhancer-timeout-ms"); return 1 }
+      }
+      i = i + 2
+    } else if a == "--perceptual" {
+      perceptual = true; i = i + 1
+    } else if a == "--min-psnr" && i + 1 < args.length() {
+      match args[i + 1].to_double() {
+        Some(v) if film_core::is_finite(v) && v >= 0.0 => { min_psnr = v; min_psnr_set = true }
+        _ => { io_println(w, "error: invalid --min-psnr"); return 1 }
+      }
+      i = i + 2
+    } else if a == "--min-ssim" && i + 1 < args.length() {
+      match args[i + 1].to_double() {
+        Some(v) if film_core::is_finite(v) && v >= 0.0 && v <= 1.0 => { min_ssim = v; min_ssim_set = true }
+        _ => { io_println(w, "error: invalid --min-ssim"); return 1 }
+      }
+      i = i + 2
     } else if a == "--json" {
       as_json = true; i = i + 1
     } else {
       io_println(w, "error: unknown proof flag '" + a + "'"); return 1
     }
   }
+  if enhancer_exe.is_empty() {
+    if enhancer_args.length() > 0 {
+      io_println(w, "error: --enhancer-arg requires --enhancer <path>"); return 1
+    }
+    if enhancer_timeout_set {
+      io_println(w, "error: --enhancer-timeout-ms requires --enhancer <path>"); return 1
+    }
+    if perceptual {
+      io_println(w, "error: --perceptual requires --enhancer <path>"); return 1
+    }
+    if min_psnr_set {
+      io_println(w, "error: --min-psnr requires --enhancer <path>"); return 1
+    }
+    if min_ssim_set {
+      io_println(w, "error: --min-ssim requires --enhancer <path>"); return 1
+    }
+  }
   let params = match load_spec_params_cli(w, spec, kv, pjson, pjson_set) {
     Ok(p) => p
     Err(e) => { io_println(w, "error: " + e); return 1 }
   }
+  let enh_cmd : Array[String] = []
+  if !enhancer_exe.is_empty() {
+    enh_cmd.push(enhancer_exe)
+    for ea in enhancer_args { enh_cmd.push(ea) }
+  }
   let protected_in : Array[String] = if pjson_set { [pjson] } else { [] }
-  match generate_proof_receipt(w, spec, params, out_json, protected_inputs=protected_in) {
+  match generate_proof_receipt(
+    w,
+    spec,
+    params,
+    out_json,
+    protected_inputs=protected_in,
+    enhancer_cmd=enh_cmd,
+    enhancer_timeout_ms=enhancer_timeout_ms,
+    perceptual=perceptual,
+    min_psnr=min_psnr,
+    min_ssim=min_ssim,
+  ) {
     Ok(rep) => {
       if as_json {
         io_println(w, rep.to_json())
       } else {
-        io_println(w, "proof: " + rep.out_json + " deterministic=true sha256=" + rep.combined_sha256)
+        io_println(
+          w,
+          "proof: " + rep.out_json + " mode=" + rep.mode +
+          " deterministic=" + (if rep.deterministic { "true" } else { "false" }) +
+          " min_psnr_db=" + fmt_fixed(rep.min_psnr_db, 2) +
+          " min_ssim=" + fmt_fixed(rep.min_ssim, 4) +
+          " sha256=" + rep.combined_sha256,
+        )
       }
       0
     }
@@ -435,19 +508,26 @@ fn print_single_film_cli_usage(w : World, spec : film_host::FilmSpec) -> Unit {
   io_println(w, "  <bin> state-diff --from fA --to fB [--set k=v ...] [--params-json path] [--json]")
   io_println(w, "  <bin> scout [--set k=v ...] [--params-json path] [--out-dir dir] [--json]")
   io_println(w, "  <bin> sheet <video> [--cols N] [--frames N] [--audio-wav path] --out sheet.png [--json]")
-  io_println(w, "  <bin> proof [--set k=v ...] [--params-json path] [--out proof.json] [--json]")
+  io_println(w, "  <bin> proof [--set k=v ...] [--params-json path] [--enhancer path] [--enhancer-arg arg] [--perceptual] [--min-psnr dB] [--min-ssim val] [--out proof.json] [--json]")
   io_println(w, "  <bin> qa <video> [--audio-wav path] [--loop] [--require-audio] [--target-lufs val] [--lufs-tol tol] [--expect-white-255] [--json]")
   io_println(w, "  <bin> diff <before> <after> [--video] [--heatmap out.png] [--json]")
   io_println(w, "  <bin> params [--json]")
   io_println(w, "  <bin> [render] [--set k=v ...] [--params-json path]")
   io_println(w, "                 [--profile draft|high|lossless|prores4444|webm-alpha|gif|png|webp]")
   io_println(w, "                 [--stills] [--at f0,f30] [--beats] [--strip] [--transparent]")
-  io_println(w, "                 [--shutter N] [--speed S] [--chunk k/N] [--audio-wav path] [--no-audio] [--out path]")
+  io_println(w, "                 [--shutter N] [--speed S] [--chunk k/N]")
+  io_println(w, "                 [--enhancer <path>] [--enhancer-arg <arg> ...] [--enhance-target full|3d-only]")
+  io_println(w, "                 [--audio-wav path] [--no-audio] [--out path]")
 }
 
 /// Shared standalone CLI entrypoint for single `FilmSpec` binaries (`invar-film init` projects
 /// and standalone 3D runners such as `hardware_showcase_3d`).
-pub fn run_single_film_cli(w : World, spec : film_host::FilmSpec, args : Array[String]) -> Int {
+pub fn run_single_film_cli(
+  w : World,
+  spec : film_host::FilmSpec,
+  args : Array[String],
+  track3d_driver : Option[film_host::Track3DDriver] = None,
+) -> Int {
   if args.length() >= 2 {
     let cmd = args[1]
     if cmd == "verify" {
@@ -470,9 +550,9 @@ pub fn run_single_film_cli(w : World, spec : film_host::FilmSpec, args : Array[S
       print_single_film_cli_usage(w, spec)
       0
     } else {
-      film_host::run_film_cli(w, spec, args)
+      film_host::run_film_cli(w, spec, args, track3d_driver=track3d_driver)
     }
   } else {
-    film_host::run_film_cli(w, spec, args)
+    film_host::run_film_cli(w, spec, args, track3d_driver=track3d_driver)
   }
 }

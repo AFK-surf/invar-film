@@ -9,6 +9,7 @@ import "film"
 import "film_audio"
 import "film_core"
 import "film_encode"
+import "film_enhance"
 import "fs"
 import "host"
 import "hostapi"
@@ -76,10 +77,14 @@ fn checked_pixel_dim(logical : Double, scale : Double, label : String) -> Result
     return Err("invalid " + label + " dimensions")
   }
   let px_d = logical * scale + 0.5
-  if !film_core::is_finite(px_d) || px_d < 1.0 || px_d > 32768.0 {
+  if !film_core::is_finite(px_d) || px_d < 0.0 || px_d > 2147483647.0 {
     return Err(label + " pixel dimension out of bounds")
   }
-  Ok(px_d.to_int())
+  let px = px_d.to_int()
+  if px < 1 || px > 32768 {
+    return Err(label + " pixel dimension out of bounds")
+  }
+  Ok(px)
 }
 
 fn checked_rgba_len(pw : Int, ph : Int) -> Result[Int, String] {
@@ -195,6 +200,16 @@ pub fn app_spec(
   }
 }
 
+/// Explicit host-driven bridge for `--enhance-target 3d-only` dual-track compositing.
+/// Keeps `film_host` strictly decoupled from `film_3d` / `threep` / `chisel`.
+pub struct Track3DDriver {
+  pub attach : (World, film_enhance::EnhancerSession, Int, Int, Int, Int, Bool) -> Result[Unit, String]
+  pub step_frame : (World, film_enhance::HaloStep, Int64, Bool) -> Result[Array[(Int, Int64)], String]
+  pub flush_once : (World) -> Result[Array[(Int, Int64)], String]
+  pub upload_subframe : (Int) -> Result[Unit, String]
+  pub detach : () -> Result[Unit, String]
+}
+
 /// Render options shared by CLI commands and tests.
 pub struct RenderOptions {
   pub profile : film_encode::EncodeProfile
@@ -214,6 +229,14 @@ pub struct RenderOptions {
   pub audio_out_wav : String
   /// Read-only input files (e.g. `--params-json`) checked against the single final output list.
   pub protected_inputs : Array[String]
+  /// Optional out-of-process enhancer executable and arguments (`--enhancer` + `--enhancer-arg`).
+  pub enhancer_cmd : Array[String]
+  /// Target pipeline for enhancement: `FullFrame` (`full`) or `Track3D` (`3d-only`).
+  pub enhance_target : film_enhance::EnhanceTarget
+  /// Per-response NDJSON timeout in milliseconds for enhancer workers.
+  pub enhancer_timeout_ms : Int
+  /// Optional 3D track bridge supplied by binaries built with `film_3d`.
+  pub track3d_driver : Option[Track3DDriver]
 }
 
 pub fn default_render_options(
@@ -236,6 +259,10 @@ pub fn default_render_options(
     strip_thumb_w: 320,
     audio_out_wav: "",
     protected_inputs: [],
+    enhancer_cmd: [],
+    enhance_target: film_enhance::EnhanceTarget::FullFrame,
+    enhancer_timeout_ms: 60000,
+    track3d_driver: None,
   }
 }
 
@@ -599,12 +626,13 @@ fn check_required_glyphs(required : String) -> Result[Unit, String] {
   Ok(())
 }
 
-/// Build a single warm `ui::Tester` driven by `time_sig` so stateless `FilmSpec` frames
-/// render without tearing down the Metal device or glyph atlas between frames.
+/// Build a single warm `ui::Tester` driven by `time_sig` (and optional monotonic `rev_sig`
+/// so same-timestamp rebuilds such as `t=0` and enhancer `flush` slot switches always run).
 fn open_film_tester(
   spec : FilmSpec,
   params : film_core::ParamValues,
   time_sig : signals::Signal[Int64],
+  rev_sig : Option[signals::Signal[Int]] = None,
 ) -> Result[ui::Tester, String] {
   if !host::init_offscreen(spec.width, spec.height, spec.scale) {
     return Err("failed to initialize GPU offscreen backend")
@@ -612,12 +640,18 @@ fn open_film_tester(
   let font_err : signals::Ref[Option[String]] = signals::ref_new(None)
   let build_tree = fn(root : view::View) {
     let _ = root.w(spec.width).h(spec.height)
-    // Pure stateless rebuild per timestamp with `at_once=true` (no ghost crossfade).
+    // Pure stateless rebuild per `(t_ns, rev)` with `at_once=true` (no ghost crossfade).
     root.pick(
-      fn() { time_sig.get() },
-      fn(slot : view::View, t_ns : Int64) {
+      fn() {
+        let rev = match rev_sig {
+          Some(r) => r.get()
+          None => 0
+        }
+        (time_sig.get(), rev)
+      },
+      fn(slot : view::View, key : (Int64, Int)) {
         let _ = slot.w(spec.width).h(spec.height)
-        (spec.build)(slot, t_ns, params)
+        (spec.build)(slot, key.0, params)
       },
       at_once=true,
     )
@@ -672,6 +706,28 @@ fn open_film_tester(
 
 fn settle_tester_frame(t : ui::Tester, spec : FilmSpec, t_ns : Int64, time_sig : signals::Signal[Int64]) -> Unit {
   time_sig.set(t_ns)
+  let ms = t_ns.to_double() / 1000000.0
+  t.frame_at(ms)
+  let mut tries = 0
+  while ui::images_pending() && tries < 200 {
+    host::pump_main_loop(5.0)
+    let _ = match ui::view_tree() {
+      Some(tr) => ui::encode_tree_scene(tr, spec.width, spec.height, spec.scale, t.time())
+      None => t.scene()
+    }
+    tries = tries + 1
+  }
+}
+
+fn settle_tester_frame_rev(
+  t : ui::Tester,
+  spec : FilmSpec,
+  t_ns : Int64,
+  time_sig : signals::Signal[Int64],
+  rev_sig : signals::Signal[Int],
+) -> Unit {
+  time_sig.set(t_ns)
+  rev_sig.set(rev_sig.get() + 1)
   let ms = t_ns.to_double() / 1000000.0
   t.frame_at(ms)
   let mut tries = 0
@@ -831,8 +887,829 @@ fn collect_beat_frames(spec : FilmSpec, out_total : Int, speed : Double) -> Arra
   out
 }
 
+fn checked_enh_fps_num(fps_num : Int, fps_mult : Int) -> Result[Int, String] {
+  let prod = film_core::checked_mul_i64(fps_num.to_int64(), fps_mult.to_int64())?
+  if prod <= 0L || prod > 2147483647L {
+    return Err("enhanced output fps_num overflows Int32")
+  }
+  Ok(prod.to_int())
+}
+
+fn check_even_output_dims(w : Int, h : Int, profile : film_encode::EncodeProfile) -> Result[Unit, String] {
+  match profile {
+    Draft | High => {
+      if w % 2 != 0 || h % 2 != 0 {
+        return Err(
+          "enhanced output dimensions " + w.to_string() + "x" + h.to_string() +
+          " must be even for H.264 profile '" + profile.name() + "'",
+        )
+      }
+      Ok(())
+    }
+    _ => Ok(())
+  }
+}
+
+fn make_frame_guide(
+  st : film_enhance::HaloStep,
+  render_w : Int,
+  render_h : Int,
+  out_w : Int,
+  out_h : Int,
+  fps_num : Int,
+  fps_den : Int,
+) -> film_enhance::FrameGuide {
+  film_enhance::FrameGuide::{
+    frame_index: st.src_frame,
+    time_ns: st.time_ns,
+    dt_ns: st.dt_ns,
+    reset_history: st.reset_history,
+    is_cut: st.is_cut,
+    is_warmup: st.is_warmup,
+    is_lookahead: st.is_lookahead,
+    render_w,
+    render_h,
+    out_w,
+    out_h,
+    exposure: 1.0,
+    jitter_x: 0.0,
+    jitter_y: 0.0,
+    fps_num,
+    fps_den,
+  }
+}
+
+fn file_ext_of(path : String, fallback : String) -> String {
+  let mut last_dot = -1
+  let mut last_slash = -1
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 47 { last_slash = i }
+    if c == 46 { last_dot = i }
+  }
+  if last_dot > last_slash && last_dot + 1 < path.length() {
+    path.slice(last_dot + 1, path.length())
+  } else {
+    fallback
+  }
+}
+
+fn new_staged_output(
+  w : World,
+  dest_path : String,
+  ext : String,
+  label : String,
+) -> Result[StagedOutput, String] {
+  ensure_parent_dir(w, dest_path)?
+  let tmp_dir = film_encode::make_temp_dir_in(w, parent_dir_of(dest_path), label)?
+  let tmp_path = tmp_dir + "/payload." + ext
+  let backup_path = tmp_dir + "/backup.prev"
+  Ok(StagedOutput::{ tmp_dir, tmp_path, backup_path, dest_path })
+}
+
+fn merge_cleanup_err[T](primary : Result[T, String], cleanup_errs : Array[String]) -> Result[T, String] {
+  if cleanup_errs.length() == 0 {
+    return primary
+  }
+  let mut ce = ""
+  for i in 0..<cleanup_errs.length() {
+    if i > 0 { ce = ce + "; " }
+    ce = ce + cleanup_errs[i]
+  }
+  match primary {
+    Ok(_) => Err("cleanup error: " + ce)
+    Err(e) => Err(e + "; cleanup error: " + ce)
+  }
+}
+
+fn stage_wav_output(
+  w : World,
+  dest_path : String,
+  buf : film_audio::AudioBuffer,
+) -> Result[StagedOutput, String] {
+  let staged = new_staged_output(w, dest_path, "wav", "wav")?
+  match film_encode::write_wav_file(w, staged.tmp_path, buf) {
+    Ok(()) => Ok(staged)
+    Err(e) => {
+      cleanup_single_staged(w, staged, false)
+      Err(e)
+    }
+  }
+}
+
+fn render_film_enhanced_full_stills(
+  w : World,
+  spec : FilmSpec,
+  opts : RenderOptions,
+  target_frames : Array[Int],
+  still_outputs : Array[String],
+  out_total : Int,
+  source_period_ns : Int64,
+  pw : Int,
+  ph : Int,
+  out_w : Int,
+  out_h : Int,
+  cfg : CaptureConfig,
+  t : ui::Tester,
+  time_sig : signals::Signal[Int64],
+  scratch : FixedArray[Byte],
+  session : film_enhance::EnhancerSession,
+  img_profile : film_encode::EncodeProfile,
+) -> Result[(RenderReport, Array[StagedOutput]), String] {
+  if opts.strip_mode {
+    return Err("--strip is not supported with --enhancer")
+  }
+  let staged : Array[StagedOutput] = []
+  let written : Array[String] = []
+  let mut skips = 0
+  for idx in 0..<target_frames.length() {
+    let f = target_frames[idx]
+    let safe_f = if f < 0 { 0 } else if f >= out_total { out_total - 1 } else { f }
+    match session.init(w, pw, ph, out_w, out_h, spec.fps_num, spec.fps_den, transparent=opts.transparent, speed=opts.speed) {
+      Ok(()) => ()
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    let halo = match film_enhance::compute_halo_plan(
+      out_total, safe_f, safe_f + 1, session.caps.warmup_frames, session.caps.lookahead_frames,
+      spec.fps_num, spec.fps_den, opts.speed, spec.cuts,
+    ) {
+      Ok(h) => h
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    let tracker = match film_enhance::EmitOrderTracker::new(
+      halo.render_start, halo.render_end, safe_f, safe_f + 1,
+      session.caps.fps_mult, spec.fps_num, spec.fps_den, opts.speed,
+    ) {
+      Ok(tr) => tr
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    let mut found : Option[Bytes] = None
+    // Single-frame halo is already clamped at cut boundaries so no mid-stream cut occurs here.
+    for st in halo.steps {
+      let (rgba, skipped) = match render_at_with_tester(t, spec, time_sig, st.time_ns, source_period_ns, opts.shutter_samples, cfg, pw, ph, scratch) {
+        Ok(v) => v
+        Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+      }
+      if skipped { skips = skips + 1 }
+      let guide = make_frame_guide(st, pw, ph, out_w, out_h, spec.fps_num, spec.fps_den)
+      let em = match session.process_frame(w, guide, rgba) {
+        Ok(es) => es
+        Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+      }
+      for ef in em {
+        let (in_chunk, sub, _canon_t) = match tracker.accept(ef.frame_index, ef.time_ns) {
+          Ok(v) => v
+          Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+        }
+        if in_chunk && sub == 0 && found.is_none() { found = Some(ef.rgba) }
+      }
+    }
+    let end_limit = session.max_flush_rounds(remaining_subframes=tracker.remaining_subframes())
+    match session.drain_flush_each(w, end_limit, fn(ef : film_enhance::EmittedFrame) -> Result[Unit, String] {
+      let (in_chunk, sub, _canon_t) = tracker.accept(ef.frame_index, ef.time_ns)?
+      if in_chunk && sub == 0 && found.is_none() { found = Some(ef.rgba) }
+      Ok(())
+    }) {
+      Ok(()) => ()
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    match tracker.finish() {
+      Ok(()) => ()
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    let out_rgba = match found {
+      Some(b) => b
+      None => {
+        cleanup_staged_outputs(w, staged)
+        return Err("enhancer emitted no output for still frame " + safe_f.to_string())
+      }
+    }
+    let out_file = still_outputs[idx]
+    let encoded = match film_encode::encode_still_bytes(out_w, out_h, out_rgba, img_profile) {
+      Ok(b) => b
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    let st_out = match stage_output_bytes(w, out_file, encoded, "still") {
+      Ok(s) => s
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    staged.push(st_out)
+    written.push(out_file)
+  }
+  Ok((RenderReport::{
+    out_path: written[0],
+    written_files: written,
+    width: out_w,
+    height: out_h,
+    frames_total: out_total,
+    frames_encoded: written.length(),
+    frames_deduped: 0,
+    shutter_skips: skips,
+    audio_lufs: -120.0,
+    audio_true_peak_dbtp: -120.0,
+    encoder: img_profile.name(),
+  }, staged))
+}
+
+fn render_film_enhanced_full_video(
+  w : World,
+  spec : FilmSpec,
+  opts : RenderOptions,
+  start_f : Int,
+  end_f : Int,
+  out_total : Int,
+  source_period_ns : Int64,
+  pw : Int,
+  ph : Int,
+  out_w : Int,
+  out_h : Int,
+  out_fps_num : Int,
+  cfg : CaptureConfig,
+  t : ui::Tester,
+  time_sig : signals::Signal[Int64],
+  scratch : FixedArray[Byte],
+  session : film_enhance::EnhancerSession,
+  audio_buf_opt : Option[film_audio::AudioBuffer],
+  wav_buf_opt : Option[film_audio::AudioBuffer],
+  sample_rate : Int,
+  audio_lufs : Double,
+  audio_tp : Double,
+) -> Result[(RenderReport, Array[StagedOutput]), String] {
+  session.init(w, pw, ph, out_w, out_h, spec.fps_num, spec.fps_den, transparent=opts.transparent, speed=opts.speed)?
+  let halo = film_enhance::compute_halo_plan(
+    out_total, start_f, end_f, session.caps.warmup_frames, session.caps.lookahead_frames,
+    spec.fps_num, spec.fps_den, opts.speed, spec.cuts,
+  )?
+  let tracker = film_enhance::EmitOrderTracker::new(
+    halo.render_start, halo.render_end, start_f, end_f,
+    session.caps.fps_mult, spec.fps_num, spec.fps_den, opts.speed,
+  )?
+  let vid_stage = new_staged_output(w, opts.out_path, file_ext_of(opts.out_path, opts.profile.default_ext()), "video")?
+  let wr = match film_encode::open_video_writer(
+    vid_stage.tmp_path, out_w, out_h, out_fps_num, spec.fps_den, opts.profile, sample_rate,
+  ) {
+    Ok(v) => v
+    Err(e) => { cleanup_single_staged(w, vid_stage, false); return Err(e) }
+  }
+  let mut prev_canonical_t_ns = -1L
+  let mut prev_in_hold = false
+  let mut has_prev = false
+  let mut prev_frame = Bytes::new(0)
+  let mut deduped = 0
+  let mut skips = 0
+  let mut encoded_count = 0
+  let mut submitted = 0
+
+  for st in halo.steps {
+    if st.reset_history {
+      has_prev = false
+      if submitted > 0 && session.caps.lookahead_frames > 0 {
+        let limit = session.max_flush_rounds(remaining_subframes=tracker.remaining_before(st.src_frame))
+        match session.drain_flush_each(w, limit, fn(ef : film_enhance::EmittedFrame) -> Result[Unit, String] {
+          let (in_chunk, _sub, _canon_t) = tracker.accept(ef.frame_index, ef.time_ns)?
+          if in_chunk {
+            wr.write_frame(ef.rgba)?
+            encoded_count = encoded_count + 1
+          }
+          Ok(())
+        }) {
+          Ok(()) => ()
+          Err(e) => { wr.close(); cleanup_single_staged(w, vid_stage, false); return Err(e) }
+        }
+        match tracker.verify_up_to(st.src_frame) {
+          Ok(()) => ()
+          Err(e) => { wr.close(); cleanup_single_staged(w, vid_stage, false); return Err(e) }
+        }
+      }
+    }
+    let in_hold = hold_window_index_at(st.time_ns, spec.holds) >= 0
+    let canon_t_ns = canonical_hold_time_ns(st.time_ns, spec.holds, spec.cuts)
+    let skip_gpu =
+      has_prev && prev_in_hold && in_hold && canon_t_ns == prev_canonical_t_ns &&
+      !should_blur_frame(st.time_ns, source_period_ns, opts.shutter_samples, spec.duration_ns, spec.cuts, spec.holds)
+    let in_rgba = if skip_gpu {
+      deduped = deduped + 1
+      if opts.shutter_samples > 1 { skips = skips + 1 }
+      prev_frame
+    } else {
+      let (rgba, skipped) = match render_at_with_tester(t, spec, time_sig, st.time_ns, source_period_ns, opts.shutter_samples, cfg, pw, ph, scratch) {
+        Ok(v) => v
+        Err(e) => { wr.close(); cleanup_single_staged(w, vid_stage, false); return Err(e) }
+      }
+      if skipped { skips = skips + 1 }
+      prev_frame = rgba
+      prev_canonical_t_ns = canon_t_ns
+      prev_in_hold = in_hold
+      has_prev = true
+      rgba
+    }
+    let guide = make_frame_guide(st, pw, ph, out_w, out_h, spec.fps_num, spec.fps_den)
+    let emitted = match session.process_frame(w, guide, in_rgba) {
+      Ok(es) => es
+      Err(e) => { wr.close(); cleanup_single_staged(w, vid_stage, false); return Err(e) }
+    }
+    submitted = submitted + 1
+    for ef in emitted {
+      let (in_chunk, _sub, _canon_t) = match tracker.accept(ef.frame_index, ef.time_ns) {
+        Ok(v) => v
+        Err(e) => { wr.close(); cleanup_single_staged(w, vid_stage, false); return Err(e) }
+      }
+      if in_chunk {
+        match wr.write_frame(ef.rgba) {
+          Ok(()) => encoded_count = encoded_count + 1
+          Err(e) => { wr.close(); cleanup_single_staged(w, vid_stage, false); return Err(e) }
+        }
+      }
+    }
+  }
+  let end_limit = session.max_flush_rounds(remaining_subframes=tracker.remaining_subframes())
+  match session.drain_flush_each(w, end_limit, fn(ef : film_enhance::EmittedFrame) -> Result[Unit, String] {
+    let (in_chunk, _sub, _canon_t) = tracker.accept(ef.frame_index, ef.time_ns)?
+    if in_chunk {
+      wr.write_frame(ef.rgba)?
+      encoded_count = encoded_count + 1
+    }
+    Ok(())
+  }) {
+    Ok(()) => ()
+    Err(e) => { wr.close(); cleanup_single_staged(w, vid_stage, false); return Err(e) }
+  }
+  match tracker.finish() {
+    Ok(()) => ()
+    Err(e) => { wr.close(); cleanup_single_staged(w, vid_stage, false); return Err(e) }
+  }
+  match audio_buf_opt {
+    Some(buf) => match wr.write_audio_pcm16(buf.to_pcm16_le_bytes()) {
+      Ok(()) => ()
+      Err(e) => { wr.close(); cleanup_single_staged(w, vid_stage, false); return Err(e) }
+    }
+    None => ()
+  }
+  let enc_name = wr.choice.encoder
+  match wr.finish() {
+    Ok(()) => ()
+    Err(e) => { cleanup_single_staged(w, vid_stage, false); return Err(e) }
+  }
+  let staged : Array[StagedOutput] = [vid_stage]
+  let written_files : Array[String] = [opts.out_path]
+  match wav_buf_opt {
+    Some(wbuf) => {
+      let ws = match stage_wav_output(w, opts.audio_out_wav, wbuf) {
+        Ok(s) => s
+        Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+      }
+      staged.push(ws)
+      written_files.push(opts.audio_out_wav)
+    }
+    None => ()
+  }
+  Ok((RenderReport::{
+    out_path: opts.out_path,
+    written_files,
+    width: out_w,
+    height: out_h,
+    frames_total: encoded_count,
+    frames_encoded: encoded_count,
+    frames_deduped: deduped,
+    shutter_skips: skips,
+    audio_lufs,
+    audio_true_peak_dbtp: audio_tp,
+    encoder: enc_name,
+  }, staged))
+}
+
+fn render_film_enhanced_track3d_stills(
+  w : World,
+  spec : FilmSpec,
+  opts : RenderOptions,
+  driver : Track3DDriver,
+  target_frames : Array[Int],
+  still_outputs : Array[String],
+  out_total : Int,
+  pw : Int,
+  ph : Int,
+  render_w : Int,
+  render_h : Int,
+  cfg : CaptureConfig,
+  t : ui::Tester,
+  time_sig : signals::Signal[Int64],
+  rev_sig : signals::Signal[Int],
+  scratch : FixedArray[Byte],
+  session : film_enhance::EnhancerSession,
+  img_profile : film_encode::EncodeProfile,
+) -> Result[(RenderReport, Array[StagedOutput]), String] {
+  if opts.strip_mode {
+    return Err("--strip is not supported with --enhancer")
+  }
+  let staged : Array[StagedOutput] = []
+  let written : Array[String] = []
+  for idx in 0..<target_frames.length() {
+    let f = target_frames[idx]
+    let safe_f = if f < 0 { 0 } else if f >= out_total { out_total - 1 } else { f }
+    match session.init(w, render_w, render_h, pw, ph, spec.fps_num, spec.fps_den, transparent=opts.transparent, speed=opts.speed) {
+      Ok(()) => ()
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    let halo = match film_enhance::compute_halo_plan(
+      out_total, safe_f, safe_f + 1, session.caps.warmup_frames, session.caps.lookahead_frames,
+      spec.fps_num, spec.fps_den, opts.speed, spec.cuts,
+    ) {
+      Ok(h) => h
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    let tracker = match film_enhance::EmitOrderTracker::new(
+      halo.render_start, halo.render_end, safe_f, safe_f + 1,
+      session.caps.fps_mult, spec.fps_num, spec.fps_den, opts.speed,
+    ) {
+      Ok(tr) => tr
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    match (driver.attach)(w, session, render_w, render_h, pw, ph, opts.transparent) {
+      Ok(()) => ()
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    let mut found : Option[Bytes] = None
+    let mut prev_scene_t_ns = -1L
+    let mut prev_in_hold = false
+    let mut has_prev = false
+    let mut step_res : Result[Unit, String] = Ok(())
+    // Single-frame halo is already clamped at cut boundaries so no mid-stream cut occurs here.
+    for st in halo.steps {
+      let in_hold = hold_window_index_at(st.time_ns, spec.holds) >= 0
+      let scene_t_ns = canonical_hold_time_ns(st.time_ns, spec.holds, spec.cuts)
+      let reuse_prev_raw = has_prev && prev_in_hold && in_hold && scene_t_ns == prev_scene_t_ns
+      let pairs = match (driver.step_frame)(w, st, scene_t_ns, reuse_prev_raw) {
+        Ok(ps) => ps
+        Err(e) => { step_res = Err(e); break }
+      }
+      prev_scene_t_ns = scene_t_ns
+      prev_in_hold = in_hold
+      has_prev = true
+      for slot in 0..<pairs.length() {
+        let (ef_f, ef_t) = pairs[slot]
+        let (in_chunk, sub, canon_out_t) = match tracker.accept(ef_f, ef_t) {
+          Ok(v) => v
+          Err(e) => { step_res = Err(e); break }
+        }
+        if in_chunk && sub == 0 && found.is_none() {
+          match (driver.upload_subframe)(slot) {
+            Ok(()) => ()
+            Err(e) => { step_res = Err(e); break }
+          }
+          let ui_t_ns = canonical_hold_time_ns(canon_out_t, spec.holds, spec.cuts)
+          settle_tester_frame_rev(t, spec, ui_t_ns, time_sig, rev_sig)
+          match capture_scene_rgba(t, spec, pw, ph, cfg, scratch=Some(scratch)) {
+            Ok(b) => found = Some(b)
+            Err(e) => { step_res = Err(e); break }
+          }
+        }
+      }
+      if step_res.is_err() { break }
+    }
+    if step_res.is_ok() {
+      let mut end_drained = false
+      let mut end_rounds = 0
+      let end_limit = session.max_flush_rounds(remaining_subframes=tracker.remaining_subframes())
+      while end_rounds < end_limit {
+        let flush_pairs = match (driver.flush_once)(w) {
+          Ok(ps) => ps
+          Err(e) => { step_res = Err(e); break }
+        }
+        if flush_pairs.length() == 0 {
+          end_drained = true
+          break
+        }
+        for slot in 0..<flush_pairs.length() {
+          let (ef_f, ef_t) = flush_pairs[slot]
+          let (in_chunk, sub, canon_out_t) = match tracker.accept(ef_f, ef_t) {
+            Ok(v) => v
+            Err(e) => { step_res = Err(e); break }
+          }
+          if in_chunk && sub == 0 && found.is_none() {
+            match (driver.upload_subframe)(slot) {
+              Ok(()) => ()
+              Err(e) => { step_res = Err(e); break }
+            }
+            let ui_t_ns = canonical_hold_time_ns(canon_out_t, spec.holds, spec.cuts)
+            settle_tester_frame_rev(t, spec, ui_t_ns, time_sig, rev_sig)
+            match capture_scene_rgba(t, spec, pw, ph, cfg, scratch=Some(scratch)) {
+              Ok(b) => found = Some(b)
+              Err(e) => { step_res = Err(e); break }
+            }
+          }
+        }
+        if step_res.is_err() { break }
+        end_rounds = end_rounds + 1
+      }
+      if step_res.is_ok() && !end_drained {
+        step_res = Err("3d-only enhancer flush did not drain within " + end_limit.to_string() + " rounds")
+      }
+    }
+    if step_res.is_ok() {
+      step_res = tracker.finish()
+    }
+    let cleanup_errs : Array[String] = []
+    match (driver.detach)() {
+      Ok(()) => ()
+      Err(e) => cleanup_errs.push(e)
+    }
+    match merge_cleanup_err(step_res, cleanup_errs) {
+      Ok(()) => ()
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    let out_rgba = match found {
+      Some(b) => b
+      None => {
+        cleanup_staged_outputs(w, staged)
+        return Err("3d-only enhancer emitted no output for still frame " + safe_f.to_string())
+      }
+    }
+    let out_file = still_outputs[idx]
+    let encoded = match film_encode::encode_still_bytes(pw, ph, out_rgba, img_profile) {
+      Ok(b) => b
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    let st_out = match stage_output_bytes(w, out_file, encoded, "still") {
+      Ok(s) => s
+      Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+    }
+    staged.push(st_out)
+    written.push(out_file)
+  }
+  Ok((RenderReport::{
+    out_path: written[0],
+    written_files: written,
+    width: pw,
+    height: ph,
+    frames_total: out_total,
+    frames_encoded: written.length(),
+    frames_deduped: 0,
+    shutter_skips: 0,
+    audio_lufs: -120.0,
+    audio_true_peak_dbtp: -120.0,
+    encoder: img_profile.name(),
+  }, staged))
+}
+
+fn render_film_enhanced_track3d_video(
+  w : World,
+  spec : FilmSpec,
+  opts : RenderOptions,
+  driver : Track3DDriver,
+  start_f : Int,
+  end_f : Int,
+  out_total : Int,
+  pw : Int,
+  ph : Int,
+  render_w : Int,
+  render_h : Int,
+  out_fps_num : Int,
+  cfg : CaptureConfig,
+  t : ui::Tester,
+  time_sig : signals::Signal[Int64],
+  rev_sig : signals::Signal[Int],
+  scratch : FixedArray[Byte],
+  session : film_enhance::EnhancerSession,
+  audio_buf_opt : Option[film_audio::AudioBuffer],
+  wav_buf_opt : Option[film_audio::AudioBuffer],
+  sample_rate : Int,
+  audio_lufs : Double,
+  audio_tp : Double,
+) -> Result[(RenderReport, Array[StagedOutput]), String] {
+  session.init(w, render_w, render_h, pw, ph, spec.fps_num, spec.fps_den, transparent=opts.transparent, speed=opts.speed)?
+  let halo = film_enhance::compute_halo_plan(
+    out_total, start_f, end_f, session.caps.warmup_frames, session.caps.lookahead_frames,
+    spec.fps_num, spec.fps_den, opts.speed, spec.cuts,
+  )?
+  let tracker = film_enhance::EmitOrderTracker::new(
+    halo.render_start, halo.render_end, start_f, end_f,
+    session.caps.fps_mult, spec.fps_num, spec.fps_den, opts.speed,
+  )?
+  let vid_stage = new_staged_output(w, opts.out_path, file_ext_of(opts.out_path, opts.profile.default_ext()), "video")?
+  match (driver.attach)(w, session, render_w, render_h, pw, ph, opts.transparent) {
+    Ok(()) => ()
+    Err(e) => { cleanup_single_staged(w, vid_stage, false); return Err(e) }
+  }
+  let wr = match film_encode::open_video_writer(
+    vid_stage.tmp_path, pw, ph, out_fps_num, spec.fps_den, opts.profile, sample_rate,
+  ) {
+    Ok(v) => v
+    Err(e) => {
+      let ce : Array[String] = []
+      match (driver.detach)() { Ok(()) => (); Err(de) => ce.push(de) }
+      cleanup_single_staged(w, vid_stage, false)
+      return merge_cleanup_err(Err(e), ce)
+    }
+  }
+  let mut encoded_count = 0
+  let mut deduped = 0
+  let mut prev_scene_t_ns = -1L
+  let mut prev_in_hold = false
+  let mut has_prev = false
+  let mut submitted = 0
+  let mut run_res : Result[Unit, String] = Ok(())
+  for st in halo.steps {
+    if st.reset_history {
+      has_prev = false
+      if submitted > 0 && session.caps.lookahead_frames > 0 {
+        let mut drained = false
+        let mut rounds = 0
+        let limit = session.max_flush_rounds(remaining_subframes=tracker.remaining_before(st.src_frame))
+        while rounds < limit {
+          let flush_pairs = match (driver.flush_once)(w) {
+            Ok(ps) => ps
+            Err(e) => { run_res = Err(e); break }
+          }
+          if flush_pairs.length() == 0 {
+            drained = true
+            break
+          }
+          for slot in 0..<flush_pairs.length() {
+            let (ef_f, ef_t) = flush_pairs[slot]
+            let (in_chunk, _sub, canon_out_t) = match tracker.accept(ef_f, ef_t) {
+              Ok(v) => v
+              Err(e) => { run_res = Err(e); break }
+            }
+            if in_chunk {
+              match (driver.upload_subframe)(slot) {
+                Ok(()) => ()
+                Err(e) => { run_res = Err(e); break }
+              }
+              let ui_t_ns = canonical_hold_time_ns(canon_out_t, spec.holds, spec.cuts)
+              settle_tester_frame_rev(t, spec, ui_t_ns, time_sig, rev_sig)
+              let rgba = match capture_scene_rgba(t, spec, pw, ph, cfg, scratch=Some(scratch)) {
+                Ok(b) => b
+                Err(e) => { run_res = Err(e); break }
+              }
+              match wr.write_frame(rgba) {
+                Ok(()) => encoded_count = encoded_count + 1
+                Err(e) => { run_res = Err(e); break }
+              }
+            }
+          }
+          if run_res.is_err() { break }
+          rounds = rounds + 1
+        }
+        if run_res.is_ok() && !drained {
+          run_res = Err("3d-only enhancer pre-cut flush did not drain within " + limit.to_string() + " rounds")
+        }
+        if run_res.is_ok() {
+          run_res = tracker.verify_up_to(st.src_frame)
+        }
+      }
+    }
+    if run_res.is_err() { break }
+    let in_hold = hold_window_index_at(st.time_ns, spec.holds) >= 0
+    let scene_t_ns = canonical_hold_time_ns(st.time_ns, spec.holds, spec.cuts)
+    let reuse_prev_raw = has_prev && prev_in_hold && in_hold && scene_t_ns == prev_scene_t_ns
+    if reuse_prev_raw {
+      deduped = deduped + 1
+    }
+    let pairs = match (driver.step_frame)(w, st, scene_t_ns, reuse_prev_raw) {
+      Ok(ps) => ps
+      Err(e) => { run_res = Err(e); break }
+    }
+    prev_scene_t_ns = scene_t_ns
+    prev_in_hold = in_hold
+    has_prev = true
+    submitted = submitted + 1
+    for slot in 0..<pairs.length() {
+      let (ef_f, ef_t) = pairs[slot]
+      let (in_chunk, _sub, canon_out_t) = match tracker.accept(ef_f, ef_t) {
+        Ok(v) => v
+        Err(e) => { run_res = Err(e); break }
+      }
+      if in_chunk {
+        match (driver.upload_subframe)(slot) {
+          Ok(()) => ()
+          Err(e) => { run_res = Err(e); break }
+        }
+        let ui_t_ns = canonical_hold_time_ns(canon_out_t, spec.holds, spec.cuts)
+        settle_tester_frame_rev(t, spec, ui_t_ns, time_sig, rev_sig)
+        let rgba = match capture_scene_rgba(t, spec, pw, ph, cfg, scratch=Some(scratch)) {
+          Ok(b) => b
+          Err(e) => { run_res = Err(e); break }
+        }
+        match wr.write_frame(rgba) {
+          Ok(()) => encoded_count = encoded_count + 1
+          Err(e) => { run_res = Err(e); break }
+        }
+      }
+    }
+    if run_res.is_err() { break }
+  }
+  if run_res.is_ok() {
+    let mut end_drained = false
+    let mut end_rounds = 0
+    let end_limit = session.max_flush_rounds(remaining_subframes=tracker.remaining_subframes())
+    while end_rounds < end_limit {
+      let flush_pairs = match (driver.flush_once)(w) {
+        Ok(ps) => ps
+        Err(e) => { run_res = Err(e); break }
+      }
+      if flush_pairs.length() == 0 {
+        end_drained = true
+        break
+      }
+      for slot in 0..<flush_pairs.length() {
+        let (ef_f, ef_t) = flush_pairs[slot]
+        let (in_chunk, _sub, canon_out_t) = match tracker.accept(ef_f, ef_t) {
+          Ok(v) => v
+          Err(e) => { run_res = Err(e); break }
+        }
+        if in_chunk {
+          match (driver.upload_subframe)(slot) {
+            Ok(()) => ()
+            Err(e) => { run_res = Err(e); break }
+          }
+          let ui_t_ns = canonical_hold_time_ns(canon_out_t, spec.holds, spec.cuts)
+          settle_tester_frame_rev(t, spec, ui_t_ns, time_sig, rev_sig)
+          let rgba = match capture_scene_rgba(t, spec, pw, ph, cfg, scratch=Some(scratch)) {
+            Ok(b) => b
+            Err(e) => { run_res = Err(e); break }
+          }
+          match wr.write_frame(rgba) {
+            Ok(()) => encoded_count = encoded_count + 1
+            Err(e) => { run_res = Err(e); break }
+          }
+        }
+      }
+      if run_res.is_err() { break }
+      end_rounds = end_rounds + 1
+    }
+    if run_res.is_ok() && !end_drained {
+      run_res = Err("3d-only enhancer flush did not drain within " + end_limit.to_string() + " rounds")
+    }
+  }
+  if run_res.is_ok() {
+    run_res = tracker.finish()
+  }
+  let cleanup_errs : Array[String] = []
+  match (driver.detach)() {
+    Ok(()) => ()
+    Err(e) => cleanup_errs.push(e)
+  }
+  match merge_cleanup_err(run_res, cleanup_errs) {
+    Ok(()) => ()
+    Err(e) => {
+      wr.close()
+      cleanup_single_staged(w, vid_stage, false)
+      return Err(e)
+    }
+  }
+  match audio_buf_opt {
+    Some(buf) => match wr.write_audio_pcm16(buf.to_pcm16_le_bytes()) {
+      Ok(()) => ()
+      Err(e) => {
+        wr.close()
+        cleanup_single_staged(w, vid_stage, false)
+        return Err(e)
+      }
+    }
+    None => ()
+  }
+  let enc_name = wr.choice.encoder
+  match wr.finish() {
+    Ok(()) => ()
+    Err(e) => {
+      cleanup_single_staged(w, vid_stage, false)
+      return Err(e)
+    }
+  }
+  let staged : Array[StagedOutput] = [vid_stage]
+  let written_files : Array[String] = [opts.out_path]
+  match wav_buf_opt {
+    Some(wbuf) => {
+      let ws = match stage_wav_output(w, opts.audio_out_wav, wbuf) {
+        Ok(s) => s
+        Err(e) => {
+          cleanup_staged_outputs(w, staged)
+          return Err(e)
+        }
+      }
+      staged.push(ws)
+      written_files.push(opts.audio_out_wav)
+    }
+    None => ()
+  }
+  Ok((RenderReport::{
+    out_path: opts.out_path,
+    written_files,
+    width: pw,
+    height: ph,
+    frames_total: encoded_count,
+    frames_encoded: encoded_count,
+    frames_deduped: deduped,
+    shutter_skips: 0,
+    audio_lufs,
+    audio_true_peak_dbtp: audio_tp,
+    encoder: enc_name,
+  }, staged))
+}
+
 /// Main stateless `FilmSpec` rendering entrypoint supporting stills, beats, streaming filmstrip,
-/// streaming 180-degree shutter blur, unified high-FPS slow-mo, chunked rendering, and BS.1770-4 audio muxing.
+/// streaming 180-degree shutter blur, unified high-FPS slow-mo, chunked rendering, optional
+/// out-of-process enhancement (`FullFrame` / `Track3D`), and BS.1770-4 audio muxing.
 pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[RenderReport, String] {
   if opts.shutter_samples < 1 || opts.shutter_samples > max_shutter_samples {
     return Err("shutter_samples must be in [1, " + max_shutter_samples.to_string() + "]")
@@ -920,12 +1797,244 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
   if !opts.audio_out_wav.is_empty() {
     final_outputs.push(opts.audio_out_wav)
   }
-  film_encode::check_no_path_collisions(w, opts.protected_inputs, final_outputs)?
+  let use_enhancer = opts.enhancer_cmd.length() > 0
+  if !use_enhancer && opts.enhance_target == film_enhance::EnhanceTarget::Track3D {
+    return Err("--enhance-target 3d-only requires --enhancer <path>")
+  }
+  if use_enhancer && opts.strip_mode {
+    return Err("--strip is not supported with --enhancer")
+  }
+  if use_enhancer && opts.enhance_target == film_enhance::EnhanceTarget::Track3D && opts.shutter_samples > 1 {
+    return Err("--enhance-target 3d-only does not yet support --shutter > 1")
+  }
+  if use_enhancer && opts.enhance_target == film_enhance::EnhanceTarget::Track3D && opts.track3d_driver.is_none() {
+    return Err("--enhance-target 3d-only requires a film binary compiled with Track3DDriver support")
+  }
+  let (chunk_start_f, chunk_end_f) = if target_frames.length() == 0 && is_chunk {
+    let (k, n) = parse_chunk_spec(opts.chunk_spec)?
+    chunk_frame_range(out_total, k, n)?
+  } else {
+    (0, out_total)
+  }
+
+  let protected_all : Array[String] = []
+  for p in opts.protected_inputs {
+    protected_all.push(p)
+  }
+  if use_enhancer {
+    for wp in film_enhance::protected_worker_paths(w, opts.enhancer_cmd) {
+      protected_all.push(wp)
+    }
+  }
+  film_encode::check_no_path_collisions(w, protected_all, final_outputs)?
+  check_no_dir_targets(w, final_outputs)?
+
+  let mut enh_session : Option[film_enhance::EnhancerSession] = None
+  let mut enh_out_w = pw
+  let mut enh_out_h = ph
+  let mut enh_render_w = pw
+  let mut enh_render_h = ph
+  let mut enh_out_fps_num = spec.fps_num
+  if use_enhancer {
+    let session = film_enhance::EnhancerSession::start(w, opts.enhancer_cmd, timeout_ms=opts.enhancer_timeout_ms)?
+    match film_enhance::validate_enhancer_shutter(session.caps, opts.shutter_samples) {
+      Ok(()) => ()
+      Err(e) => {
+        let ce : Array[String] = []
+        match session.close_checked(w) { Ok(()) => (); Err(x) => ce.push(x) }
+        return merge_cleanup_err(Err(e), ce)
+      }
+    }
+    match film_enhance::validate_enhancer_transparent(session.caps, opts.transparent) {
+      Ok(()) => ()
+      Err(e) => {
+        let ce : Array[String] = []
+        match session.close_checked(w) { Ok(()) => (); Err(x) => ce.push(x) }
+        return merge_cleanup_err(Err(e), ce)
+      }
+    }
+    match opts.enhance_target {
+      FullFrame => {
+        enh_out_w = match film_enhance::scale_dim(pw, session.caps.scale) {
+          Ok(v) => v
+          Err(e) => {
+            let ce : Array[String] = []
+            match session.close_checked(w) { Ok(()) => (); Err(x) => ce.push(x) }
+            return merge_cleanup_err(Err(e), ce)
+          }
+        }
+        enh_out_h = match film_enhance::scale_dim(ph, session.caps.scale) {
+          Ok(v) => v
+          Err(e) => {
+            let ce : Array[String] = []
+            match session.close_checked(w) { Ok(()) => (); Err(x) => ce.push(x) }
+            return merge_cleanup_err(Err(e), ce)
+          }
+        }
+        if target_frames.length() == 0 {
+          match check_even_output_dims(enh_out_w, enh_out_h, opts.profile) {
+            Ok(()) => ()
+            Err(e) => {
+              let ce : Array[String] = []
+              match session.close_checked(w) { Ok(()) => (); Err(x) => ce.push(x) }
+              return merge_cleanup_err(Err(e), ce)
+            }
+          }
+        }
+      }
+      Track3D => {
+        enh_render_w = match film_enhance::inverse_scale_dim(pw, session.caps.scale) {
+          Ok(v) => v
+          Err(e) => {
+            let ce : Array[String] = []
+            match session.close_checked(w) { Ok(()) => (); Err(x) => ce.push(x) }
+            return merge_cleanup_err(Err(e), ce)
+          }
+        }
+        enh_render_h = match film_enhance::inverse_scale_dim(ph, session.caps.scale) {
+          Ok(v) => v
+          Err(e) => {
+            let ce : Array[String] = []
+            match session.close_checked(w) { Ok(()) => (); Err(x) => ce.push(x) }
+            return merge_cleanup_err(Err(e), ce)
+          }
+        }
+        if target_frames.length() == 0 {
+          match check_even_output_dims(pw, ph, opts.profile) {
+            Ok(()) => ()
+            Err(e) => {
+              let ce : Array[String] = []
+              match session.close_checked(w) { Ok(()) => (); Err(x) => ce.push(x) }
+              return merge_cleanup_err(Err(e), ce)
+            }
+          }
+        }
+      }
+    }
+    enh_out_fps_num = match checked_enh_fps_num(spec.fps_num, session.caps.fps_mult) {
+      Ok(v) => v
+      Err(e) => {
+        let ce : Array[String] = []
+        match session.close_checked(w) { Ok(()) => (); Err(x) => ce.push(x) }
+        return merge_cleanup_err(Err(e), ce)
+      }
+    }
+    enh_session = Some(session)
+  }
 
   let effective_params = opts.params.with_transparent(cfg.transparent)
   let time_sig = signals::signal(0L)
+  let rev_sig = signals::signal(0)
   let scratch = FixedArray::make(buf_len, (0).to_byte())
-  let t = open_film_tester(spec, effective_params, time_sig)?
+  let t = match open_film_tester(spec, effective_params, time_sig, rev_sig=Some(rev_sig)) {
+    Ok(v) => v
+    Err(e) => {
+      let ce : Array[String] = []
+      match enh_session {
+        Some(s) => match s.close_checked(w) { Ok(()) => (); Err(x) => ce.push(x) }
+        None => ()
+      }
+      return merge_cleanup_err(Err(e), ce)
+    }
+  }
+
+  match enh_session {
+    Some(session) => {
+      if target_frames.length() > 0 {
+        let img_profile = if opts.profile.is_image() { opts.profile } else { film_encode::EncodeProfile::Png }
+        let res = match opts.enhance_target {
+          FullFrame => render_film_enhanced_full_stills(
+            w, spec, opts, target_frames, still_outputs, out_total, source_period_ns,
+            pw, ph, enh_out_w, enh_out_h, cfg, t, time_sig, scratch, session, img_profile,
+          )
+          Track3D => match opts.track3d_driver {
+            Some(driver) => render_film_enhanced_track3d_stills(
+              w, spec, opts, driver, target_frames, still_outputs, out_total,
+              pw, ph, enh_render_w, enh_render_h, cfg, t, time_sig, rev_sig, scratch, session, img_profile,
+            )
+            None => Err("--enhance-target 3d-only requires a film binary compiled with Track3DDriver support")
+          }
+        }
+        let close_res = session.close_checked(w)
+        dispose_offscreen_tester(t)
+        match (res, close_res) {
+          (Ok((report, staged)), Ok(())) => {
+            publish_staged_outputs(w, staged)?
+            return Ok(report)
+          }
+          (Ok((_report, staged)), Err(ce)) => {
+            cleanup_staged_outputs(w, staged)
+            return Err("cleanup error: " + ce)
+          }
+          (Err(e), Ok(())) => return Err(e)
+          (Err(e), Err(ce)) => return Err(e + "; cleanup error: " + ce)
+        }
+      }
+      let mut audio_lufs = -120.0
+      let mut audio_tp = -120.0
+      let mut audio_buf_opt : Option[film_audio::AudioBuffer] = None
+      let mut wav_buf_opt : Option[film_audio::AudioBuffer] = None
+      let mut sample_rate = 0
+      let need_mux_audio = opts.include_audio && !is_chunk && opts.profile != film_encode::EncodeProfile::Gif
+      let need_wav_export = !opts.audio_out_wav.is_empty()
+      if need_mux_audio || need_wav_export {
+        match spec.audio {
+          Some(gen) => {
+            let raw_buf = gen(effective_params)
+            let mr = match film_audio::try_master_loudness(raw_buf, target_lufs=-16.0, ceiling_dbtp=-1.5) {
+              Ok(r) => r
+              Err(e) => {
+                let ce : Array[String] = []
+                match session.close_checked(w) { Ok(()) => (); Err(x) => ce.push(x) }
+                dispose_offscreen_tester(t)
+                return merge_cleanup_err(Err("audio mastering failed: " + e), ce)
+              }
+            }
+            audio_lufs = mr.output_lufs
+            audio_tp = mr.true_peak_dbtp
+            if need_wav_export {
+              wav_buf_opt = Some(mr.buffer)
+            }
+            if need_mux_audio {
+              sample_rate = mr.buffer.sample_rate
+              audio_buf_opt = Some(mr.buffer)
+            }
+          }
+          None => ()
+        }
+      }
+      let res = match opts.enhance_target {
+        FullFrame => render_film_enhanced_full_video(
+          w, spec, opts, chunk_start_f, chunk_end_f, out_total, source_period_ns,
+          pw, ph, enh_out_w, enh_out_h, enh_out_fps_num, cfg, t, time_sig, scratch, session,
+          audio_buf_opt, wav_buf_opt, sample_rate, audio_lufs, audio_tp,
+        )
+        Track3D => match opts.track3d_driver {
+          Some(driver) => render_film_enhanced_track3d_video(
+            w, spec, opts, driver, chunk_start_f, chunk_end_f, out_total,
+            pw, ph, enh_render_w, enh_render_h, enh_out_fps_num, cfg, t, time_sig, rev_sig, scratch, session,
+            audio_buf_opt, wav_buf_opt, sample_rate, audio_lufs, audio_tp,
+          )
+          None => Err("--enhance-target 3d-only requires a film binary compiled with Track3DDriver support")
+        }
+      }
+      let close_res = session.close_checked(w)
+      dispose_offscreen_tester(t)
+      match (res, close_res) {
+        (Ok((report, staged)), Ok(())) => {
+          publish_staged_outputs(w, staged)?
+          return Ok(report)
+        }
+        (Ok((_report, staged)), Err(ce)) => {
+          cleanup_staged_outputs(w, staged)
+          return Err("cleanup error: " + ce)
+        }
+        (Err(e), Ok(())) => return Err(e)
+        (Err(e), Err(ce)) => return Err(e + "; cleanup error: " + ce)
+      }
+    }
+    None => ()
+  }
 
   if target_frames.length() > 0 {
     let img_profile = if opts.profile.is_image() { opts.profile } else { film_encode::EncodeProfile::Png }
@@ -957,12 +2066,9 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
         write_filmstrip_slot(strip_canvas, sw, out_h, idx, rgba, pw, ph, opts.strip_thumb_w, 12)
       }
       dispose_offscreen_tester(t)
-      ensure_parent_dir(w, opts.out_path)?
       let encoded = film_encode::encode_still_bytes(sw, sh, strip_canvas, img_profile)?
-      match fs::write_file(w, opts.out_path, encoded) {
-        Ok(()) => ()
-        Err(_) => return Err("failed to write filmstrip: " + opts.out_path)
-      }
+      let st_out = stage_output_bytes(w, opts.out_path, encoded, "strip")?
+      publish_staged_outputs(w, [st_out])?
       return Ok(RenderReport::{
         out_path: opts.out_path,
         written_files: [opts.out_path],
@@ -978,7 +2084,8 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
       })
     }
 
-    // Streaming stills/beats: encode & persist each frame immediately so RAM stays bounded.
+    // Staged stills/beats: encode & stage every frame first, then publish atomically as one group.
+    let staged : Array[StagedOutput] = []
     let written : Array[String] = []
     let mut skips = 0
     for idx in 0..<target_frames.length() {
@@ -987,24 +2094,23 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
       let t_ns = sample_time_for_output_frame_ns(safe_f, spec.fps_num, spec.fps_den, opts.speed)
       let (rgba, skipped) = match render_at_with_tester(t, spec, time_sig, t_ns, source_period_ns, opts.shutter_samples, cfg, pw, ph, scratch) {
         Ok(v) => v
-        Err(e) => { dispose_offscreen_tester(t); return Err(e) }
+        Err(e) => { cleanup_staged_outputs(w, staged); dispose_offscreen_tester(t); return Err(e) }
       }
       if skipped { skips = skips + 1 }
       let out_file = still_outputs[idx]
-      match ensure_parent_dir(w, out_file) {
-        Ok(()) => ()
-        Err(e) => { dispose_offscreen_tester(t); return Err(e) }
-      }
       let encoded = match film_encode::encode_still_bytes(pw, ph, rgba, img_profile) {
         Ok(b) => b
-        Err(e) => { dispose_offscreen_tester(t); return Err(e) }
+        Err(e) => { cleanup_staged_outputs(w, staged); dispose_offscreen_tester(t); return Err(e) }
       }
-      match fs::write_file(w, out_file, encoded) {
-        Ok(()) => written.push(out_file)
-        Err(_) => { dispose_offscreen_tester(t); return Err("failed to write still: " + out_file) }
+      let st_out = match stage_output_bytes(w, out_file, encoded, "still") {
+        Ok(s) => s
+        Err(e) => { cleanup_staged_outputs(w, staged); dispose_offscreen_tester(t); return Err(e) }
       }
+      staged.push(st_out)
+      written.push(out_file)
     }
     dispose_offscreen_tester(t)
+    publish_staged_outputs(w, staged)?
     return Ok(RenderReport::{
       out_path: written[0],
       written_files: written,
@@ -1020,24 +2126,12 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
     })
   }
 
-  // 2) Video render mode (unified speed timeline, streaming shutter blur, chunk validation, BS.1770-4 audio)
-  let (start_f, end_f) = if is_chunk {
-    match parse_chunk_spec(opts.chunk_spec) {
-      Ok((k, n)) => match chunk_frame_range(out_total, k, n) {
-        Ok(rng) => rng
-        Err(err) => { dispose_offscreen_tester(t); return Err(err) }
-      }
-      Err(err) => { dispose_offscreen_tester(t); return Err(err) }
-    }
-  } else {
-    (0, out_total)
-  }
-
+  // 2) Video render mode (unified speed timeline, streaming shutter blur, atomic staged publish, BS.1770-4 audio)
   let mut audio_lufs = -120.0
   let mut audio_tp = -120.0
   let mut audio_buf_opt : Option[film_audio::AudioBuffer] = None
+  let mut wav_buf_opt : Option[film_audio::AudioBuffer] = None
   let mut sample_rate = 0
-  let mut wav_written = false
   let need_mux_audio = opts.include_audio && !is_chunk && opts.profile != film_encode::EncodeProfile::Gif
   let need_wav_export = !opts.audio_out_wav.is_empty()
   if need_mux_audio || need_wav_export {
@@ -1051,14 +2145,7 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
         audio_lufs = mr.output_lufs
         audio_tp = mr.true_peak_dbtp
         if need_wav_export {
-          match ensure_parent_dir(w, opts.audio_out_wav) {
-            Ok(()) => ()
-            Err(e) => { dispose_offscreen_tester(t); return Err(e) }
-          }
-          match film_encode::write_wav_file(w, opts.audio_out_wav, mr.buffer) {
-            Ok(()) => { wav_written = true }
-            Err(e) => { dispose_offscreen_tester(t); return Err(e) }
-          }
+          wav_buf_opt = Some(mr.buffer)
         }
         if need_mux_audio {
           sample_rate = mr.buffer.sample_rate
@@ -1069,12 +2156,12 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
     }
   }
 
-  match ensure_parent_dir(w, opts.out_path) {
-    Ok(()) => ()
+  let vid_stage = match new_staged_output(w, opts.out_path, file_ext_of(opts.out_path, opts.profile.default_ext()), "video") {
+    Ok(s) => s
     Err(e) => { dispose_offscreen_tester(t); return Err(e) }
   }
   let wr = match film_encode::open_video_writer(
-    opts.out_path,
+    vid_stage.tmp_path,
     pw,
     ph,
     spec.fps_num,
@@ -1083,7 +2170,7 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
     sample_rate,
   ) {
     Ok(v) => v
-    Err(e) => { dispose_offscreen_tester(t); return Err(e) }
+    Err(e) => { cleanup_single_staged(w, vid_stage, false); dispose_offscreen_tester(t); return Err(e) }
   }
 
   let mut prev_canonical_t_ns = -1L
@@ -1094,7 +2181,7 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
   let mut skips = 0
   let mut encoded_count = 0
 
-  for f in start_f..<end_f {
+  for f in chunk_start_f..<chunk_end_f {
     let t_ns = sample_time_for_output_frame_ns(f, spec.fps_num, spec.fps_den, opts.speed)
     let in_hold = hold_window_index_at(t_ns, spec.holds) >= 0
     let canon_t_ns = canonical_hold_time_ns(t_ns, spec.holds, spec.cuts)
@@ -1113,7 +2200,7 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
     } else {
       let (rgba, skipped) = match render_at_with_tester(t, spec, time_sig, t_ns, source_period_ns, opts.shutter_samples, cfg, pw, ph, scratch) {
         Ok(v) => v
-        Err(e) => { wr.close(); dispose_offscreen_tester(t); return Err(e) }
+        Err(e) => { wr.close(); cleanup_single_staged(w, vid_stage, false); dispose_offscreen_tester(t); return Err(e) }
       }
       if skipped { skips = skips + 1 }
       prev_frame = rgba
@@ -1124,7 +2211,7 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
     }
     match wr.write_frame(out_rgba) {
       Ok(()) => encoded_count = encoded_count + 1
-      Err(e) => { wr.close(); dispose_offscreen_tester(t); return Err(e) }
+      Err(e) => { wr.close(); cleanup_single_staged(w, vid_stage, false); dispose_offscreen_tester(t); return Err(e) }
     }
   }
 
@@ -1133,7 +2220,7 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
       let pcm = buf.to_pcm16_le_bytes()
       match wr.write_audio_pcm16(pcm) {
         Ok(()) => ()
-        Err(e) => { wr.close(); dispose_offscreen_tester(t); return Err(e) }
+        Err(e) => { wr.close(); cleanup_single_staged(w, vid_stage, false); dispose_offscreen_tester(t); return Err(e) }
       }
     }
     None => ()
@@ -1141,20 +2228,30 @@ pub fn render_film(w : World, spec : FilmSpec, opts : RenderOptions) -> Result[R
   let enc_name = wr.choice.encoder
   match wr.finish() {
     Ok(()) => ()
-    Err(e) => { dispose_offscreen_tester(t); return Err(e) }
+    Err(e) => { cleanup_single_staged(w, vid_stage, false); dispose_offscreen_tester(t); return Err(e) }
   }
   dispose_offscreen_tester(t)
 
+  let staged : Array[StagedOutput] = [vid_stage]
   let written_files : Array[String] = [opts.out_path]
-  if wav_written {
-    written_files.push(opts.audio_out_wav)
+  match wav_buf_opt {
+    Some(wbuf) => {
+      let ws = match stage_wav_output(w, opts.audio_out_wav, wbuf) {
+        Ok(s) => s
+        Err(e) => { cleanup_staged_outputs(w, staged); return Err(e) }
+      }
+      staged.push(ws)
+      written_files.push(opts.audio_out_wav)
+    }
+    None => ()
   }
+  publish_staged_outputs(w, staged)?
   Ok(RenderReport::{
     out_path: opts.out_path,
     written_files,
     width: pw,
     height: ph,
-    frames_total: end_f - start_f,
+    frames_total: chunk_end_f - chunk_start_f,
     frames_encoded: encoded_count,
     frames_deduped: deduped,
     shutter_skips: skips,

@@ -105,10 +105,14 @@ pub fn checked_spec_pixel_dim(logical : Double, scale : Double, label : String) 
     return Err(label + " and scale must be finite and positive")
   }
   let px_d = logical * scale + 0.5
-  if !film_core::is_finite(px_d) || px_d < 1.0 || px_d > 32768.0 {
+  if !film_core::is_finite(px_d) || px_d < 0.0 || px_d > 2147483647.0 {
     return Err(label + " pixel dimension out of bounds [1, 32768]")
   }
-  Ok(px_d.to_int())
+  let px = px_d.to_int()
+  if px < 1 || px > 32768 {
+    return Err(label + " pixel dimension out of bounds [1, 32768]")
+  }
+  Ok(px)
 }
 
 pub fn validate_spec_geometry(spec : film_host::FilmSpec) -> Result[(Int, Int, Int), String] {

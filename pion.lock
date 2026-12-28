@@ -39,8 +39,8 @@ subdir = "packages/dmath"
 [[package]]
 name = "ffmpeg"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "tag:ffmpeg-v0.39.0"
-rev = "2e4c7d28864d9ffa977f996236cd55662d976b8b"
+ref = "tag:ffmpeg-v0.40.5"
+rev = "30e8668b2bb166dc2142b437a4181243f8102154"
 subdir = "packages/ffmpeg"
 
 [[package]]

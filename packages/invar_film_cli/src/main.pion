@@ -33,6 +33,8 @@ fn print_usage(w : World) -> Unit {
   println_out(w, "                    [--profile draft|high|lossless|prores4444|webm-alpha|gif|png|webp]")
   println_out(w, "                    [--stills] [--at f0,f30,f90] [--beats] [--strip] [--transparent]")
   println_out(w, "                    [--shutter N] [--speed S] [--chunk k/N]")
+  println_out(w, "                    [--enhancer <path>] [--enhancer-arg <arg> ...] [--enhance-target full|3d-only]")
+  println_out(w, "                    [--enhancer-timeout-ms N]")
   println_out(w, "                    [--audio-wav path] [--no-audio] [--out path]")
   println_out(w, "  invar-film join --inputs a.mp4,b.mp4 [--audio mix.wav] --out final.mp4")
   println_out(w, "  invar-film verify <example> [--set k=v ...] [--params-json path] [--frames f0,f30] [--all-frames] [--max-frame-step-px N] [--bleed N] [--json]")
@@ -44,7 +46,9 @@ fn print_usage(w : World) -> Unit {
   println_out(w, "  invar-film diff <before> <after> [--video] [--heatmap out.png] [--json]")
   println_out(w, "  invar-film lab <before.mp4> <after.mp4> --out ab.mp4 [--json]")
   println_out(w, "  invar-film qa <video> [--audio-wav path] [--loop] [--require-audio] [--target-lufs val] [--lufs-tol tol] [--expect-white-255] [--json]")
-  println_out(w, "  invar-film proof <example> [--set k=v ...] [--params-json path] --out proof.json [--json]")
+  println_out(w, "  invar-film proof <example> [--set k=v ...] [--params-json path] [--enhancer path] [--enhancer-arg arg] [--perceptual] [--min-psnr dB] [--min-ssim val] --out proof.json [--json]")
+  println_out(w, "  invar-film enhance <input.mp4> --enhancer <path> [--enhancer-arg <arg> ...] [--profile p] [--transparent] [--cuts ms1,ms2] [--chunk k/N] --out output.mp4 [--json]")
+  println_out(w, "  invar-film worker-ref --mode <passthrough|upscale2x|interp2x|temporal_ema|delay2|non_det|opaque_only>")
   println_out(w, "  invar-film catalog [query] [--json]")
   println_out(w, "  invar-film project <project.json> --out final.mp4 [--json]")
 }
@@ -325,6 +329,10 @@ pub fn main(w : World) -> Int {
     cmd_qa(w, args)
   } else if cmd == "proof" {
     cmd_proof(w, args)
+  } else if cmd == "enhance" {
+    cmd_enhance(w, args)
+  } else if cmd == "worker-ref" {
+    cmd_worker_ref(w, args)
   } else if cmd == "catalog" {
     cmd_catalog(w, args)
   } else if cmd == "project" {
