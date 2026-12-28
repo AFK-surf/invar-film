@@ -16,8 +16,8 @@ members = [
 
 [workspace.dependencies]
 chisel = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "chisel-v0.1.0", subdir = "packages/chisel" }
-threep = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "threep-v0.1.0", subdir = "packages/threep" }
-threep_gpu = { git = "https://github.com/AFK-surf/pion-native.git", tag = "threep_gpu-v0.1.1", subdir = "packages/threep_gpu" }
+threep = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "threep-v0.1.1", subdir = "packages/threep" }
+threep_gpu = { git = "https://github.com/AFK-surf/pion-native.git", tag = "threep_gpu-v0.1.3", subdir = "packages/threep_gpu" }
 
 [native]
 allow_deps = ["film", "halt", "host", "hostapi", "ffmpeg", "gpu"]
