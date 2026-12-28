@@ -2,7 +2,7 @@
 name = "hardware_showcase_3d"
 version = "0.1.0"
 license = "MIT"
-description = "Flagship 2x (2560x1440) pure-Pion 3D+2D fused hardware cutaway showcase using Chisel-Pipe, ThreeP, AgX, IBL, Bloom, and Liquid Glass callouts"
+description = "Flagship 2x (2560x1440) pure-Pion 3D+2D fused hardware cutaway showcase using Chisel-Pipe, ThreeP, AgX, IBL, Bloom, and Frosted Glass callouts"
 
 [dependencies]
 film_core = { path = "../../packages/film_core" }

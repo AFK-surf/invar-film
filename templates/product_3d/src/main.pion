@@ -4,6 +4,7 @@
 import "film_3d"
 import "film_core"
 import "film_host"
+import "film_verify"
 import "hostapi"
 import "paint"
 import "threep"
@@ -164,7 +165,7 @@ pub fn film_spec() -> film_host::FilmSpec {
 }
 
 pub fn main(w : World) -> Int {
-  let code = film_host::run_film_cli(w, film_spec(), world_args(w))
+  let code = film_verify::run_single_film_cli(w, film_spec(), world_args(w))
   release_runtime()
   code
 }

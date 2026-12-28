@@ -1,5 +1,6 @@
 // Unit tests for CLI safety guarantees (`init` never overwrites existing files, isolated temp dirs).
 
+import "film_core"
 import "film_encode"
 import "film_stage"
 import "fs"
@@ -29,7 +30,7 @@ test "init refuses to overwrite existing sentinel file and preserves bytes" (w :
   let _ = fs::remove_dir(w, base)
 }
 
-test "init generates compilable templates with film_host allow_deps and view import" (w : World) {
+test "init generates compilable templates matching static templates/ byte-for-byte" (w : World) {
   let root = match film_encode::make_temp_dir(w, "cli-init-tpl") {
     Ok(d) => d
     Err(e) => { assert(false, e); return }
@@ -40,6 +41,20 @@ test "init generates compilable templates with film_host allow_deps and view imp
       Ok(()) => ()
       Err(e) => { assert(false, e); return }
     }
+    for rel in ["pion.toml", "src/main.pion", "README.md"] {
+      let gen_txt = match fs::read_to_string(w, dir + "/" + rel) {
+        Ok(s) => s
+        Err(_) => { assert(false, "missing generated " + tpl + "/" + rel); return }
+      }
+      let static_txt = match fs::read_to_string(w, "templates/" + tpl + "/" + rel) {
+        Ok(s) => s
+        Err(_) => match fs::read_to_string(w, "../../templates/" + tpl + "/" + rel) {
+          Ok(s) => s
+          Err(_) => { assert(false, "missing static templates/" + tpl + "/" + rel); return }
+        }
+      }
+      assert(gen_txt == static_txt, "drift detected between embedded init template and templates/" + tpl + "/" + rel)
+    }
     match fs::read_to_string(w, dir + "/pion.toml") {
       Ok(t) => {
         assert(t.contains("\"film_host\""), "allow_deps must include film_host")
@@ -47,8 +62,17 @@ test "init generates compilable templates with film_host allow_deps and view imp
         assert(t.contains("branch = \"main\""))
         if tpl == "product_3d" {
           assert(t.contains("\"gpu\""), "product_3d allow_deps must include gpu")
+          assert(t.contains("\"film_verify\""), "product_3d allow_deps must include film_verify")
           assert(t.contains("subdir = \"packages/film_3d\""))
+          assert(t.contains("subdir = \"packages/film_verify\""))
           assert(t.contains("[workspace.dependencies]"))
+        } else {
+          assert(!t.contains("film_3d") && !t.contains("threep") && !t.contains("chisel"), tpl + " must not depend on 3D packages")
+          if tpl != "ui-demo" {
+            assert(t.contains("\"film_verify\""), tpl + " allow_deps must include film_verify")
+            assert(t.contains("subdir = \"packages/film_stage\""), tpl + " must depend on film_stage")
+            assert(t.contains("subdir = \"packages/film_verify\""), tpl + " must depend on film_verify")
+          }
         }
       }
       Err(_) => assert(false, "missing generated pion.toml for " + tpl)
@@ -61,7 +85,8 @@ test "init generates compilable templates with film_host allow_deps and view imp
         if tpl == "ui-demo" {
           assert(s.contains("film_host::run_app_cli("))
         } else {
-          assert(s.contains("film_host::run_film_cli("))
+          assert(s.contains("film_verify::run_single_film_cli("))
+          assert(s.contains("params.is_transparent()"))
         }
       }
       Err(_) => assert(false, "missing generated src/main.pion for " + tpl)
@@ -73,6 +98,51 @@ test "init generates compilable templates with film_host allow_deps and view imp
     let _ = fs::remove_dir(w, dir)
   }
   let _ = fs::remove_dir(w, root)
+}
+
+test "relay_pulse f359 CPU inspect aligns with canonical hold time 5.600s and GPU playhead" {
+  let spec = relay_pulse::film_spec()
+  let params = match film_core::resolve_params(spec.param_specs, [], "") {
+    Ok(p) => p
+    Err(e) => { assert(false, e); return }
+  }
+  let d336 = match film_verify::inspect_layout(spec, params, 336) {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
+  let d359 = match film_verify::inspect_layout(spec, params, 359) {
+    Ok(d) => d
+    Err(e) => { assert(false, e); return }
+  }
+  assert(d359.time_ns == 5600000000L, "relay_pulse f359 must canonicalize to 5.600s (got " + d359.time_ns.to_string() + ")")
+  assert(d359.raw_time_ns > 5980000000L, "relay_pulse f359 raw_time_ns must record original ~5.983s")
+  let diff = film_verify::diff_layout(d336, d359)
+  assert(diff.moved.length() == 0 && diff.added.length() == 0 && diff.removed.length() == 0, "relay_pulse f359 CPU layout must match canonical hold frame f336 identically")
+  let j = d359.to_json()
+  assert(j.contains("\"time_ms\":5600.00"), "inspect JSON must report time_ms=5600.00: " + j)
+}
+
+test "relay_pulse verify --max-frame-step-px 1 without --all-frames fails instead of silently passing" {
+  let spec = relay_pulse::film_spec()
+  let params = match film_core::resolve_params(spec.param_specs, [], "") {
+    Ok(p) => p
+    Err(e) => { assert(false, e); return }
+  }
+  let rep = film_verify::verify_film(spec, params, max_frame_step_px=1.0)
+  assert(!rep.ok, "relay_pulse with max_frame_step_px=1.0 must fail")
+  assert(rep.all_frames && rep.checked_frames.length() == 360, "max_frame_step_px>0 without --frames must check all 360 frames")
+  assert(rep.max_observed_step_px > 1.0, "expected max_observed_step_px > 1.0, got " + rep.max_observed_step_px.to_string())
+  let j = rep.to_json()
+  assert(j.contains("\"ok\":false") && j.contains("\"all_frames\":true"), "unexpected verify JSON: " + j)
+}
+
+test "catalog metadata matches real 2D example film_spec dimensions and fps" {
+  let specs = [relay_pulse::film_spec(), architecture_blueprint::film_spec(), stage_showcase::film_spec()]
+  for sp in specs {
+    let cat = film_verify::catalog_json(query=sp.id)
+    let expect = "\"fps\":" + (sp.fps_num / sp.fps_den).to_string() + ",\"width\":" + sp.pixel_width().to_string() + ",\"height\":" + sp.pixel_height().to_string()
+    assert(cat.contains(expect), "catalog drift for " + sp.id + ": expected " + expect + " in " + cat)
+  }
 }
 
 test "verify_cmd helpers parse single frame selectors and catalog matches qa" {

@@ -19,8 +19,10 @@ pub struct ScoutReport {
   pub fps_num : Int
   pub fps_den : Int
   pub total_frames : Int
+  pub scout_stride : Int
   pub duration_ms : Double
   pub sampled_frames : Array[Int]
+  pub sampled_reasons : Array[String]
   pub image_paths : Array[String]
 }
 
@@ -62,8 +64,10 @@ pub fn ScoutReport::to_json(self : ScoutReport) -> String {
   "\"fps_num\":" + self.fps_num.to_string() + "," +
   "\"fps_den\":" + self.fps_den.to_string() + "," +
   "\"total_frames\":" + self.total_frames.to_string() + "," +
+  "\"scout_stride\":" + self.scout_stride.to_string() + "," +
   "\"duration_ms\":" + fmt_fixed(self.duration_ms, 2) + "," +
   "\"sampled_frames\":" + json_int_array(self.sampled_frames) + "," +
+  "\"sampled_reasons\":" + json_str_array(self.sampled_reasons) + "," +
   "\"image_paths\":" + json_str_array(self.image_paths) +
   "}"
 }
@@ -91,42 +95,158 @@ fn sort_ints(arr : Array[Int]) -> Array[Int] {
   out
 }
 
-fn scout_beat_frames(spec : film_host::FilmSpec, total : Int) -> Array[Int] {
-  let last = if total > 0 { total - 1 } else { 0 }
-  let raw : Array[Int] = [0]
+fn append_reason(frames : Array[Int], reasons : Array[String], priorities : Array[Int], f : Int, reason : String, prio : Int) -> Unit {
+  for i in 0..<frames.length() {
+    if frames[i] == f {
+      if !reasons[i].contains(reason) {
+        reasons[i] = reasons[i] + "+" + reason
+      }
+      if prio < priorities[i] {
+        priorities[i] = prio
+      }
+      return
+    }
+  }
+  frames.push(f)
+  reasons.push(reason)
+  priorities.push(prio)
+}
+
+/// Stride used when scanning CPU frames for smart scout metrics (1 when `total <= 480`).
+pub fn scout_stride_for_total(total : Int) -> Int {
+  let max_scan = 480
+  if total <= max_scan { 1 } else { (total + max_scan - 1) / max_scan }
+}
+
+/// CPU-guided smart scout frame selection combining start/end, cues/cuts/holds/midpoint
+/// with measured peak instantaneous motion (`fastest_motion`) and tightest canvas safe-margin
+/// clearance (`tightest_clearance`). Returns sorted `(frames, reasons)` capped at 12 entries.
+pub fn smart_scout_frames(
+  spec : film_host::FilmSpec,
+  params : film_core::ParamValues,
+  total : Int,
+) -> (Array[Int], Array[String]) {
+  if total <= 0 {
+    return ([], [])
+  }
+  let last = total - 1
+  let c_frames : Array[Int] = []
+  let c_reasons : Array[String] = []
+  let c_prios : Array[Int] = []
   let clamp_f = fn(t_ns : Int64) -> Int {
     match film_core::checked_frame_index_at(t_ns, spec.fps_num, spec.fps_den) {
       Ok(f) => if f < 0 { 0 } else if f > last { last } else { f }
       Err(_) => if t_ns < 0L { 0 } else { last }
     }
   }
+  append_reason(c_frames, c_reasons, c_prios, 0, "start", 0)
   for c in spec.grid.cues {
-    push_unique_int(raw, clamp_f(c.time_ns))
+    append_reason(c_frames, c_reasons, c_prios, clamp_f(c.time_ns), "cue:" + c.name, 2)
   }
   for cw in spec.cuts {
-    push_unique_int(raw, clamp_f(cw.start_ns))
+    append_reason(c_frames, c_reasons, c_prios, clamp_f(cw.start_ns), "cut:" + cw.label, 1)
   }
   for hw in spec.holds {
-    push_unique_int(raw, clamp_f(hw.start_ns))
+    append_reason(c_frames, c_reasons, c_prios, clamp_f(hw.start_ns), "hold:" + hw.label, 3)
   }
   if total > 2 {
-    push_unique_int(raw, total / 2)
+    append_reason(c_frames, c_reasons, c_prios, total / 2, "midpoint", 4)
   }
-  push_unique_int(raw, last)
-  let sorted = sort_ints(raw)
-  if sorted.length() <= 12 {
-    return sorted
+  append_reason(c_frames, c_reasons, c_prios, last, "end", 0)
+
+  // Scan CPU frames (exact canonical hold time) for peak motion and tightest safe-margin clearance.
+  let step = scout_stride_for_total(total)
+  let mut best_motion = 0.0
+  let mut best_motion_f = -1
+  let mut min_clr = 1.0e9
+  let mut min_clr_f = -1
+  let mut prev_raw_ns = 0L
+  let mut prev_geom : Array[FrameGeomEntry] = []
+  let mut have_prev = false
+  let mut f = 0
+  while f < total {
+    match film_core::checked_frame_time_ns(f, spec.fps_num, spec.fps_den) {
+      Ok(raw_ns) => {
+        let eff_ns = film_host::canonical_hold_time_ns(raw_ns, spec.holds, spec.cuts)
+        match build_cpu_drawn(spec, params, eff_ns) {
+          Ok((drawn, depths, _)) => {
+            let (cur_geom, clr) = extract_geom_entries(drawn, depths, spec)
+            if clr < 1.0e8 && (min_clr_f < 0 || clr < min_clr - 0.01) {
+              min_clr = clr
+              min_clr_f = f
+            }
+            if have_prev && !crosses_or_in_cut(prev_raw_ns, raw_ns, spec.cuts) {
+              let (mv, _) = max_geom_step(prev_geom, cur_geom)
+              if mv > best_motion + 0.01 {
+                best_motion = mv
+                best_motion_f = f
+              }
+            }
+            prev_raw_ns = raw_ns
+            prev_geom = cur_geom
+            have_prev = true
+          }
+          Err(_) => ()
+        }
+      }
+      Err(_) => ()
+    }
+    if f < last && f + step >= total {
+      f = last
+    } else {
+      f = f + step
+    }
   }
-  // Cap scout stills at 12 representative beats.
-  let capped : Array[Int] = []
-  for i in 0..<12 {
-    let idx = ((i.to_int64() * (sorted.length() - 1).to_int64()) / 11L).to_int()
-    push_unique_int(capped, sorted[idx])
+  if best_motion_f >= 0 && best_motion > 0.01 {
+    append_reason(c_frames, c_reasons, c_prios, best_motion_f, "fastest_motion", 0)
   }
-  capped
+  if min_clr_f >= 0 {
+    append_reason(c_frames, c_reasons, c_prios, min_clr_f, "tightest_clearance", 0)
+  }
+
+  // Sort by priority (then frame ascending) when capping to 12, then sort selected by frame.
+  let n = c_frames.length()
+  let chosen : Array[Int] = []
+  let chosen_reasons : Array[String] = []
+  if n <= 12 {
+    for i in 0..<n {
+      chosen.push(c_frames[i])
+      chosen_reasons.push(c_reasons[i])
+    }
+  } else {
+    let idxs : Array[Int] = []
+    for i in 0..<n { idxs.push(i) }
+    for i in 1..<n {
+      let key = idxs[i]
+      let mut j = i - 1
+      while j >= 0 && (c_prios[idxs[j]] > c_prios[key] || (c_prios[idxs[j]] == c_prios[key] && c_frames[idxs[j]] > c_frames[key])) {
+        idxs[j + 1] = idxs[j]
+        j = j - 1
+      }
+      idxs[j + 1] = key
+    }
+    for k in 0..<12 {
+      let idx = idxs[k]
+      chosen.push(c_frames[idx])
+      chosen_reasons.push(c_reasons[idx])
+    }
+  }
+  for i in 1..<chosen.length() {
+    let kf = chosen[i]
+    let kr = chosen_reasons[i]
+    let mut j = i - 1
+    while j >= 0 && chosen[j] > kf {
+      chosen[j + 1] = chosen[j]
+      chosen_reasons[j + 1] = chosen_reasons[j]
+      j = j - 1
+    }
+    chosen[j + 1] = kf
+    chosen_reasons[j + 1] = kr
+  }
+  (chosen, chosen_reasons)
 }
 
-/// Fast 0.5x low-resolution preview render of key beats plus a structured `scout.json` summary.
+/// Fast 0.5x low-resolution preview render of smart-selected key beats plus a structured `scout.json` summary.
 pub fn scout_film(
   w : World,
   spec : film_host::FilmSpec,
@@ -141,7 +261,8 @@ pub fn scout_film(
   let half_scale = spec.scale * 0.5
   let scout_spec = film_host::FilmSpec::{ ..spec, scale: half_scale }
   let (sw, sh, _) = validate_spec_geometry(scout_spec)?
-  let frames = scout_beat_frames(spec, total)
+  let (frames, reasons) = smart_scout_frames(spec, params, total)
+  let scout_stride = scout_stride_for_total(total)
   let json_path = join_path(out_dir, "scout.json")
   let image_paths : Array[String] = []
   for f in frames {
@@ -154,13 +275,24 @@ pub fn scout_film(
     Ok(_) => ()
     Err(_) => return Err("failed to create scout output directory: " + out_dir)
   }
+  let frames_sb = StringBuilder::new()
+  frames_sb.write_string("[")
   for i in 0..<frames.length() {
     let f = frames[i]
     let t_ns = film_core::checked_frame_time_ns(f, spec.fps_num, spec.fps_den)?
+    let eff_ns = film_host::canonical_hold_time_ns(t_ns, spec.holds, spec.cuts)
     let rgba = film_host::render_still_rgba(scout_spec, t_ns, params)?
     let png_bytes = film_encode::encode_png_bytes(sw, sh, rgba)?
     atomic_write_bytes(w, image_paths[i], png_bytes)?
+    if i > 0 { frames_sb.write_string(",") }
+    frames_sb.write_string(
+      "{\"frame\":" + f.to_string() +
+      ",\"time_ms\":" + fmt_fixed(film_core::ms_of_ns(eff_ns), 2) +
+      ",\"reason\":" + json_esc(reasons[i]) +
+      ",\"image_path\":" + json_esc(image_paths[i]) + "}",
+    )
   }
+  frames_sb.write_string("]")
   let cuts_sb = StringBuilder::new()
   cuts_sb.write_string("[")
   for i in 0..<spec.cuts.length() {
@@ -198,8 +330,10 @@ pub fn scout_film(
     fps_num: spec.fps_num,
     fps_den: spec.fps_den,
     total_frames: total,
+    scout_stride,
     duration_ms: dur_ms,
     sampled_frames: frames,
+    sampled_reasons: reasons,
     image_paths,
   }
   let full_json =
@@ -213,11 +347,14 @@ pub fn scout_film(
     "\"fps_num\":" + spec.fps_num.to_string() + "," +
     "\"fps_den\":" + spec.fps_den.to_string() + "," +
     "\"total_frames\":" + rep.total_frames.to_string() + "," +
+    "\"scout_stride\":" + scout_stride.to_string() + "," +
     "\"duration_ms\":" + fmt_fixed(dur_ms, 2) + "," +
     "\"cues\":" + cues_sb.to_string() + "," +
     "\"cuts\":" + cuts_sb.to_string() + "," +
     "\"holds\":" + holds_sb.to_string() + "," +
     "\"sampled_frames\":" + json_int_array(frames) + "," +
+    "\"sampled_reasons\":" + json_str_array(reasons) + "," +
+    "\"frames\":" + frames_sb.to_string() + "," +
     "\"image_paths\":" + json_str_array(image_paths) + "," +
     "\"param_schema\":" + film_core::schema_json(spec.param_specs) +
     "}\n"

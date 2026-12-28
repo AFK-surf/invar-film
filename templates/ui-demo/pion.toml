@@ -1,0 +1,20 @@
+[package]
+name = "my_ui_demo"
+version = "0.1.0"
+license = "MIT"
+description = "Pure-Pion invar-film project (ui-demo)"
+
+[dependencies]
+film_core = { git = "https://github.com/AFK-surf/invar-film", branch = "main", subdir = "packages/film_core" }
+film_audio = { git = "https://github.com/AFK-surf/invar-film", branch = "main", subdir = "packages/film_audio" }
+film_encode = { git = "https://github.com/AFK-surf/invar-film", branch = "main", subdir = "packages/film_encode" }
+film_host = { git = "https://github.com/AFK-surf/invar-film", branch = "main", subdir = "packages/film_host" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "015cbdd5c5e7c3c855aabad417d4b09cebcdb53f", subdir = "packages/view" }
+fs = { std = true }
+
+[native]
+allow_deps = ["film_host", "film", "halt", "host", "hostapi", "ffmpeg"]
+
+[link.macos]
+flags = ["-Wl,-objc_stubs_small"]
+frameworks = ["Foundation", "Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit"]

@@ -58,6 +58,13 @@ rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/flate"
 
 [[package]]
+name = "gpu"
+git = "https://github.com/AFK-surf/pion-native.git"
+ref = "tag:gpu-v0.10.0"
+rev = "c360fd810276742793fc3cf2a9b94b0ac4a674f6"
+subdir = "packages/gpu"
+
+[[package]]
 name = "highlight"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:highlight-v0.3.0"
@@ -158,8 +165,8 @@ subdir = "packages/threep"
 [[package]]
 name = "threep_gpu"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "tag:threep_gpu-v0.1.0"
-rev = "cc96c1b17751fe1f5dc495b4e82063be434e8815"
+ref = "tag:threep_gpu-v0.1.1"
+rev = "c45b736594428f55194b1ae1c25a380950074571"
 subdir = "packages/threep_gpu"
 
 [[package]]

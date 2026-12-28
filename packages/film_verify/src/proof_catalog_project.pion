@@ -171,19 +171,67 @@ fn filter_cat_array(entries : Array[(String, String)], q : String) -> String {
   sb.to_string()
 }
 
-/// Emit machine-readable JSON catalog of templates, examples, encode profiles, and CLI commands.
+/// Emit machine-readable JSON catalog of templates, examples, primitives, easings, palettes,
+/// encode profiles, and CLI commands (single source of truth).
 pub fn catalog_json(query : String = "") -> String {
   let q = ascii_lower(query.trim())
   let templates = [
-    cat_entry("motion", "Stateless beat-synced motion graphics project", ""),
-    cat_entry("concept", "Explainer/concept animation starter", ""),
-    cat_entry("diagram", "Vector architecture diagram starter", ""),
-    cat_entry("promo", "Product promo film starter", ""),
-    cat_entry("ui-demo", "Stateful AppSpec interactive UI capture starter", ""),
+    cat_entry("motion", "Stateless beat-synced kinetic title and beat cards using film_stage", ",\"mode\":\"FilmSpec\",\"cli\":\"run_single_film_cli\",\"transparent\":true"),
+    cat_entry("diagram", "Vector architecture and mechanism diagram with connectors and callout badges", ",\"mode\":\"FilmSpec\",\"cli\":\"run_single_film_cli\",\"transparent\":true"),
+    cat_entry("concept", "Explainer card with spotlight mask, loupe lens, syntax-highlighted code, and TeX formula", ",\"mode\":\"FilmSpec\",\"cli\":\"run_single_film_cli\",\"transparent\":true"),
+    cat_entry("ui-demo", "Stateful AppSpec interactive UI capture starter", ",\"mode\":\"AppSpec\",\"cli\":\"run_app_cli\",\"transparent\":true"),
+    cat_entry("promo", "Product promo with macOS/iPhone device frames, cursor/touch ripples, and CameraRig dolly", ",\"mode\":\"FilmSpec\",\"cli\":\"run_single_film_cli\",\"transparent\":true"),
+    cat_entry("product_3d", "Pure-Pion 3D product turntable using Chisel-Pipe, ThreeP AgX/IBL, and Frosted Glass callouts", ",\"mode\":\"FilmSpec\",\"cli\":\"run_single_film_cli\",\"transparent\":true"),
   ]
   let examples = [
-    cat_entry("relay_pulse", "1920x1080 60fps 6s motion graphics + procedural 48kHz audio", ",\"fps\":60,\"width\":1920,\"height\":1080"),
-    cat_entry("architecture_blueprint", "Vector diagram blueprint with light/dark theme param", ",\"fps\":60,\"width\":1920,\"height\":1080"),
+    cat_entry("relay_pulse", "1920x1080 60fps 6s motion graphics + procedural 48kHz audio", ",\"fps\":60,\"width\":1920,\"height\":1080,\"duration_sec\":6,\"has_audio\":true"),
+    cat_entry("architecture_blueprint", "2400x1350 30fps (800x450@3x) vector diagram blueprint with light/dark theme param", ",\"fps\":30,\"width\":2400,\"height\":1350,\"duration_sec\":1,\"has_audio\":false"),
+    cat_entry("stage_showcase", "2400x1350 30fps (800x450@3x) film_stage showcase (mermaid, TeX, code, QR, loupe, cursor, HUD)", ",\"fps\":30,\"width\":2400,\"height\":1350,\"duration_sec\":1,\"has_audio\":false"),
+    cat_entry("hardware_showcase_3d", "2560x1440 30fps (1280x720@2x) pure-Pion 3D+2D fused cutaway + procedural 48kHz audio", ",\"fps\":30,\"width\":2560,\"height\":1440,\"duration_sec\":5,\"has_audio\":true"),
+  ]
+  let primitives = [
+    cat_entry("studio_backdrop", "film_stage multi-layer gradient & ambient lighting backdrop", ",\"package\":\"film_stage\""),
+    cat_entry("mac_window_frame", "film_stage macOS desktop window shell", ",\"package\":\"film_stage\""),
+    cat_entry("iphone_device_frame", "film_stage iPhone hardware frame with Dynamic Island", ",\"package\":\"film_stage\""),
+    cat_entry("android_device_frame", "film_stage Android phone hardware frame", ",\"package\":\"film_stage\""),
+    cat_entry("connector_view", "film_stage Straight/Elbow/Bezier SVG connector with midpoint pill", ",\"package\":\"film_stage\""),
+    cat_entry("callout_badge_view", "film_stage numbered annotation badge with optional leader line", ",\"package\":\"film_stage\""),
+    cat_entry("spotlight_mask_view", "film_stage even-odd rounded spotlight cutout overlay", ",\"package\":\"film_stage\""),
+    cat_entry("loupe_lens_view", "film_stage circular magnifying loupe lens with tether", ",\"package\":\"film_stage\""),
+    cat_entry("desktop_cursor_view", "film_stage Arrow/Pointing/IBeam SVG cursor with click ripple", ",\"package\":\"film_stage\""),
+    cat_entry("touch_ripple_view", "film_stage mobile touch contact ripple ring", ",\"package\":\"film_stage\""),
+    cat_entry("keystroke_hud_view", "film_stage shortcut keycap HUD capsule", ",\"package\":\"film_stage\""),
+    cat_entry("code_card_view", "film_stage syntax-highlighted monospaced code card", ",\"package\":\"film_stage\""),
+    cat_entry("tex_view", "film_stage TeX math layout with native glyphs and vector radicals", ",\"package\":\"film_stage\""),
+    cat_entry("mermaid_view", "film_stage Mermaid flowchart renderer", ",\"package\":\"film_stage\""),
+    cat_entry("qr_view", "film_stage crisp vector QR code", ",\"package\":\"film_stage\""),
+    cat_entry("apply_camera_view", "film_stage stateless causal spring CameraRig viewport transform", ",\"package\":\"film_stage\""),
+    cat_entry("Studio3D", "film_3d ThreeP WebGLRenderer/ShaderTarget studio host", ",\"package\":\"film_3d\""),
+    cat_entry("StudioPost", "film_3d EffectComposer with AgX tone mapping and premul-safe Bloom", ",\"package\":\"film_3d\""),
+    cat_entry("CameraRig3D", "film_3d orbit_at, dolly_between, turntable, and focus_lerp rigs", ",\"package\":\"film_3d\""),
+    cat_entry("chisel_to_scene", "film_3d Chisel-Pipe CAD DSL to ThreeP Object3D scene graph", ",\"package\":\"film_3d\""),
+    cat_entry("install_studio_ibl", "film_3d procedural softbox PMREM IBL presets", ",\"package\":\"film_3d\""),
+    cat_entry("project_to_2d", "film_3d sub-pixel 3D world point projection into 2D canvas coordinates", ",\"package\":\"film_3d\""),
+  ]
+  let easings = [
+    cat_entry("ease_linear", "Linear interpolation ramp", ",\"kind\":\"easing\""),
+    cat_entry("ease_in_out_cubic", "Smooth symmetric acceleration and deceleration", ",\"kind\":\"easing\""),
+    cat_entry("ease_out_expo", "Crisp exponential settle", ",\"kind\":\"easing\""),
+    cat_entry("ease_out_circ", "Circular deceleration curve", ",\"kind\":\"easing\""),
+    cat_entry("ease_snap", "Tight high-impact snap curve", ",\"kind\":\"easing\""),
+    cat_entry("ease_whip", "Fast directional whip curve", ",\"kind\":\"easing\""),
+    cat_entry("cubic_bezier", "Custom CSS-style cubic Bezier evaluator", ",\"kind\":\"easing\""),
+    cat_entry("spring_snappy", "Analytical snappy spring preset", ",\"kind\":\"spring\""),
+    cat_entry("spring_smooth", "Analytical smooth critically-damped spring preset", ",\"kind\":\"spring\""),
+    cat_entry("spring_camera", "Analytical camera rig spring preset", ",\"kind\":\"spring\""),
+    cat_entry("spring_tactile", "Analytical tactile UI spring preset", ",\"kind\":\"spring\""),
+  ]
+  let palettes = [
+    cat_entry("dark_keynote", "High-contrast obsidian stage palette", ",\"bg\":\"#090D14\",\"surface\":\"#111827\",\"ink\":\"#F8FAFC\",\"accent\":\"#38BDF8\""),
+    cat_entry("studio_indigo", "Deep slate motion graphics palette", ",\"bg\":\"#0B0E14\",\"surface\":\"#151B28\",\"ink\":\"#F8FAFC\",\"accent\":\"#3B82F6\""),
+    cat_entry("blueprint_light", "Editorial light paper diagram palette", ",\"bg\":\"#FAF8F4\",\"surface\":\"#FFFFFF\",\"ink\":\"#0F172A\",\"accent\":\"#2563EB\""),
+    cat_entry("emerald_telemetry", "Signal & architecture flow accent palette", ",\"bg\":\"#071112\",\"surface\":\"#0F2024\",\"ink\":\"#ECFEFF\",\"accent\":\"#10B981\""),
+    cat_entry("amber_highlight", "Warm focus spotlight and formula accent palette", ",\"bg\":\"#0B1018\",\"surface\":\"#161E2C\",\"ink\":\"#F8FAFC\",\"accent\":\"#F59E0B\""),
   ]
   let profiles = [
     cat_entry("draft", "Fast LGPL H.264/MPEG4 preview MP4", ",\"ext\":\"mp4\",\"alpha\":false"),
@@ -198,27 +246,30 @@ pub fn catalog_json(query : String = "") -> String {
   let commands = [
     cat_entry("doctor", "Probe GPU backend and LGPL FFmpeg encoders", ",\"usage\":\"invar-film doctor [--json]\""),
     cat_entry("calib", "Run HD BT.709 white=255/black=0 encoder roundtrip calibration", ",\"usage\":\"invar-film calib\""),
-    cat_entry("init", "Scaffold a standalone pure-Pion film project", ",\"usage\":\"invar-film init <dir> --template <motion|concept|diagram|promo|ui-demo>\""),
+    cat_entry("init", "Scaffold a standalone pure-Pion film project", ",\"usage\":\"invar-film init <dir> --template <motion|concept|diagram|promo|ui-demo|product_3d>\""),
     cat_entry("params", "Print typed FilmParams JSON schema", ",\"usage\":\"invar-film params <example> [--json]\""),
-    cat_entry("render", "Render video, stills, beats, strip, or chunks", ",\"usage\":\"invar-film render <example> [--set k=v] [--params-json path] [--profile p] [--stills|--at f0,f30|--beats|--strip] [--shutter N] [--speed S] [--chunk k/N] [--audio-wav path] [--no-audio] [--out path]\""),
+    cat_entry("render", "Render video, stills, beats, strip, or chunks", ",\"usage\":\"invar-film render <example> [--set k=v] [--params-json path] [--profile p] [--stills|--at f0,f30|--beats|--strip] [--transparent] [--shutter N] [--speed S] [--chunk k/N] [--audio-wav path] [--no-audio] [--out path]\""),
     cat_entry("join", "Losslessly join chunks with optional audio mux", ",\"usage\":\"invar-film join --inputs a.mp4,b.mp4 [--audio mix.wav] --out final.mp4\""),
-    cat_entry("verify", "Zero-GPU CPU layout, bounds, overlap, contrast, and spec invariant check", ",\"usage\":\"invar-film verify <example> [--set k=v] [--params-json path] [--frames f0,f30] [--json]\""),
-    cat_entry("inspect", "Dump exact node layout coordinates for one frame", ",\"usage\":\"invar-film inspect <example> --frame fN [--set k=v] [--params-json path] [--json]\""),
+    cat_entry("verify", "Zero-GPU CPU layout, bounds, bleed, cross-frame step, overlap, contrast, and spec invariant check", ",\"usage\":\"invar-film verify <example> [--set k=v] [--params-json path] [--frames f0,f30] [--all-frames] [--max-frame-step-px N] [--bleed N] [--json]\""),
+    cat_entry("inspect", "Dump exact node layout coordinates at canonical hold time for one frame", ",\"usage\":\"invar-film inspect <example> --frame fN [--set k=v] [--params-json path] [--json]\""),
     cat_entry("state-diff", "Diff layout node positions and sizes between two frames", ",\"usage\":\"invar-film state-diff <example> --from fA --to fB [--set k=v] [--params-json path] [--json]\""),
-    cat_entry("scout", "Render 0.5x key-beat preview stills and scout.json", ",\"usage\":\"invar-film scout <example> --out-dir <dir> [--set k=v] [--params-json path] [--json]\""),
+    cat_entry("scout", "Render 0.5x smart-selected preview stills (cues, cuts, peak motion, tightest clearance) and scout.json", ",\"usage\":\"invar-film scout <example> --out-dir <dir> [--set k=v] [--params-json path] [--json]\""),
     cat_entry("frames", "Extract exact frames from a video as lossless PNGs", ",\"usage\":\"invar-film frames <video> --at f0,f30 --out-dir <dir> [--json]\""),
     cat_entry("sheet", "Compose contact sheet PNG with optional audio peak waveform strip", ",\"usage\":\"invar-film sheet <video> [--cols N] [--frames N] [--audio-wav path] --out sheet.png [--json]\""),
     cat_entry("diff", "Lossless image diff (+heatmap) or video frame+packet SHA-256 diff", ",\"usage\":\"invar-film diff <before> <after> [--video] [--heatmap out.png] [--json]\""),
     cat_entry("lab", "Synthesize synchronized side-by-side A/B comparison MP4", ",\"usage\":\"invar-film lab <before.mp4> <after.mp4> --out ab.mp4 [--json]\""),
-    cat_entry("qa", "Run WCAG 2.3.1 flicker, dead-frame, spike, audio peak/click/chop, loop, and A/V sync QA", ",\"usage\":\"invar-film qa <video> [--audio-wav path] [--loop] [--json]\""),
+    cat_entry("qa", "Run WCAG 2.3.1 flicker, dead-frame, spike, real luma_range, embedded audio, loudness, mid-clip skew, loop, and A/V sync QA", ",\"usage\":\"invar-film qa <video> [--audio-wav path] [--loop] [--require-audio] [--target-lufs val] [--lufs-tol tol] [--expect-white-255] [--json]\""),
     cat_entry("proof", "Cold double-run determinism verification receipt JSON", ",\"usage\":\"invar-film proof <example> [--set k=v] [--params-json path] --out proof.json [--json]\""),
-    cat_entry("catalog", "List templates, examples, profiles, and CLI commands", ",\"usage\":\"invar-film catalog [query] [--json]\""),
+    cat_entry("catalog", "List templates, examples, primitives, easings, palettes, profiles, and CLI commands", ",\"usage\":\"invar-film catalog [query] [--json]\""),
     cat_entry("project", "Render multi-clip JSON NLE with linear-light crossfade and mastered audio mix", ",\"usage\":\"invar-film project <project.json> --out final.mp4 [--json]\""),
   ]
   "{" +
   "\"query\":" + json_esc(query) + "," +
   "\"templates\":" + filter_cat_array(templates, q) + "," +
   "\"examples\":" + filter_cat_array(examples, q) + "," +
+  "\"primitives\":" + filter_cat_array(primitives, q) + "," +
+  "\"easings\":" + filter_cat_array(easings, q) + "," +
+  "\"palettes\":" + filter_cat_array(palettes, q) + "," +
   "\"profiles\":" + filter_cat_array(profiles, q) + "," +
   "\"commands\":" + filter_cat_array(commands, q) +
   "}"

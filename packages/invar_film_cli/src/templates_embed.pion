@@ -1,0 +1,1126 @@
+// Embedded template contents mirroring `templates/<name>/` byte-for-byte.
+// Verified by drift-prevention unit test in `cli_test.pion`.
+
+fn template_pion_toml(template : String) -> String {
+  if template == "motion" {
+    "[package]\n" +
+    "name = \"my_motion\"\n" +
+    "version = \"0.1.0\"\n" +
+    "license = \"MIT\"\n" +
+    "description = \"Pure-Pion invar-film project (motion)\"\n" +
+    "\n" +
+    "[dependencies]\n" +
+    "film_core = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_core\" }\n" +
+    "film_audio = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_audio\" }\n" +
+    "film_encode = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_encode\" }\n" +
+    "film_host = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
+    "film_stage = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_stage\" }\n" +
+    "film_verify = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_verify\" }\n" +
+    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/view\" }\n" +
+    "fs = { std = true }\n" +
+    "\n" +
+    "[native]\n" +
+    "allow_deps = [\"film_host\", \"film_stage\", \"film_verify\", \"film\", \"halt\", \"host\", \"hostapi\", \"ffmpeg\"]\n" +
+    "\n" +
+    "[link.macos]\n" +
+    "flags = [\"-Wl,-objc_stubs_small\"]\n" +
+    "frameworks = [\"Foundation\", \"Cocoa\", \"Metal\", \"QuartzCore\", \"CoreText\", \"CoreGraphics\", \"ImageIO\", \"AVFoundation\", \"CoreMedia\", \"CoreVideo\", \"WebKit\"]\n"
+  } else if template == "concept" {
+    "[package]\n" +
+    "name = \"my_concept\"\n" +
+    "version = \"0.1.0\"\n" +
+    "license = \"MIT\"\n" +
+    "description = \"Pure-Pion invar-film project (concept)\"\n" +
+    "\n" +
+    "[dependencies]\n" +
+    "film_core = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_core\" }\n" +
+    "film_audio = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_audio\" }\n" +
+    "film_encode = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_encode\" }\n" +
+    "film_host = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
+    "film_stage = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_stage\" }\n" +
+    "film_verify = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_verify\" }\n" +
+    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/view\" }\n" +
+    "fs = { std = true }\n" +
+    "\n" +
+    "[native]\n" +
+    "allow_deps = [\"film_host\", \"film_stage\", \"film_verify\", \"film\", \"halt\", \"host\", \"hostapi\", \"ffmpeg\"]\n" +
+    "\n" +
+    "[link.macos]\n" +
+    "flags = [\"-Wl,-objc_stubs_small\"]\n" +
+    "frameworks = [\"Foundation\", \"Cocoa\", \"Metal\", \"QuartzCore\", \"CoreText\", \"CoreGraphics\", \"ImageIO\", \"AVFoundation\", \"CoreMedia\", \"CoreVideo\", \"WebKit\"]\n"
+  } else if template == "diagram" {
+    "[package]\n" +
+    "name = \"my_diagram\"\n" +
+    "version = \"0.1.0\"\n" +
+    "license = \"MIT\"\n" +
+    "description = \"Pure-Pion invar-film project (diagram)\"\n" +
+    "\n" +
+    "[dependencies]\n" +
+    "film_core = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_core\" }\n" +
+    "film_audio = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_audio\" }\n" +
+    "film_encode = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_encode\" }\n" +
+    "film_host = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
+    "film_stage = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_stage\" }\n" +
+    "film_verify = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_verify\" }\n" +
+    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/view\" }\n" +
+    "fs = { std = true }\n" +
+    "\n" +
+    "[native]\n" +
+    "allow_deps = [\"film_host\", \"film_stage\", \"film_verify\", \"film\", \"halt\", \"host\", \"hostapi\", \"ffmpeg\"]\n" +
+    "\n" +
+    "[link.macos]\n" +
+    "flags = [\"-Wl,-objc_stubs_small\"]\n" +
+    "frameworks = [\"Foundation\", \"Cocoa\", \"Metal\", \"QuartzCore\", \"CoreText\", \"CoreGraphics\", \"ImageIO\", \"AVFoundation\", \"CoreMedia\", \"CoreVideo\", \"WebKit\"]\n"
+  } else if template == "promo" {
+    "[package]\n" +
+    "name = \"my_promo\"\n" +
+    "version = \"0.1.0\"\n" +
+    "license = \"MIT\"\n" +
+    "description = \"Pure-Pion invar-film project (promo)\"\n" +
+    "\n" +
+    "[dependencies]\n" +
+    "film_core = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_core\" }\n" +
+    "film_audio = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_audio\" }\n" +
+    "film_encode = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_encode\" }\n" +
+    "film_host = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
+    "film_stage = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_stage\" }\n" +
+    "film_verify = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_verify\" }\n" +
+    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/view\" }\n" +
+    "fs = { std = true }\n" +
+    "\n" +
+    "[native]\n" +
+    "allow_deps = [\"film_host\", \"film_stage\", \"film_verify\", \"film\", \"halt\", \"host\", \"hostapi\", \"ffmpeg\"]\n" +
+    "\n" +
+    "[link.macos]\n" +
+    "flags = [\"-Wl,-objc_stubs_small\"]\n" +
+    "frameworks = [\"Foundation\", \"Cocoa\", \"Metal\", \"QuartzCore\", \"CoreText\", \"CoreGraphics\", \"ImageIO\", \"AVFoundation\", \"CoreMedia\", \"CoreVideo\", \"WebKit\"]\n"
+  } else if template == "ui-demo" {
+    "[package]\n" +
+    "name = \"my_ui_demo\"\n" +
+    "version = \"0.1.0\"\n" +
+    "license = \"MIT\"\n" +
+    "description = \"Pure-Pion invar-film project (ui-demo)\"\n" +
+    "\n" +
+    "[dependencies]\n" +
+    "film_core = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_core\" }\n" +
+    "film_audio = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_audio\" }\n" +
+    "film_encode = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_encode\" }\n" +
+    "film_host = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
+    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/view\" }\n" +
+    "fs = { std = true }\n" +
+    "\n" +
+    "[native]\n" +
+    "allow_deps = [\"film_host\", \"film\", \"halt\", \"host\", \"hostapi\", \"ffmpeg\"]\n" +
+    "\n" +
+    "[link.macos]\n" +
+    "flags = [\"-Wl,-objc_stubs_small\"]\n" +
+    "frameworks = [\"Foundation\", \"Cocoa\", \"Metal\", \"QuartzCore\", \"CoreText\", \"CoreGraphics\", \"ImageIO\", \"AVFoundation\", \"CoreMedia\", \"CoreVideo\", \"WebKit\"]\n"
+  } else if template == "product_3d" {
+    "[package]\n" +
+    "name = \"my_product_3d\"\n" +
+    "version = \"0.1.0\"\n" +
+    "license = \"MIT\"\n" +
+    "description = \"Pure-Pion 3D product showcase project generated with invar-film (film_3d + ThreeP + Chisel-Pipe)\"\n" +
+    "\n" +
+    "[dependencies]\n" +
+    "film_core = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_core\" }\n" +
+    "film_audio = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_audio\" }\n" +
+    "film_encode = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_encode\" }\n" +
+    "film_host = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_host\" }\n" +
+    "film_stage = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_stage\" }\n" +
+    "film_verify = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_verify\" }\n" +
+    "film_3d = { git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/film_3d\" }\n" +
+    "threep = { workspace = true }\n" +
+    "hostapi = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/hostapi\" }\n" +
+    "paint = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/paint\" }\n" +
+    "ui_svg = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/ui_svg\" }\n" +
+    "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"015cbdd5c5e7c3c855aabad417d4b09cebcdb53f\", subdir = \"packages/view\" }\n" +
+    "fs = { std = true }\n" +
+    "\n" +
+    "[workspace.dependencies]\n" +
+    "chisel = { git = \"https://github.com/AFK-surf/pion-packages.git\", tag = \"chisel-v0.1.0\", subdir = \"packages/chisel\" }\n" +
+    "threep = { git = \"https://github.com/AFK-surf/pion-packages.git\", tag = \"threep-v0.1.0\", subdir = \"packages/threep\" }\n" +
+    "threep_gpu = { git = \"https://github.com/AFK-surf/pion-native.git\", tag = \"threep_gpu-v0.1.1\", subdir = \"packages/threep_gpu\" }\n" +
+    "\n" +
+    "[native]\n" +
+    "allow_deps = [\"film_host\", \"film_stage\", \"film_verify\", \"film_3d\", \"film\", \"halt\", \"host\", \"hostapi\", \"ffmpeg\", \"gpu\"]\n" +
+    "\n" +
+    "[link.macos]\n" +
+    "flags = [\"-Wl,-objc_stubs_small\"]\n" +
+    "frameworks = [\"Foundation\", \"Cocoa\", \"Metal\", \"QuartzCore\", \"CoreText\", \"CoreGraphics\", \"ImageIO\", \"AVFoundation\", \"CoreMedia\", \"CoreVideo\", \"WebKit\"]\n"
+  } else {
+    ""
+  }
+}
+
+fn template_main_pion(template : String) -> String {
+  if template == "motion" {
+    "// Starter motion film generated by `invar-film init --template motion`.\n" +
+    "// Beat-synced kinetic title, staggered spring cards, and timeline playhead via `film_stage`.\n" +
+    "\n" +
+    "import \"film_core\"\n" +
+    "import \"film_host\"\n" +
+    "import \"film_stage\"\n" +
+    "import \"film_verify\"\n" +
+    "import \"view\"\n" +
+    "\n" +
+    "let logical_w : Double = 960.0\n" +
+    "let logical_h : Double = 540.0\n" +
+    "let stage_scale : Double = 2.0\n" +
+    "let duration_sec : Double = 2.0\n" +
+    "let bpm : Double = 120.0\n" +
+    "\n" +
+    "pub fn param_specs() -> Array[film_core::ParamSpec] {\n" +
+    "  [\n" +
+    "    film_core::color_param(\"accent\", \"Accent color\", \"#38BDF8\"),\n" +
+    "    film_core::float_param(\"lift\", \"Card entrance lift (px)\", 26.0, 0.0, 48.0),\n" +
+    "  ]\n" +
+    "}\n" +
+    "\n" +
+    "fn with_alpha(rgba : Int64, alpha : Int) -> Int64 {\n" +
+    "  let a = if alpha < 0 { 0 } else if alpha > 255 { 255 } else { alpha }\n" +
+    "  (rgba & 0xFFFFFF00L) | a.to_int64()\n" +
+    "}\n" +
+    "\n" +
+    "fn draw_motion_content(\n" +
+    "  stage : view::View,\n" +
+    "  t_ns : Int64,\n" +
+    "  accent : Int64,\n" +
+    "  lift : Double,\n" +
+    ") -> Unit {\n" +
+    "  let grid = film_core::BeatGrid::new(bpm)\n" +
+    "  let dur_ns = film_core::ns_of_sec(duration_sec)\n" +
+    "  let spring = film_core::spring_snappy()\n" +
+    "  let intro_p = film_core::ease_out_expo(film_core::window(t_ns, 0L, grid.beat_ns(1.0)))\n" +
+    "  let title_y = 64.0 + (1.0 - intro_p) * 18.0\n" +
+    "  let progress = film_core::clamp01(film_core::sec_of_ns(t_ns) / duration_sec)\n" +
+    "\n" +
+    "  // Eyebrow badge & kinetic title\n" +
+    "  let _ = stage.box(fn(hdr) {\n" +
+    "    let _ = hdr.over_xy(56.0, title_y).w(logical_w - 112.0).as_col().gap_px(10.0)\n" +
+    "    let _ = hdr.box(fn(pill) {\n" +
+    "      let _ = pill.pad_xy(10.0, 4.0).r(12.0).bg(0x111827EEL).border(with_alpha(accent, 140), 1.0)\n" +
+    "      let _ = pill.box(fn(t) { let _ = t.label(\"MOTION TEMPLATE  |  120 BPM\", size=9.5, color=accent, weight=700) })\n" +
+    "    })\n" +
+    "    let _ = hdr.box(fn(ttl) {\n" +
+    "      let _ = ttl.label(\"Frame-accurate kinetic beats\", size=34.0, color=0xF8FAFCFFL, weight=700)\n" +
+    "    })\n" +
+    "    let _ = hdr.box(fn(sub) {\n" +
+    "      let _ = sub.label(\"Stateless BeatGrid windows, stagger offsets, and analytical springs\", size=13.5, color=0xCBD5E1FFL, weight=500)\n" +
+    "    })\n" +
+    "  })\n" +
+    "\n" +
+    "  // Staggered spring-eased beat cards\n" +
+    "  let titles = [\"01 BeatGrid\", \"02 Spring\", \"03 Shutter\"]\n" +
+    "  let details = [\n" +
+    "    \"Int64 ns clock shared by GPU frames and audio DSP\",\n" +
+    "    \"Closed-form spring sampling with zero frame drift\",\n" +
+    "    \"180-degree linear-light blur skipped on cuts and holds\",\n" +
+    "  ]\n" +
+    "  let metrics = [\"0.00 s\", \"0.25 s\", \"0.50 s\"]\n" +
+    "  let card_w = 264.0\n" +
+    "  let card_h = 156.0\n" +
+    "  let gap = 28.0\n" +
+    "  let start_x = 56.0\n" +
+    "  let base_y = 228.0\n" +
+    "  for i in 0..<3 {\n" +
+    "    let beat_start = film_core::stagger(i, film_core::ns_of_ms_i64(220L))\n" +
+    "    let sp = if t_ns <= beat_start {\n" +
+    "      0.0\n" +
+    "    } else {\n" +
+    "      let settled = spring.sample_ns(t_ns - beat_start)\n" +
+    "      if settled < 0.0 { 0.0 } else if settled > 1.12 { 1.12 } else { settled }\n" +
+    "    }\n" +
+    "    let alpha = film_core::clamp01(film_core::stagger_window(t_ns, i, 0L, 220000000L, 260000000L))\n" +
+    "    let card_x = start_x + i.to_double() * (card_w + gap)\n" +
+    "    let card_y = base_y + (1.0 - (if sp > 1.0 { 1.0 } else { sp })) * lift\n" +
+    "    let _ = stage.box(fn(card) {\n" +
+    "      let _ = card.over_xy(card_x, card_y).size(card_w, card_h).r(14.0)\n" +
+    "        .alpha(view::live(0.30 + 0.70 * alpha))\n" +
+    "        .bg(0x131B2AF0L)\n" +
+    "        .border(if i == 1 { with_alpha(accent, 180) } else { 0xFFFFFF24L }, 1.0)\n" +
+    "        .pad_xy(18.0, 16.0)\n" +
+    "        .as_col().justify(view::Lies::Between)\n" +
+    "      let _ = card.box(fn(top) {\n" +
+    "        let _ = top.as_row().justify(view::Lies::Between).align_items(view::Along::Middle)\n" +
+    "        let _ = top.box(fn(k) { let _ = k.label(titles[i], size=14.0, color=0xF8FAFCFFL, weight=700) })\n" +
+    "        let _ = top.box(fn(m) {\n" +
+    "          let _ = m.pad_xy(7.0, 3.0).r(6.0).bg(0x0B1018FFL)\n" +
+    "          let _ = m.box(fn(mt) { let _ = mt.label(metrics[i], size=9.0, color=accent, weight=700) })\n" +
+    "        })\n" +
+    "      })\n" +
+    "      let _ = card.box(fn(body) {\n" +
+    "        let _ = body.label(details[i], size=11.0, color=0xCBD5E1FFL, weight=500)\n" +
+    "      })\n" +
+    "      let bar_w = (card_w - 36.0) * film_core::clamp01(film_core::window(t_ns, beat_start, dur_ns))\n" +
+    "      let _ = card.box(fn(track) {\n" +
+    "        let _ = track.size(card_w - 36.0, 4.0).r(2.0).bg(0xFFFFFF1EL)\n" +
+    "        let _ = track.box(fn(fill) {\n" +
+    "          let _ = fill.size(if bar_w < 6.0 { 6.0 } else { bar_w }, 4.0).r(2.0).bg(accent)\n" +
+    "        })\n" +
+    "      })\n" +
+    "    })\n" +
+    "  }\n" +
+    "\n" +
+    "  // Bottom beat timeline bar with live playhead\n" +
+    "  let tl_x = 56.0\n" +
+    "  let tl_y = 434.0\n" +
+    "  let tl_w = logical_w - 112.0\n" +
+    "  let _ = stage.box(fn(tl_hdr) {\n" +
+    "    let _ = tl_hdr.over_xy(tl_x, tl_y - 22.0).w(tl_w).as_row().justify(view::Lies::Between)\n" +
+    "    let _ = tl_hdr.box(fn(l) { let _ = l.label(\"BEAT TIMELINE\", size=9.0, color=0xCBD5E1FFL, weight=700) })\n" +
+    "    let _ = tl_hdr.box(fn(r) { let _ = r.label(\"0.0s — 2.0s  (4 beats)\", size=9.0, color=0xCBD5E1FFL, weight=600) })\n" +
+    "  })\n" +
+    "  let _ = stage.box(fn(rail) {\n" +
+    "    let _ = rail.over_xy(tl_x, tl_y).size(tl_w, 6.0).r(3.0).bg(0x1E293BFFL)\n" +
+    "  })\n" +
+    "  let _ = stage.box(fn(fill) {\n" +
+    "    let _ = fill.over_xy(tl_x, tl_y).size(if tl_w * progress < 8.0 { 8.0 } else { tl_w * progress }, 6.0).r(3.0).bg(accent)\n" +
+    "  })\n" +
+    "  for b in 0..=4 {\n" +
+    "    let tx = tl_x + (b.to_double() / 4.0) * tl_w\n" +
+    "    let _ = stage.box(fn(tick) {\n" +
+    "      let _ = tick.over_xy(tx - 1.0, tl_y + 10.0).size(2.0, 10.0).bg(0xFFFFFF44L)\n" +
+    "    })\n" +
+    "  }\n" +
+    "  let head_x = tl_x + progress * tl_w\n" +
+    "  let _ = stage.box(fn(head) {\n" +
+    "    let _ = head.over_xy(head_x - 5.0, tl_y - 4.0).size(10.0, 14.0).r(5.0).bg(0xFFFFFFFFL).border(accent, 1.5)\n" +
+    "  })\n" +
+    "}\n" +
+    "\n" +
+    "pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamValues) -> Unit {\n" +
+    "  let accent = params.get_color(\"accent\", 0x38BDF8FFL)\n" +
+    "  let lift = params.get_float(\"lift\", 26.0)\n" +
+    "  let _ = root.w(logical_w).h(logical_h).clip()\n" +
+    "  if params.is_transparent() {\n" +
+    "    draw_motion_content(root, t_ns, accent, lift)\n" +
+    "  } else {\n" +
+    "    let _ = film_stage::studio_backdrop(root, logical_w, logical_h, true, accent, fn(stage) {\n" +
+    "      draw_motion_content(stage, t_ns, accent, lift)\n" +
+    "    })\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn film_spec() -> film_host::FilmSpec {\n" +
+    "  let dur_ns = film_core::ns_of_sec(duration_sec)\n" +
+    "  let grid = film_core::BeatGrid::new(bpm)\n" +
+    "    .with_cue(\"beat1\", film_core::ns_of_ms_i64(500L))\n" +
+    "    .with_cue(\"beat2\", film_core::ns_of_ms_i64(1000L))\n" +
+    "    .with_cue(\"beat3\", film_core::ns_of_ms_i64(1500L))\n" +
+    "  film_host::FilmSpec::{\n" +
+    "    id: \"my_motion\",\n" +
+    "    title: \"My Motion Film\",\n" +
+    "    width: logical_w,\n" +
+    "    height: logical_h,\n" +
+    "    scale: stage_scale,\n" +
+    "    fps_num: 60,\n" +
+    "    fps_den: 1,\n" +
+    "    duration_ns: dur_ns,\n" +
+    "    dark: true,\n" +
+    "    clear_r: 11.0 / 255.0,\n" +
+    "    clear_g: 16.0 / 255.0,\n" +
+    "    clear_b: 24.0 / 255.0,\n" +
+    "    grid,\n" +
+    "    cuts: [],\n" +
+    "    holds: [],\n" +
+    "    param_specs: param_specs(),\n" +
+    "    build: build_scene,\n" +
+    "    install_fonts: None,\n" +
+    "    required_glyphs: \"\",\n" +
+    "    audio: None,\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn main(w : World) -> Int {\n" +
+    "  film_verify::run_single_film_cli(w, film_spec(), world_args(w))\n" +
+    "}\n"
+  } else if template == "concept" {
+    "// Starter concept explainer generated by `invar-film init --template concept`.\n" +
+    "// Uses `film_stage` spotlight mask, magnifying loupe lens, syntax-highlighted code card, and TeX formula.\n" +
+    "\n" +
+    "import \"film_core\"\n" +
+    "import \"film_host\"\n" +
+    "import \"film_stage\"\n" +
+    "import \"film_verify\"\n" +
+    "import \"view\"\n" +
+    "\n" +
+    "let logical_w : Double = 800.0\n" +
+    "let logical_h : Double = 450.0\n" +
+    "let stage_scale : Double = 3.0\n" +
+    "let duration_sec : Double = 2.0\n" +
+    "\n" +
+    "pub fn param_specs() -> Array[film_core::ParamSpec] {\n" +
+    "  [\n" +
+    "    film_core::color_param(\"accent\", \"Spotlight accent color\", \"#F59E0B\"),\n" +
+    "    film_core::choice_param(\"show_loupe\", \"Show magnifying loupe lens\", \"true\", [\"true\", \"false\"]),\n" +
+    "  ]\n" +
+    "}\n" +
+    "\n" +
+    "fn draw_concept_content(\n" +
+    "  stage : view::View,\n" +
+    "  t_ns : Int64,\n" +
+    "  accent : Int64,\n" +
+    "  show_loupe : Bool,\n" +
+    ") -> Unit {\n" +
+    "  let accent_hex = film_core::hex_of_rgba(accent).slice(0, 7)\n" +
+    "  let focus_p = film_core::ease_in_out_cubic(film_core::window(t_ns, film_core::ns_of_ms_i64(250L), film_core::ns_of_ms_i64(1100L)))\n" +
+    "  let dim_op = 0.08 + 0.30 * focus_p\n" +
+    "\n" +
+    "  // Header\n" +
+    "  let _ = stage.box(fn(hdr) {\n" +
+    "    let _ = hdr.over_xy(40.0, 26.0).w(logical_w - 80.0).as_col().gap_px(4.0)\n" +
+    "    let _ = hdr.box(fn(ey) { let _ = ey.label(\"CONCEPT TEMPLATE  |  SPOTLIGHT + CODE + TEX\", size=7.8, color=accent, weight=700) })\n" +
+    "    let _ = hdr.box(fn(ttl) { let _ = ttl.label(\"Analytical Damped Spring Motion\", size=22.0, color=0xF8FAFCFFL, weight=700) })\n" +
+    "  })\n" +
+    "\n" +
+    "  // Left: Syntax-highlighted Pion code card\n" +
+    "  let sample_code =\n" +
+    "    \"let sp = film_core::spring_snappy()\\n\" +\n" +
+    "    \"let p = sp.sample_ns(dt_ns)\\n\" +\n" +
+    "    \"let y = start_y + (end_y - start_y) * p\\n\" +\n" +
+    "    \"// Stateless: exact at any frame t_ns\"\n" +
+    "  let _ = stage.box(fn(code_slot) {\n" +
+    "    let _ = code_slot.over_xy(40.0, 108.0)\n" +
+    "    match film_stage::code_card_view(code_slot, \"spring_motion.pion\", sample_code, \"pion\", true, 368.0, font_size=9.0, show_line_numbers=true) {\n" +
+    "      Ok(_) => ()\n" +
+    "      Err(e) => { let _ = code_slot.label(\"Code error: \" + e, size=8.0, color=0xEF4444FFL) }\n" +
+    "    }\n" +
+    "  })\n" +
+    "\n" +
+    "  // Right: Formula card highlighted by spotlight & inspected via loupe\n" +
+    "  let eq_x = 440.0\n" +
+    "  let eq_y = 108.0\n" +
+    "  let eq_w = 320.0\n" +
+    "  let eq_h = 114.0\n" +
+    "  let _ = stage.box(fn(eq_card) {\n" +
+    "    let _ = eq_card.over_xy(eq_x, eq_y).size(eq_w, eq_h).r(10.0)\n" +
+    "      .bg(0x0D131FFFL)\n" +
+    "      .border(accent, 1.0)\n" +
+    "      .pad_xy(16.0, 14.0)\n" +
+    "      .as_col().justify(view::Lies::Between)\n" +
+    "    let _ = eq_card.box(fn(lbl) { let _ = lbl.label(\"CLOSED-FORM RESPONSE\", size=7.6, color=accent, weight=700) })\n" +
+    "    let _ = eq_card.box(fn(mid) {\n" +
+    "      let _ = mid.w(eq_w - 32.0).as_row().align_items(view::Along::Middle).justify(view::Lies::Middle)\n" +
+    "      let eq = \"x(t) + y(t) = z(t)\"\n" +
+    "      match film_stage::tex_view(mid, eq, color_hex=\"#F8FAFC\", font_px=20.0, display_mode=true) {\n" +
+    "        Ok(_) => ()\n" +
+    "        Err(e) => { let _ = mid.label(\"TeX error: \" + e, size=8.0, color=0xEF4444FFL) }\n" +
+    "      }\n" +
+    "    })\n" +
+    "    let _ = eq_card.box(fn(cap) { let _ = cap.label(\"Zero numerical integration drift across random seeks\", size=7.8, color=0xCBD5E1FFL, weight=500) })\n" +
+    "  })\n" +
+    "\n" +
+    "  // Key takeaway bar under code card\n" +
+    "  let _ = stage.box(fn(note) {\n" +
+    "    let _ = note.over_xy(40.0, 260.0).size(368.0, 128.0).r(10.0)\n" +
+    "      .bg(0x131B2AF4L).border(0xFFFFFF1EL, 1.0)\n" +
+    "      .pad_xy(16.0, 14.0).as_col().justify(view::Lies::Between)\n" +
+    "    let _ = note.box(fn(nt) { let _ = nt.label(\"WHY STATELESS MATTERS\", size=7.6, color=0x93C5FDFFL, weight=700) })\n" +
+    "    let _ = note.box(fn(nb) { let _ = nb.label(\"Every frame evaluates pure math from t_ns so chunks, slow-motion, and cold proof receipts agree bit-for-bit.\", size=10.5, color=0xF8FAFCFFL, weight=500) })\n" +
+    "    let _ = note.box(fn(nf) { let _ = nf.label(\"verify --all-frames  ·  scout  ·  proof\", size=8.2, color=0xCBD5E1FFL, weight=600) })\n" +
+    "  })\n" +
+    "\n" +
+    "  // Dimmed spotlight cutout framing the formula card (skip full-canvas dim in transparent mode)\n" +
+    "  if focus_p > 0.05 {\n" +
+    "    match film_stage::spotlight_mask_view(\n" +
+    "      stage, logical_w, logical_h, eq_x - 4.0, eq_y - 4.0, eq_w + 8.0, eq_h + 8.0,\n" +
+    "      corner_r=12.0, dim_opacity=dim_op, border_hex=accent_hex,\n" +
+    "    ) {\n" +
+    "      Ok(_) => ()\n" +
+    "      Err(_) => ()\n" +
+    "    }\n" +
+    "  }\n" +
+    "\n" +
+    "  // Magnifying loupe lens tethered to the formula\n" +
+    "  if show_loupe {\n" +
+    "    let _ = film_stage::loupe_lens_view(\n" +
+    "      stage, 600.0, 326.0, 56.0, 600.0, 176.0, \"2.0x\", true, accent, accent_hex, logical_w, logical_h,\n" +
+    "      fn(lens) {\n" +
+    "        let _ = lens.as_col().align_items(view::Along::Middle).justify(view::Lies::Middle).gap_px(2.0)\n" +
+    "        let _ = lens.box(fn(l1) { let _ = l1.label(\"EXACT\", size=12.0, color=accent, weight=700) })\n" +
+    "        let _ = lens.box(fn(l2) { let _ = l2.label(\"O(1) eval\", size=8.6, color=0xF8FAFCFFL, weight=600) })\n" +
+    "      },\n" +
+    "    )\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamValues) -> Unit {\n" +
+    "  let accent = params.get_color(\"accent\", 0xF59E0BFFL)\n" +
+    "  let show_loupe = params.get_choice(\"show_loupe\", \"true\") == \"true\"\n" +
+    "  let _ = root.w(logical_w).h(logical_h).clip()\n" +
+    "  if params.is_transparent() {\n" +
+    "    draw_concept_content(root, t_ns, accent, show_loupe)\n" +
+    "  } else {\n" +
+    "    let _ = film_stage::studio_backdrop(root, logical_w, logical_h, true, accent, fn(stage) {\n" +
+    "      draw_concept_content(stage, t_ns, accent, show_loupe)\n" +
+    "    })\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn film_spec() -> film_host::FilmSpec {\n" +
+    "  let dur_ns = film_core::ns_of_sec(duration_sec)\n" +
+    "  let grid = film_core::BeatGrid::new(120.0)\n" +
+    "    .with_cue(\"spotlight\", film_core::ns_of_ms_i64(1100L))\n" +
+    "  film_host::FilmSpec::{\n" +
+    "    id: \"my_concept\",\n" +
+    "    title: \"My Concept Film\",\n" +
+    "    width: logical_w,\n" +
+    "    height: logical_h,\n" +
+    "    scale: stage_scale,\n" +
+    "    fps_num: 30,\n" +
+    "    fps_den: 1,\n" +
+    "    duration_ns: dur_ns,\n" +
+    "    dark: true,\n" +
+    "    clear_r: 11.0 / 255.0,\n" +
+    "    clear_g: 16.0 / 255.0,\n" +
+    "    clear_b: 24.0 / 255.0,\n" +
+    "    grid,\n" +
+    "    cuts: [],\n" +
+    "    holds: [],\n" +
+    "    param_specs: param_specs(),\n" +
+    "    build: build_scene,\n" +
+    "    install_fonts: None,\n" +
+    "    required_glyphs: \"\",\n" +
+    "    audio: None,\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn main(w : World) -> Int {\n" +
+    "  film_verify::run_single_film_cli(w, film_spec(), world_args(w))\n" +
+    "}\n"
+  } else if template == "diagram" {
+    "// Starter diagram film generated by `invar-film init --template diagram`.\n" +
+    "// Architecture/mechanism graph with `film_stage` nodes, animated connectors, and callout badges.\n" +
+    "\n" +
+    "import \"film_core\"\n" +
+    "import \"film_host\"\n" +
+    "import \"film_stage\"\n" +
+    "import \"film_verify\"\n" +
+    "import \"view\"\n" +
+    "\n" +
+    "let logical_w : Double = 800.0\n" +
+    "let logical_h : Double = 450.0\n" +
+    "let stage_scale : Double = 3.0\n" +
+    "let duration_sec : Double = 2.0\n" +
+    "\n" +
+    "pub fn param_specs() -> Array[film_core::ParamSpec] {\n" +
+    "  [\n" +
+    "    film_core::color_param(\"accent\", \"Connector accent color\", \"#38BDF8\"),\n" +
+    "    film_core::choice_param(\"show_callouts\", \"Show numbered annotation badges\", \"true\", [\"true\", \"false\"]),\n" +
+    "  ]\n" +
+    "}\n" +
+    "\n" +
+    "fn draw_node(\n" +
+    "  stage : view::View,\n" +
+    "  x : Double,\n" +
+    "  y : Double,\n" +
+    "  w : Double,\n" +
+    "  h : Double,\n" +
+    "  tag : String,\n" +
+    "  title : String,\n" +
+    "  detail : String,\n" +
+    "  accent : Int64,\n" +
+    "  alpha : Double,\n" +
+    ") -> Unit {\n" +
+    "  let _ = stage.box(fn(card) {\n" +
+    "    let _ = card.over_xy(x, y).size(w, h).r(10.0)\n" +
+    "      .alpha(view::live(alpha))\n" +
+    "      .bg(0x131B2AF4L)\n" +
+    "      .border(accent, 1.0)\n" +
+    "      .pad_xy(12.0, 10.0)\n" +
+    "      .as_col().justify(view::Lies::Between)\n" +
+    "    let _ = card.box(fn(top) {\n" +
+    "      let _ = top.label(tag, size=7.2, color=accent, weight=700)\n" +
+    "    })\n" +
+    "    let _ = card.box(fn(ttl) {\n" +
+    "      let _ = ttl.label(title, size=12.0, color=0xF8FAFCFFL, weight=700)\n" +
+    "    })\n" +
+    "    let _ = card.box(fn(sub) {\n" +
+    "      let _ = sub.label(detail, size=8.0, color=0xCBD5E1FFL, weight=500)\n" +
+    "    })\n" +
+    "  })\n" +
+    "}\n" +
+    "\n" +
+    "fn draw_diagram_content(\n" +
+    "  stage : view::View,\n" +
+    "  t_ns : Int64,\n" +
+    "  accent : Int64,\n" +
+    "  show_callouts : Bool,\n" +
+    ") -> Unit {\n" +
+    "  let accent_hex = film_core::hex_of_rgba(accent).slice(0, 7)\n" +
+    "  let p_edge1 = film_core::ease_in_out_cubic(film_core::window(t_ns, film_core::ns_of_ms_i64(150L), film_core::ns_of_ms_i64(900L)))\n" +
+    "  let p_edge2 = film_core::ease_in_out_cubic(film_core::window(t_ns, film_core::ns_of_ms_i64(600L), film_core::ns_of_ms_i64(1350L)))\n" +
+    "  let p_edge3 = film_core::ease_in_out_cubic(film_core::window(t_ns, film_core::ns_of_ms_i64(950L), film_core::ns_of_ms_i64(1650L)))\n" +
+    "\n" +
+    "  // Header\n" +
+    "  let _ = stage.box(fn(hdr) {\n" +
+    "    let _ = hdr.over_xy(40.0, 26.0).w(logical_w - 80.0).as_col().gap_px(4.0)\n" +
+    "    let _ = hdr.box(fn(ey) { let _ = ey.label(\"DIAGRAM TEMPLATE  |  2400x1350 @ 30 FPS\", size=7.8, color=accent, weight=700) })\n" +
+    "    let _ = hdr.box(fn(ttl) { let _ = ttl.label(\"Request Ingestion Pipeline\", size=22.0, color=0xF8FAFCFFL, weight=700) })\n" +
+    "  })\n" +
+    "\n" +
+    "  // Staged architecture nodes\n" +
+    "  draw_node(stage, 40.0, 148.0, 168.0, 92.0, \"EDGE\", \"Client App\", \"Signed HTTPS request\", 0x94A3B8FFL, 1.0)\n" +
+    "  draw_node(stage, 316.0, 148.0, 168.0, 92.0, \"ROUTER\", \"API Gateway\", \"Auth, quota & tracing\", accent, 1.0)\n" +
+    "  draw_node(stage, 592.0, 148.0, 168.0, 92.0, \"COMPUTE\", \"Worker Pool\", \"Deterministic execution\", 0x10B981FFL, 1.0)\n" +
+    "  draw_node(stage, 316.0, 314.0, 168.0, 82.0, \"STORAGE\", \"Event Log\", \"Append-only commit\", 0xF59E0BFFL, 1.0)\n" +
+    "\n" +
+    "  // Animated vector connectors with midpoint capsules\n" +
+    "  let c1 = film_stage::connector_spec(\n" +
+    "    208.0, 194.0, 316.0, 194.0,\n" +
+    "    route=film_stage::ConnectorRoute::Straight,\n" +
+    "    color_hex=accent_hex,\n" +
+    "    progress=p_edge1,\n" +
+    "    label=\"HTTPS\",\n" +
+    "    label_bg=0x0F172AF0L,\n" +
+    "    label_ink=0xF8FAFCFFL,\n" +
+    "  )\n" +
+    "  let c2 = film_stage::connector_spec(\n" +
+    "    484.0, 194.0, 592.0, 194.0,\n" +
+    "    route=film_stage::ConnectorRoute::Straight,\n" +
+    "    color_hex=\"#10B981\",\n" +
+    "    progress=p_edge2,\n" +
+    "    label=\"gRPC\",\n" +
+    "    label_bg=0x0F172AF0L,\n" +
+    "    label_ink=0xF8FAFCFFL,\n" +
+    "  )\n" +
+    "  let c3 = film_stage::connector_spec(\n" +
+    "    400.0, 240.0, 400.0, 314.0,\n" +
+    "    route=film_stage::ConnectorRoute::Straight,\n" +
+    "    color_hex=\"#F59E0B\",\n" +
+    "    dashed=true,\n" +
+    "    progress=p_edge3,\n" +
+    "    label=\"COMMIT\",\n" +
+    "    label_bg=0x0F172AF0L,\n" +
+    "    label_ink=0xF8FAFCFFL,\n" +
+    "  )\n" +
+    "  match film_stage::connector_view(stage, c1, logical_w, logical_h) { Ok(_) => (), Err(_) => () }\n" +
+    "  match film_stage::connector_view(stage, c2, logical_w, logical_h) { Ok(_) => (), Err(_) => () }\n" +
+    "  match film_stage::connector_view(stage, c3, logical_w, logical_h) { Ok(_) => (), Err(_) => () }\n" +
+    "\n" +
+    "  if show_callouts {\n" +
+    "    let _ = film_stage::callout_badge_view(\n" +
+    "      stage, 286.0, 96.0, \"1\", \"Zero-trust admission\", true, accent,\n" +
+    "      target_x=378.0, target_y=148.0, accent_hex=accent_hex,\n" +
+    "      canvas_w=logical_w, canvas_h=logical_h,\n" +
+    "    )\n" +
+    "    let _ = film_stage::callout_badge_view(\n" +
+    "      stage, 540.0, 342.0, \"2\", \"Replay-safe journal\", true, 0xF59E0BFFL,\n" +
+    "      target_x=484.0, target_y=354.0, accent_hex=\"#F59E0B\",\n" +
+    "      canvas_w=logical_w, canvas_h=logical_h,\n" +
+    "    )\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamValues) -> Unit {\n" +
+    "  let accent = params.get_color(\"accent\", 0x38BDF8FFL)\n" +
+    "  let show_callouts = params.get_choice(\"show_callouts\", \"true\") == \"true\"\n" +
+    "  let _ = root.w(logical_w).h(logical_h).clip()\n" +
+    "  if params.is_transparent() {\n" +
+    "    draw_diagram_content(root, t_ns, accent, show_callouts)\n" +
+    "  } else {\n" +
+    "    let _ = film_stage::studio_backdrop(root, logical_w, logical_h, true, accent, fn(stage) {\n" +
+    "      draw_diagram_content(stage, t_ns, accent, show_callouts)\n" +
+    "    })\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn film_spec() -> film_host::FilmSpec {\n" +
+    "  let dur_ns = film_core::ns_of_sec(duration_sec)\n" +
+    "  let grid = film_core::BeatGrid::new(120.0)\n" +
+    "    .with_cue(\"gateway_link\", film_core::ns_of_ms_i64(900L))\n" +
+    "    .with_cue(\"commit_link\", film_core::ns_of_ms_i64(1650L))\n" +
+    "  film_host::FilmSpec::{\n" +
+    "    id: \"my_diagram\",\n" +
+    "    title: \"My Diagram Film\",\n" +
+    "    width: logical_w,\n" +
+    "    height: logical_h,\n" +
+    "    scale: stage_scale,\n" +
+    "    fps_num: 30,\n" +
+    "    fps_den: 1,\n" +
+    "    duration_ns: dur_ns,\n" +
+    "    dark: true,\n" +
+    "    clear_r: 11.0 / 255.0,\n" +
+    "    clear_g: 16.0 / 255.0,\n" +
+    "    clear_b: 24.0 / 255.0,\n" +
+    "    grid,\n" +
+    "    cuts: [],\n" +
+    "    holds: [],\n" +
+    "    param_specs: param_specs(),\n" +
+    "    build: build_scene,\n" +
+    "    install_fonts: None,\n" +
+    "    required_glyphs: \"\",\n" +
+    "    audio: None,\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn main(w : World) -> Int {\n" +
+    "  film_verify::run_single_film_cli(w, film_spec(), world_args(w))\n" +
+    "}\n"
+  } else if template == "promo" {
+    "// Starter promo film generated by `invar-film init --template promo`.\n" +
+    "// Product showcase using `film_stage` device shells, cursor/touch ripples, keystroke HUD, and CameraRig.\n" +
+    "\n" +
+    "import \"film_core\"\n" +
+    "import \"film_host\"\n" +
+    "import \"film_stage\"\n" +
+    "import \"film_verify\"\n" +
+    "import \"view\"\n" +
+    "\n" +
+    "let logical_w : Double = 960.0\n" +
+    "let logical_h : Double = 540.0\n" +
+    "let stage_scale : Double = 2.0\n" +
+    "let duration_sec : Double = 2.0\n" +
+    "\n" +
+    "pub fn param_specs() -> Array[film_core::ParamSpec] {\n" +
+    "  [\n" +
+    "    film_core::color_param(\"accent\", \"Brand accent color\", \"#38BDF8\"),\n" +
+    "    film_core::float_param(\"dolly_zoom\", \"Peak camera zoom\", 1.06, 1.0, 1.25),\n" +
+    "  ]\n" +
+    "}\n" +
+    "\n" +
+    "fn draw_promo_content(\n" +
+    "  stage : view::View,\n" +
+    "  t_ns : Int64,\n" +
+    "  accent : Int64,\n" +
+    "  dolly_zoom : Double,\n" +
+    ") -> Unit {\n" +
+    "  let accent_hex = film_core::hex_of_rgba(accent).slice(0, 7)\n" +
+    "  let click_p = film_core::window(t_ns, film_core::ns_of_ms_i64(700L), film_core::ns_of_ms_i64(1300L))\n" +
+    "  let hud_p = film_core::ease_out_expo(film_core::window(t_ns, film_core::ns_of_ms_i64(350L), film_core::ns_of_ms_i64(850L)))\n" +
+    "  let cur_p = film_core::ease_in_out_cubic(film_core::window(t_ns, 0L, film_core::ns_of_ms_i64(720L)))\n" +
+    "  let cam = film_stage::evaluate_camera(t_ns, [\n" +
+    "    film_stage::camera_keyframe(0L, logical_w * 0.5, logical_h * 0.5, zoom=1.0),\n" +
+    "    film_stage::camera_keyframe(film_core::ns_of_ms_i64(450L), 470.0, 266.0, zoom=dolly_zoom),\n" +
+    "  ])\n" +
+    "\n" +
+    "  let _ = film_stage::apply_camera_view(stage, cam, logical_w, logical_h, fn(world) {\n" +
+    "    // Header lockup\n" +
+    "    let _ = world.box(fn(hdr) {\n" +
+    "      let _ = hdr.over_xy(64.0, 42.0).as_col().gap_px(4.0)\n" +
+    "      let _ = hdr.box(fn(ey) { let _ = ey.label(\"PROMO TEMPLATE  |  DEVICE + CAMERA RIG\", size=9.0, color=accent, weight=700) })\n" +
+    "      let _ = hdr.box(fn(ttl) { let _ = ttl.label(\"Ship across desktop and mobile\", size=28.0, color=0xF8FAFCFFL, weight=700) })\n" +
+    "    })\n" +
+    "\n" +
+    "    // Desktop macOS window shell\n" +
+    "    let _ = world.box(fn(win_slot) {\n" +
+    "      let _ = win_slot.over_xy(64.0, 126.0)\n" +
+    "      let _ = film_stage::mac_window_frame(win_slot, \"Studio Workspace\", 580.0, 324.0, true, fn(body) {\n" +
+    "        let _ = body.pad_xy(24.0, 22.0).as_col().gap_px(16.0)\n" +
+    "        let _ = body.box(fn(row) {\n" +
+    "          let _ = row.as_row().justify(view::Lies::Between).align_items(view::Along::Middle)\n" +
+    "          let _ = row.box(fn(ttl) { let _ = ttl.label(\"Release Candidate 2.4\", size=18.0, color=0xF8FAFCFFL, weight=700) })\n" +
+    "          let _ = row.box(fn(cta) {\n" +
+    "            let _ = cta.pad_xy(14.0, 8.0).r(8.0).bg(accent)\n" +
+    "            let _ = cta.box(fn(ct) { let _ = ct.label(\"Publish\", size=10.5, color=0x090D14FFL, weight=700) })\n" +
+    "          })\n" +
+    "        })\n" +
+    "        let _ = body.box(fn(metrics) {\n" +
+    "          let _ = metrics.as_row().gap_px(14.0)\n" +
+    "          let labels = [\"Frame Rate\", \"Peak LUFS\", \"Verify Pass\"]\n" +
+    "          let vals = [\"60 fps\", \"-16.0\", \"100%\"]\n" +
+    "          for i in 0..<3 {\n" +
+    "            let _ = metrics.box(fn(tile) {\n" +
+    "              let _ = tile.size(168.0, 88.0).r(10.0).bg(0x0B1018FFL).border(0xFFFFFF1EL, 1.0)\n" +
+    "                .pad_xy(14.0, 12.0).as_col().justify(view::Lies::Between)\n" +
+    "              let _ = tile.box(fn(tl) { let _ = tl.label(labels[i], size=9.5, color=0xCBD5E1FFL, weight=600) })\n" +
+    "              let _ = tile.box(fn(tv) { let _ = tv.label(vals[i], size=22.0, color=0xF8FAFCFFL, weight=700) })\n" +
+    "            })\n" +
+    "          }\n" +
+    "        })\n" +
+    "        let _ = body.box(fn(note) {\n" +
+    "          let _ = note.size(532.0, 84.0).r(10.0).bg(0x161E2EFFL).border(0xFFFFFF18L, 1.0)\n" +
+    "            .pad_xy(14.0, 12.0).as_col().justify(view::Lies::Between)\n" +
+    "          let _ = note.box(fn(nt) { let _ = nt.label(\"Deterministic render checks\", size=10.5, color=0xF8FAFCFFL, weight=700) })\n" +
+    "          let _ = note.box(fn(ns) { let _ = ns.label(\"Same clock drives Metal/GLES3 visuals and 48 kHz mastered audio.\", size=9.8, color=0xCBD5E1FFL, weight=500) })\n" +
+    "        })\n" +
+    "      })\n" +
+    "    })\n" +
+    "\n" +
+    "    // Mobile iPhone device shell\n" +
+    "    let _ = world.box(fn(ph_slot) {\n" +
+    "      let _ = ph_slot.over_xy(684.0, 108.0)\n" +
+    "      let _ = film_stage::iphone_device_frame(ph_slot, 206.0, 386.0, true, fn(scr) {\n" +
+    "        let _ = scr.pad_xy(14.0, 42.0).as_col().gap_px(12.0)\n" +
+    "        let _ = scr.box(fn(mt) { let _ = mt.label(\"Companion\", size=15.0, color=0xF8FAFCFFL, weight=700) })\n" +
+    "        let _ = scr.box(fn(card) {\n" +
+    "          let _ = card.size(162.0, 118.0).r(14.0).bg(0x161E2EFFL).border(accent, 1.0)\n" +
+    "            .pad_xy(12.0, 12.0).as_col().justify(view::Lies::Between)\n" +
+    "          let _ = card.box(fn(ct) { let _ = ct.label(\"Live Preview\", size=10.0, color=accent, weight=700) })\n" +
+    "          let _ = card.box(fn(cs) { let _ = cs.label(\"Ready to ship\", size=13.0, color=0xF8FAFCFFL, weight=700) })\n" +
+    "        })\n" +
+    "        let _ = scr.box(fn(row) {\n" +
+    "          let _ = row.size(162.0, 62.0).r(12.0).bg(0x111827FFL).border(0xFFFFFF1EL, 1.0)\n" +
+    "            .pad_xy(12.0, 10.0).as_col().justify(view::Lies::Between)\n" +
+    "          let _ = row.box(fn(rl) { let _ = rl.label(\"QA Gate\", size=9.0, color=0xCBD5E1FFL, weight=600) })\n" +
+    "          let _ = row.box(fn(rv) { let _ = rv.label(\"PASS\", size=12.0, color=0x34D399FFL, weight=700) })\n" +
+    "        })\n" +
+    "      })\n" +
+    "    })\n" +
+    "\n" +
+    "    // Cursor moving toward the macOS Publish button with click ripple\n" +
+    "    let cx = 420.0 + cur_p * 168.0\n" +
+    "    let cy = 280.0 - cur_p * 86.0\n" +
+    "    let _ = film_stage::desktop_cursor_view(world, cx, cy, click_progress=click_p, pointer_mode=film_stage::PointerMode::Arrow, size=22.0)\n" +
+    "\n" +
+    "    // Touch ripple on mobile preview card\n" +
+    "    let _ = film_stage::touch_ripple_view(world, 787.0, 260.0, press_progress=click_p, accent_hex=accent_hex)\n" +
+    "\n" +
+    "    // Keystroke HUD capsule in bottom-left safe area\n" +
+    "    let _ = world.box(fn(hud_slot) {\n" +
+    "      let _ = hud_slot.over_xy(64.0, 468.0)\n" +
+    "      let _ = film_stage::keystroke_hud_view(hud_slot, [\"Cmd\", \"K\"], enter_progress=hud_p, dark=true)\n" +
+    "    })\n" +
+    "  })\n" +
+    "}\n" +
+    "\n" +
+    "pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamValues) -> Unit {\n" +
+    "  let accent = params.get_color(\"accent\", 0x38BDF8FFL)\n" +
+    "  let dolly_zoom = params.get_float(\"dolly_zoom\", 1.06)\n" +
+    "  let _ = root.w(logical_w).h(logical_h).clip()\n" +
+    "  if params.is_transparent() {\n" +
+    "    draw_promo_content(root, t_ns, accent, dolly_zoom)\n" +
+    "  } else {\n" +
+    "    let _ = film_stage::studio_backdrop(root, logical_w, logical_h, true, accent, fn(stage) {\n" +
+    "      draw_promo_content(stage, t_ns, accent, dolly_zoom)\n" +
+    "    })\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn film_spec() -> film_host::FilmSpec {\n" +
+    "  let dur_ns = film_core::ns_of_sec(duration_sec)\n" +
+    "  let grid = film_core::BeatGrid::new(120.0)\n" +
+    "    .with_cue(\"click\", film_core::ns_of_ms_i64(750L))\n" +
+    "    .with_cue(\"hold\", film_core::ns_of_ms_i64(1500L))\n" +
+    "  film_host::FilmSpec::{\n" +
+    "    id: \"my_promo\",\n" +
+    "    title: \"My Promo Film\",\n" +
+    "    width: logical_w,\n" +
+    "    height: logical_h,\n" +
+    "    scale: stage_scale,\n" +
+    "    fps_num: 30,\n" +
+    "    fps_den: 1,\n" +
+    "    duration_ns: dur_ns,\n" +
+    "    dark: true,\n" +
+    "    clear_r: 11.0 / 255.0,\n" +
+    "    clear_g: 16.0 / 255.0,\n" +
+    "    clear_b: 24.0 / 255.0,\n" +
+    "    grid,\n" +
+    "    cuts: [],\n" +
+    "    holds: [],\n" +
+    "    param_specs: param_specs(),\n" +
+    "    build: build_scene,\n" +
+    "    install_fonts: None,\n" +
+    "    required_glyphs: \"\",\n" +
+    "    audio: None,\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn main(w : World) -> Int {\n" +
+    "  film_verify::run_single_film_cli(w, film_spec(), world_args(w))\n" +
+    "}\n"
+  } else if template == "ui-demo" {
+    "// Starter ui-demo app capture generated by `invar-film init --template ui-demo`.\n" +
+    "\n" +
+    "import \"film_host\"\n" +
+    "import \"view\"\n" +
+    "\n" +
+    "pub fn build_app(root : view::View) -> Unit {\n" +
+    "  let _ = root.w(960.0).h(540.0).bg(0x0B0E14FFL)\n" +
+    "  let _ = root.box(fn(card : view::View) {\n" +
+    "    let _ = card.over_xy(280.0, 170.0).size(400.0, 200.0).r(20.0).bg(0x161D2BFFL).border(0xFFFFFF22L, 1.0)\n" +
+    "      .as_col().align_items(view::Along::Middle).justify(view::Lies::Middle).gap_px(10.0)\n" +
+    "    let _ = card.box(fn(t : view::View) { let _ = t.label(\"UI DEMO\", size=28.0, color=0xFFFFFFFFL, weight=700) })\n" +
+    "    let _ = card.box(fn(s : view::View) { let _ = s.label(\"Pure-Pion LGPL video capture\", size=13.0, color=0xCBD5E1FFL, weight=500) })\n" +
+    "  })\n" +
+    "}\n" +
+    "\n" +
+    "pub fn main(w : World) -> Int {\n" +
+    "  let app = film_host::app_spec(\"ui_demo\", 960.0, 540.0, build_app, scale=2.0, dark=true)\n" +
+    "  film_host::run_app_cli(w, app, world_args(w), default_script=\"wait 200\", default_fps=60, default_max_frames=120)\n" +
+    "}\n"
+  } else if template == "product_3d" {
+    "// Starter product_3d film generated by `invar-film init --template product_3d`.\n" +
+    "// Pure-Pion 3D studio scene using `film_3d` (Chisel-Pipe CAD -> GLB -> ThreeP AgX + IBL).\n" +
+    "\n" +
+    "import \"film_3d\"\n" +
+    "import \"film_core\"\n" +
+    "import \"film_host\"\n" +
+    "import \"film_verify\"\n" +
+    "import \"hostapi\"\n" +
+    "import \"paint\"\n" +
+    "import \"threep\"\n" +
+    "import \"view\"\n" +
+    "\n" +
+    "let logical_w : Double = 960.0\n" +
+    "let logical_h : Double = 540.0\n" +
+    "let stage_scale : Double = 2.0\n" +
+    "\n" +
+    "let product_dsl : String =\n" +
+    "  \"body = box(1.8, 1.2, 0.36) | bevel(vertical, 0.14, segs=3) | mat(\\\"slate\\\", color=(0.20, 0.24, 0.30), metallic=0.88, roughness=0.26)\\n\" +\n" +
+    "  \"core = cyl(0.32, 0.16, segs=28) | move(0.0, 0.0, 0.22) | mat(\\\"glow\\\", color=(0.22, 0.74, 0.97), metallic=0.15, roughness=0.18, emissive=(0.14, 0.72, 1.0))\\n\"\n" +
+    "\n" +
+    "struct ProductRuntime {\n" +
+    "  studio : film_3d::Studio3D\n" +
+    "  scene : threep::Object3D\n" +
+    "  camera : threep::Object3D\n" +
+    "  floor : threep::Object3D\n" +
+    "  model : threep::Object3D\n" +
+    "}\n" +
+    "\n" +
+    "let runtime_cache : Array[Option[ProductRuntime]] = [None]\n" +
+    "\n" +
+    "/// Release cached scene reference cycles and `Studio3D`-owned GPU resources.\n" +
+    "pub fn release_runtime() -> Unit {\n" +
+    "  match runtime_cache[0] {\n" +
+    "    Some(rt) => {\n" +
+    "      runtime_cache[0] = None\n" +
+    "      film_3d::dispose_scene(rt.scene)\n" +
+    "      rt.studio.dispose()\n" +
+    "    }\n" +
+    "    None => ()\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn param_specs() -> Array[film_core::ParamSpec] {\n" +
+    "  [\n" +
+    "    film_core::color_param(\"accent\", \"HUD accent color\", \"#38BDF8\"),\n" +
+    "    film_core::float_param(\"speed\", \"Turntable speed (rad/s)\", 0.55, 0.0, 2.0),\n" +
+    "  ]\n" +
+    "}\n" +
+    "\n" +
+    "fn get_or_init() -> Result[ProductRuntime, String] {\n" +
+    "  match runtime_cache[0] {\n" +
+    "    Some(r) => {\n" +
+    "      if !r.studio.is_disposed() {\n" +
+    "        return Ok(r)\n" +
+    "      }\n" +
+    "      runtime_cache[0] = None\n" +
+    "    }\n" +
+    "    None => ()\n" +
+    "  }\n" +
+    "  let pw = (logical_w * stage_scale + 0.5).to_int()\n" +
+    "  let ph = (logical_h * stage_scale + 0.5).to_int()\n" +
+    "  let studio = film_3d::Studio3D::new(pw, ph, antialias=true, clear_color=0x090D14, clear_alpha=1.0)?\n" +
+    "  let scene = threep::Scene::new()\n" +
+    "  let _ = film_3d::add_studio_lights(scene, preset=film_3d::StudioIblPreset::DarkKeynote)\n" +
+    "  let floor = film_3d::add_shadow_floor(scene, radius=12.0, y=-0.182)\n" +
+    "  studio.install_ibl(scene, preset=film_3d::StudioIblPreset::DarkKeynote, intensity=1.1)?\n" +
+    "  let model = film_3d::chisel_to_scene(product_dsl)?\n" +
+    "  model.traverse(fn(n) {\n" +
+    "    if n.drawable().is_some() {\n" +
+    "      n.cast_shadow = true\n" +
+    "      n.receive_shadow = true\n" +
+    "    }\n" +
+    "  })\n" +
+    "  scene.add(model)\n" +
+    "  let camera = threep::PerspectiveCamera::new(fov=35.0, aspect=logical_w / logical_h, near=0.1, far=50.0)\n" +
+    "  let post = film_3d::StudioPost::new(studio.renderer, scene, camera, enable_bloom=true, bloom_strength=0.16)?\n" +
+    "  studio.set_post(Some(post))\n" +
+    "  let rt = ProductRuntime::{ studio, scene, camera, floor, model }\n" +
+    "  runtime_cache[0] = Some(rt)\n" +
+    "  Ok(rt)\n" +
+    "}\n" +
+    "\n" +
+    "pub fn build_scene(root : view::View, t_ns : Int64, params : film_core::ParamValues) -> Unit {\n" +
+    "  let accent = params.get_color(\"accent\", 0x38BDF8FFL)\n" +
+    "  let speed = params.get_float(\"speed\", 0.55)\n" +
+    "  let _ = root.w(logical_w).h(logical_h).clip()\n" +
+    "  if !params.is_transparent() {\n" +
+    "    let _ = root.bg(0x090D14FFL)\n" +
+    "  }\n" +
+    "  let pose = film_3d::CameraRig3D::turntable(\n" +
+    "    threep::Vector3::new(0.0, 0.05, 0.0),\n" +
+    "    3.8,\n" +
+    "    0.42,\n" +
+    "    0.55,\n" +
+    "    speed,\n" +
+    "    t_ns,\n" +
+    "    fov=35.0,\n" +
+    "    aspect=logical_w / logical_h,\n" +
+    "  )\n" +
+    "  if hostapi::layer_supported() {\n" +
+    "    let rt = match get_or_init() {\n" +
+    "      Ok(r) => r\n" +
+    "      Err(e) => panic(\"product_3d GPU init failed: \" + e)\n" +
+    "    }\n" +
+    "    match film_3d::mount_3d_viewport(\n" +
+    "      root, rt.studio, rt.scene, rt.camera, logical_w, logical_h, t_ns,\n" +
+    "      fn(_s, cam, _t) {\n" +
+    "        if params.is_transparent() {\n" +
+    "          rt.studio.set_clear_color(0x000000, alpha=0.0)\n" +
+    "          rt.floor.visible = false\n" +
+    "        } else {\n" +
+    "          rt.studio.set_clear_color(0x090D14, alpha=1.0)\n" +
+    "          rt.floor.visible = true\n" +
+    "        }\n" +
+    "        let _ = rt.model\n" +
+    "        film_3d::apply_camera_pose(cam, pose)\n" +
+    "      },\n" +
+    "    ) {\n" +
+    "      Ok(_) => ()\n" +
+    "      Err(e) => panic(\"product_3d render failed: \" + e)\n" +
+    "    }\n" +
+    "  }\n" +
+    "  let _ = root.box(fn(hdr) {\n" +
+    "    let _ = hdr.over_xy(32.0, 24.0).as_col().gap_px(4.0)\n" +
+    "    let _ = hdr.box(fn(ey) { let _ = ey.label(\"PRODUCT 3D TEMPLATE\", size=9.5, color=accent, weight=700) })\n" +
+    "    let _ = hdr.box(fn(ttl) { let _ = ttl.label(\"Studio Hardware Turntable\", size=24.0, color=0xF8FAFCFFL, weight=700) })\n" +
+    "  })\n" +
+    "  let proj_cam = pose.to_camera()\n" +
+    "  match film_3d::project_to_2d(proj_cam, threep::Vector3::new(0.0, 0.30, 0.0), logical_w, logical_h) {\n" +
+    "    Some(p) if p.visible => {\n" +
+    "      let _ = root.box(fn(tag) {\n" +
+    "        let _ = tag.over_xy(p.x + 28.0, p.y - 24.0).pad_xy(10.0, 6.0).r(8.0)\n" +
+    "          .glass(view::live(Some(paint::Glass::frosted(blur=18.0, tint=0x0E1624B0L, solid=0x101827E8L))))\n" +
+    "          .border(0xFFFFFF24L, 1.0)\n" +
+    "        let _ = tag.box(fn(tx) { let _ = tx.label(\"Core Module\", size=10.5, color=0xF8FAFCFFL, weight=600) })\n" +
+    "      })\n" +
+    "    }\n" +
+    "    _ => ()\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn film_spec() -> film_host::FilmSpec {\n" +
+    "  film_host::FilmSpec::{\n" +
+    "    id: \"my_product_3d\",\n" +
+    "    title: \"My Product 3D Film\",\n" +
+    "    width: logical_w,\n" +
+    "    height: logical_h,\n" +
+    "    scale: stage_scale,\n" +
+    "    fps_num: 30,\n" +
+    "    fps_den: 1,\n" +
+    "    duration_ns: film_core::ns_of_sec(3.0),\n" +
+    "    dark: true,\n" +
+    "    clear_r: 9.0 / 255.0,\n" +
+    "    clear_g: 13.0 / 255.0,\n" +
+    "    clear_b: 20.0 / 255.0,\n" +
+    "    grid: film_core::BeatGrid::new(120.0),\n" +
+    "    cuts: [],\n" +
+    "    holds: [],\n" +
+    "    param_specs: param_specs(),\n" +
+    "    build: build_scene,\n" +
+    "    install_fonts: None,\n" +
+    "    required_glyphs: \"\",\n" +
+    "    audio: None,\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "pub fn main(w : World) -> Int {\n" +
+    "  let code = film_verify::run_single_film_cli(w, film_spec(), world_args(w))\n" +
+    "  release_runtime()\n" +
+    "  code\n" +
+    "}\n"
+  } else {
+    ""
+  }
+}
+
+fn template_readme_md(template : String) -> String {
+  if template == "motion" {
+    "# motion Template\n" +
+    "\n" +
+    "Stateless beat-synced motion graphics starter built with `film_stage`, `BeatGrid`, `window`/`stagger`, and analytical springs. Honors `--transparent` (`params.is_transparent()`) and exposes the full single-film Studio CLI via `film_verify::run_single_film_cli`.\n" +
+    "\n" +
+    "## Verify First, Then Render\n" +
+    "\n" +
+    "```sh\n" +
+    "pionc run . -- verify --all-frames --json\n" +
+    "pionc run . -- scout --out-dir out/scout --json\n" +
+    "pionc run . -- proof --out out/proof.json --json\n" +
+    "pionc run . -- render --profile high --out out/motion.mp4\n" +
+    "pionc run . -- render --at f0 --transparent --profile png --out out/motion_alpha.png\n" +
+    "pionc run . -- qa out/motion.mp4 --json\n" +
+    "```\n"
+  } else if template == "concept" {
+    "# concept Template\n" +
+    "\n" +
+    "Concept explainer starter built with `film_stage` syntax-highlighted `code_card_view`, `tex_view` math layout, `spotlight_mask_view`, and `loupe_lens_view`. Honors `--transparent` (`params.is_transparent()`) and exposes the full single-film Studio CLI via `film_verify::run_single_film_cli`.\n" +
+    "\n" +
+    "## Verify First, Then Render\n" +
+    "\n" +
+    "```sh\n" +
+    "pionc run . -- verify --all-frames --json\n" +
+    "pionc run . -- scout --out-dir out/scout --json\n" +
+    "pionc run . -- proof --out out/proof.json --json\n" +
+    "pionc run . -- render --profile high --out out/concept.mp4\n" +
+    "pionc run . -- render --at f45 --transparent --profile png --out out/concept_alpha.png\n" +
+    "pionc run . -- qa out/concept.mp4 --json\n" +
+    "```\n"
+  } else if template == "diagram" {
+    "# diagram Template\n" +
+    "\n" +
+    "Vector architecture and mechanism diagram starter built with `film_stage` nodes, animated `connector_view` edges with midpoint labels, and numbered `callout_badge_view` annotations. Honors `--transparent` (`params.is_transparent()`) and exposes the full single-film Studio CLI via `film_verify::run_single_film_cli`.\n" +
+    "\n" +
+    "## Verify First, Then Render\n" +
+    "\n" +
+    "```sh\n" +
+    "pionc run . -- verify --all-frames --json\n" +
+    "pionc run . -- scout --out-dir out/scout --json\n" +
+    "pionc run . -- proof --out out/proof.json --json\n" +
+    "pionc run . -- render --profile high --out out/diagram.mp4\n" +
+    "pionc run . -- render --at f45 --transparent --profile png --out out/diagram_alpha.png\n" +
+    "pionc run . -- qa out/diagram.mp4 --json\n" +
+    "```\n"
+  } else if template == "promo" {
+    "# promo Template\n" +
+    "\n" +
+    "Product promo starter built with `film_stage` macOS and iPhone device shells, desktop cursor click ripple, mobile touch ripple, shortcut keystroke HUD, and causal spring `CameraRig` dolly push. Honors `--transparent` (`params.is_transparent()`) and exposes the full single-film Studio CLI via `film_verify::run_single_film_cli`.\n" +
+    "\n" +
+    "## Verify First, Then Render\n" +
+    "\n" +
+    "```sh\n" +
+    "pionc run . -- verify --all-frames --json\n" +
+    "pionc run . -- scout --out-dir out/scout --json\n" +
+    "pionc run . -- proof --out out/proof.json --json\n" +
+    "pionc run . -- render --profile high --out out/promo.mp4\n" +
+    "pionc run . -- render --at f30 --transparent --profile png --out out/promo_alpha.png\n" +
+    "pionc run . -- qa out/promo.mp4 --json\n" +
+    "```\n"
+  } else if template == "ui-demo" {
+    "# ui-demo Template\n" +
+    "\n" +
+    "Stateful interactive `AppSpec` capture starter using `film_host::run_app_cli`. Because `AppSpec` drives stateful UI interaction scripts rather than a stateless `FilmSpec` clock, verify renders using scripted stills and the `invar-film` media QA tools:\n" +
+    "\n" +
+    "## Scripted Capture & Verification\n" +
+    "\n" +
+    "```sh\n" +
+    "# 1. Capture key interactive stills to inspect layout and state transitions\n" +
+    "pionc run . -- --script \"wait 200\" --stills --at f0,f10 --profile png --out out/ui.png\n" +
+    "\n" +
+    "# 2. Record the scripted video (add --transparent with prores4444 or webm-alpha if needed)\n" +
+    "pionc run . -- --script \"wait 600\" --fps 30 --max-frames 60 --profile high --out out/ui.mp4\n" +
+    "\n" +
+    "# 3. Verify the rendered video with invar-film\n" +
+    "invar-film qa out/ui.mp4 --json\n" +
+    "invar-film sheet out/ui.mp4 --cols 3 --out out/sheet.png\n" +
+    "invar-film diff out/before.mp4 out/ui.mp4 --video --json\n" +
+    "```\n"
+  } else if template == "product_3d" {
+    "# product_3d Template\n" +
+    "\n" +
+    "Pure-Pion 3D product showcase starter using `film_3d` (Chisel-Pipe DSL -> glTF 2.0 `.glb` -> `threep` WebGLRenderer with AgX tone mapping, 4x MSAA on `HalfFloatType` composer targets when supported by the GPU backend, procedural softbox IBL, PCF soft shadows, and Bloom) fused with Invar 2D Frosted Glass callouts via `project_to_2d`.\n" +
+    "\n" +
+    "## Verify First, Then Render\n" +
+    "\n" +
+    "```sh\n" +
+    "pionc run . -- verify --all-frames --json\n" +
+    "pionc run . -- scout --out-dir out/scout --json\n" +
+    "pionc run . -- proof --out out/proof.json --json\n" +
+    "pionc run . -- render --at f0 --out out/hero.png\n" +
+    "pionc run . -- render --at f0 --transparent --profile png --out out/hero_alpha.png\n" +
+    "pionc run . -- render --profile high --out out/showcase.mp4\n" +
+    "pionc run . -- qa out/showcase.mp4 --json\n" +
+    "```\n" +
+    "\n" +
+    "## Notes\n" +
+    "\n" +
+    "- **Ownership**: Call `film_3d::dispose_scene(scene)` and `studio.dispose()` before shutdown (handled in `release_runtime()`). `Studio3D` automatically rebinds a fresh Invar `ShaderTarget` across separate `ui::Tester` captures.\n" +
+    "- **Transparency**: When `--transparent` is passed, `params.is_transparent()` is `true`, hiding the opaque backdrop and floor while clearing to `(0, 0, 0, 0)`. `Studio3D` outputs premultiplied RGBA8 for `ShaderTarget` / `render_rgba` and straight RGBA8 for `render_straight_rgba`.\n" +
+    "- **ThreeP types**: Public `film_3d` functions accept `threep` types directly (`Object3D`, `Vector3`, `RenderTarget`), so consumer packages declare `threep = { workspace = true }` alongside `film_3d`.\n" +
+    "- **Linux deps**: Install Mesa EGL/GLES libraries (`libegl1 libgles2 libegl-mesa0 libgl1-mesa-dri`) alongside `libgtk-4-dev libepoxy-dev` when building or running GPU 3D renders.\n"
+  } else {
+    ""
+  }
+}

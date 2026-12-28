@@ -23,6 +23,9 @@ test "hardware_showcase_3d passes verify_film cleanly across key frames" {
   }
   let rep = film_verify::verify_film(spec, params, sample_frames=[0, 45, 90, 120, 149])
   assert(rep.ok && rep.issues.length() == 0, "hardware_showcase_3d verify_film failed: " + rep.format_text())
+  let cat = film_verify::catalog_json(query="hardware_showcase_3d")
+  let expect_dims = "\"fps\":" + (spec.fps_num / spec.fps_den).to_string() + ",\"width\":" + spec.pixel_width().to_string() + ",\"height\":" + spec.pixel_height().to_string()
+  assert(cat.contains(expect_dims), "catalog hardware_showcase_3d metadata drifted from film_spec(): expected " + expect_dims + " in " + cat)
 }
 
 test "hardware_showcase_3d survives consecutive independent render_still_rgba captures and transparent mode" {
