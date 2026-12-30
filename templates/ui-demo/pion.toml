@@ -9,7 +9,7 @@ film_core = { git = "https://github.com/AFK-surf/invar-film", branch = "main", s
 film_audio = { git = "https://github.com/AFK-surf/invar-film", branch = "main", subdir = "packages/film_audio" }
 film_encode = { git = "https://github.com/AFK-surf/invar-film", branch = "main", subdir = "packages/film_encode" }
 film_host = { git = "https://github.com/AFK-surf/invar-film", branch = "main", subdir = "packages/film_host" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "817d2e1c1969b4bc52ef575aae1863aa5e88d8f6", subdir = "packages/view" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "ea10aa39e9688f0b39e54ae0229d42ad7f4535d5", subdir = "packages/view" }
 fs = { std = true }
 
 [native]

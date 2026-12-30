@@ -11,7 +11,7 @@ film_enhance = { path = "../film_enhance" }
 film_host = { path = "../film_host" }
 film_stage = { path = "../film_stage" }
 film_verify = { path = "../film_verify" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "817d2e1c1969b4bc52ef575aae1863aa5e88d8f6", subdir = "packages/view" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "ea10aa39e9688f0b39e54ae0229d42ad7f4535d5", subdir = "packages/view" }
 relay_pulse = { path = "../../examples/relay_pulse" }
 architecture_blueprint = { path = "../../examples/architecture_blueprint" }
 stage_showcase = { path = "../../examples/stage_showcase" }
