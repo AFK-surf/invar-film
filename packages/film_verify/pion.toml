@@ -13,12 +13,12 @@ film_host = { path = "../film_host" }
 ffmpeg = { git = "https://github.com/AFK-surf/pion-native.git", tag = "ffmpeg-v0.40.5", subdir = "packages/ffmpeg" }
 png = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "png-v0.1.6", subdir = "packages/png" }
 webp = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "webp-v0.2.6", subdir = "packages/webp" }
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "2da26d7f61b664bf83a7213fb0c800087399563b", subdir = "packages/signals" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "2da26d7f61b664bf83a7213fb0c800087399563b", subdir = "packages/hostapi" }
-text = { git = "https://github.com/AFK-surf/invar.git", rev = "2da26d7f61b664bf83a7213fb0c800087399563b", subdir = "packages/text" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "2da26d7f61b664bf83a7213fb0c800087399563b", subdir = "packages/ui" }
-ui_svg = { git = "https://github.com/AFK-surf/invar.git", rev = "2da26d7f61b664bf83a7213fb0c800087399563b", subdir = "packages/ui_svg" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "2da26d7f61b664bf83a7213fb0c800087399563b", subdir = "packages/view" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "4e5563491aa1c79c6096b253ea7d7e2dd37c373c", subdir = "packages/signals" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "4e5563491aa1c79c6096b253ea7d7e2dd37c373c", subdir = "packages/hostapi" }
+text = { git = "https://github.com/AFK-surf/invar.git", rev = "4e5563491aa1c79c6096b253ea7d7e2dd37c373c", subdir = "packages/text" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "4e5563491aa1c79c6096b253ea7d7e2dd37c373c", subdir = "packages/ui" }
+ui_svg = { git = "https://github.com/AFK-surf/invar.git", rev = "4e5563491aa1c79c6096b253ea7d7e2dd37c373c", subdir = "packages/ui_svg" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "4e5563491aa1c79c6096b253ea7d7e2dd37c373c", subdir = "packages/view" }
 json = { std = true }
 fs = { std = true }
 os = { std = true }

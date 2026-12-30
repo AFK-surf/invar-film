@@ -13,10 +13,10 @@ film_stage = { path = "../../packages/film_stage" }
 film_verify = { path = "../../packages/film_verify" }
 film_3d = { path = "../../packages/film_3d" }
 threep = { workspace = true }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "2da26d7f61b664bf83a7213fb0c800087399563b", subdir = "packages/hostapi" }
-paint = { git = "https://github.com/AFK-surf/invar.git", rev = "2da26d7f61b664bf83a7213fb0c800087399563b", subdir = "packages/paint" }
-ui_svg = { git = "https://github.com/AFK-surf/invar.git", rev = "2da26d7f61b664bf83a7213fb0c800087399563b", subdir = "packages/ui_svg" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "2da26d7f61b664bf83a7213fb0c800087399563b", subdir = "packages/view" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "4e5563491aa1c79c6096b253ea7d7e2dd37c373c", subdir = "packages/hostapi" }
+paint = { git = "https://github.com/AFK-surf/invar.git", rev = "4e5563491aa1c79c6096b253ea7d7e2dd37c373c", subdir = "packages/paint" }
+ui_svg = { git = "https://github.com/AFK-surf/invar.git", rev = "4e5563491aa1c79c6096b253ea7d7e2dd37c373c", subdir = "packages/ui_svg" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "4e5563491aa1c79c6096b253ea7d7e2dd37c373c", subdir = "packages/view" }
 fs = { std = true }
 
 [link.macos]
