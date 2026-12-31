@@ -14,6 +14,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - name: Read PION_SHA
@@ -36,7 +39,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion
-          key: pion-deps-linux-x64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
+          key: pion-deps-linux-x64-${{ steps.pion.outputs.sha }}-${{ hashFiles('pion.lock', '**/pion.toml') }}
           restore-keys: |
             pion-deps-linux-x64-${{ steps.pion.outputs.sha }}-
             pion-deps-linux-x64-
@@ -192,8 +195,9 @@ jobs:
           echo "film_audio + film_enhance tests took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::film_audio + film_enhance tests took ${dt}s (>60s)"; fi
 
-      - name: Cache Linux apt .deb packages
-        uses: actions/cache@v4
+      - name: Restore Linux apt .deb packages
+        id: restore-apt
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/invar-film-apt-debs
           key: apt-debs-ubuntu2404-gtk4-mesa-v1
@@ -286,49 +290,17 @@ jobs:
           echo "film_encode + Linux apt install took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::film_encode + Linux apt install took ${dt}s (>60s)"; fi
 
-      - name: Test film_stage, film_verify, and film_3d (parallel)
+      - name: Save Linux apt .deb packages (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-apt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/invar-film-apt-debs
+          key: ${{ steps.restore-apt.outputs.cache-primary-key }}
+
+      - name: Test film_stage, film_verify, and film_3d
         run: |
           t0=$(date +%s)
-          LOG_DIR=$(mktemp -d)
-          trap 'rm -rf "$LOG_DIR"' EXIT
-          pids=()
-          names=()
-          logs=()
-
-          (
-            set -euo pipefail
-            _lt0=$(date +%s)
-            pionc test --json packages/film_stage
-            echo "film_stage tests took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/film_stage.log" 2>&1 &
-          pids+=("$!"); names+=("film_stage"); logs+=("$LOG_DIR/film_stage.log")
-
-          (
-            set -euo pipefail
-            _lt0=$(date +%s)
-            pionc test --json packages/film_verify
-            echo "film_verify tests took $(( $(date +%s) - _lt0 ))s"
-            _lt1=$(date +%s)
-            pionc test --json packages/film_3d
-            echo "film_3d tests took $(( $(date +%s) - _lt1 ))s"
-          ) >"$LOG_DIR/film_verify_3d.log" 2>&1 &
-          pids+=("$!"); names+=("film_verify_3d"); logs+=("$LOG_DIR/film_verify_3d.log")
-
-          fail=0
-          for i in "${!pids[@]}"; do
-            set +e
-            wait "${pids[$i]}"
-            st=$?
-            set -e
-            echo "=== [${names[$i]}] exit=${st} ==="
-            cat "${logs[$i]}"
-            if [ "$st" -ne 0 ]; then
-              fail=1
-            fi
-          done
-          if [ "$fail" -ne 0 ]; then
-            exit 1
-          fi
+          pionc test --json --timings packages/film_stage packages/film_verify packages/film_3d
           dt=$(( $(date +%s) - t0 ))
           echo "film_stage/verify/3d tests took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::film_stage/verify/3d tests took ${dt}s (>60s)"; fi
@@ -534,52 +506,11 @@ jobs:
           echo "Linux CLI build and 3D smoke took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::Linux CLI build and 3D smoke took ${dt}s (>60s)"; fi
 
-      - name: Prune local file:// git clones from Pion deps cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Pack the Pion cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-deps.outputs.cache-hit != 'true'
         run: |
-          if [ -d "$HOME/.cache/pion" ]; then
-            echo "deps cache before prune: $(du -sh "$HOME/.cache/pion" | cut -f1)"
-            HEAD_SHA=$(git rev-parse HEAD)
-            if [ -d "$HOME/.cache/pion/git/repos-v2" ]; then
-              for d in "$HOME/.cache/pion/git/repos-v2"/*.git; do
-                [ -d "$d" ] || continue
-                url=$(git -C "$d" config --get remote.origin.url 2>/dev/null || true)
-                case "$url" in
-                  file://*)
-                    echo "pruning local repo cache: $d ($url)"
-                    rm -rf "$d"
-                    ;;
-                esac
-              done
-            fi
-            for sub in checkouts sparse; do
-              [ -d "$HOME/.cache/pion/git/$sub" ] || continue
-              target="$HOME/.cache/pion/git/$sub/$HEAD_SHA"
-              for p in "$target" "${target}.flock" "${target}.ro" "${target}.used"; do
-                if [ -e "$p" ]; then
-                  echo "pruning local checkout cache: $p"
-                  rm -rf "$p"
-                fi
-              done
-              if [ -s pion.lock ]; then
-                keep_revs=$(grep -oE '^rev = "[0-9a-f]{40}"' pion.lock | cut -d'"' -f2 | sort -u)
-                if [ -n "$keep_revs" ]; then
-                  for d in "$HOME/.cache/pion/git/$sub"/*; do
-                    [ -e "$d" ] || continue
-                    base=$(basename "$d")
-                    if [[ "$base" =~ ^([0-9a-f]{40})(\.(flock|ro|used))?$ ]]; then
-                      rev="${BASH_REMATCH[1]}"
-                      if ! printf '%s\n' "$keep_revs" | grep -qx "$rev"; then
-                        echo "pruning stale rev not in pion.lock: $d"
-                        rm -rf "$d"
-                      fi
-                    fi
-                  done
-                fi
-              fi
-            done
-            echo "deps cache after prune: $(du -sh "$HOME/.cache/pion" | cut -f1)"
-          fi
+          # Keep this run's objects and locked checkouts, not old builds or file:// projects.
+          pionc cache pack-ci --locks pion.lock --used-since "$JOB_START_EPOCH" --drop-ssa
 
       - name: Save Pion toolchain cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-toolchain.outputs.cache-hit != 'true'
@@ -589,16 +520,27 @@ jobs:
           key: pion-toolchain-linux-x64-${{ steps.pion.outputs.sha }}
 
       - name: Save Pion deps cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion
-          key: pion-deps-linux-x64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
+          key: ${{ steps.restore-deps.outputs.cache-primary-key }}
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::${{ github.job }} took ${elapsed}s"
+          fi
 
   macos-arm64:
     runs-on: macos-15
     timeout-minutes: 3
     steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - name: Read PION_SHA
@@ -621,7 +563,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion
-          key: pion-deps-macos-arm64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
+          key: pion-deps-macos-arm64-${{ steps.pion.outputs.sha }}-${{ hashFiles('pion.lock', '**/pion.toml') }}
           restore-keys: |
             pion-deps-macos-arm64-${{ steps.pion.outputs.sha }}-
             pion-deps-macos-arm64-
@@ -655,62 +597,7 @@ jobs:
           echo "Install pionc took ${dt}s"
           if [ "$dt" -gt 60 ]; then echo "::warning::Install pionc took ${dt}s (>60s)"; fi
 
-      - name: Test packages (2 balanced lanes tuned for 3 cores)
-        run: |
-          t0=$(date +%s)
-          LOG_DIR=$(mktemp -d)
-          trap 'rm -rf "$LOG_DIR"' EXIT
-
-          run_lane() {
-            local lane_name="$1"
-            shift
-            local lt0=$(date +%s)
-            for target in "$@"; do
-              local tag="${target//\//_}"
-              local tt0=$(date +%s)
-              echo "--- ${lane_name} start [$tag] ---"
-              pionc test --json "$target"
-              echo "[$tag] took $(( $(date +%s) - tt0 ))s"
-            done
-            echo "${lane_name} took $(( $(date +%s) - lt0 ))s"
-          }
-
-          # Pair Metal-heavy film_host + film_3d in one serial lane to avoid
-          # GPU/LLVM contention while the remaining suites run serially in Lane 2
-          # (leaving 1 of 3 cores free for linker/Metal driver/OS work).
-          (
-            set -euo pipefail
-            run_lane "TestLane1" packages/film_host packages/film_3d packages/film_stage
-          ) >"$LOG_DIR/lane1.log" 2>&1 &
-          p1=$!
-
-          (
-            set -euo pipefail
-            run_lane "TestLane2" packages/film_verify examples/hardware_showcase_3d packages/invar_film_cli packages/film_enhance
-          ) >"$LOG_DIR/lane2.log" 2>&1 &
-          p2=$!
-
-          fail=0
-          for pair in "TestLane1:$p1:$LOG_DIR/lane1.log" "TestLane2:$p2:$LOG_DIR/lane2.log"; do
-            lname="${pair%%:*}"
-            rest="${pair#*:}"
-            lpid="${rest%%:*}"
-            llog="${rest#*:}"
-            set +e
-            wait "$lpid"
-            st=$?
-            set -e
-            echo "=== [${lname}] exit=${st} ==="
-            cat "$llog"
-            if [ "$st" -ne 0 ]; then fail=1; fi
-          done
-          if [ "$fail" -ne 0 ]; then exit 1; fi
-
-          dt=$(( $(date +%s) - t0 ))
-          echo "All macOS package tests took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::macOS package tests took ${dt}s (>60s)"; fi
-
-      - name: Build invar-film CLI (zero 3D symbols) and standalone 3D runner
+      - name: Test packages and build the 2D CLI (zero 3D symbols) and standalone 3D runner
         run: |
           t0=$(date +%s)
           mkdir -p out
@@ -720,10 +607,22 @@ jobs:
           names=()
           logs=()
 
+          # One workspace load and worker pool for all seven suites. Release
+          # builds can use the CPU while the tests are waiting on Metal.
           (
             set -euo pipefail
             _lt0=$(date +%s)
-            pionc build --release -o out/invar-film packages/invar_film_cli
+            pionc test --json --timings --jobs 3 \
+              packages/film_host packages/film_3d packages/film_stage packages/film_verify \
+              examples/hardware_showcase_3d packages/invar_film_cli packages/film_enhance
+            echo "[packages] took $(( $(date +%s) - _lt0 ))s"
+          ) >"$LOG_DIR/packages.log" 2>&1 &
+          pids+=("$!"); names+=("packages"); logs+=("$LOG_DIR/packages.log")
+
+          (
+            set -euo pipefail
+            _lt0=$(date +%s)
+            pionc build --release --jobs 1 -o out/invar-film packages/invar_film_cli
             if [ -x out/invar-film-arm64_apple ] && [ ! -e out/invar-film ]; then
               ln -s invar-film-arm64_apple out/invar-film
             fi
@@ -752,7 +651,7 @@ jobs:
           (
             set -euo pipefail
             _lt0=$(date +%s)
-            pionc build --release -o out/hardware_showcase_3d examples/hardware_showcase_3d
+            pionc build --release --jobs 1 -o out/hardware_showcase_3d examples/hardware_showcase_3d
             if [ -x out/hardware_showcase_3d-arm64_apple ] && [ ! -e out/hardware_showcase_3d ]; then
               ln -s hardware_showcase_3d-arm64_apple out/hardware_showcase_3d
             fi
@@ -772,19 +671,16 @@ jobs:
           done
           if [ "$fail" -ne 0 ]; then exit 1; fi
           dt=$(( $(date +%s) - t0 ))
-          echo "CLI + 3D build took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::CLI + 3D build took ${dt}s (>60s)"; fi
+          echo "Package tests and release builds took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::Package tests and release builds took ${dt}s (>60s)"; fi
 
-      - name: Smoke render flagship examples
+      - name: Smoke render flagship examples and test external init projects
         run: |
           t0=$(date +%s)
           LOG_DIR=$(mktemp -d)
-          trap 'rm -rf "$LOG_DIR"' EXIT
+          TMPDIR_EXT=$(mktemp -d)
+          trap 'rm -rf "$TMPDIR_EXT" "$LOG_DIR"' EXIT
 
-          # 3 contention-free lanes tuned for 3-core macOS VM + 1 Metal queue:
-          #   Lane 1: 3D Metal serial (zero Metal queue thrashing)
-          #   Lane 2: 2D render + join + QA + sheet (eliminates Wave B barrier)
-          #   Lane 3: Enhancer + proofs
           pids=()
           names=()
           logs=()
@@ -876,6 +772,48 @@ jobs:
           ) >"$LOG_DIR/lane3_enh.log" 2>&1 &
           pids+=("$!"); names+=("SmokeLane3_enh"); logs+=("$LOG_DIR/lane3_enh.log")
 
+          # These projects use the CLI and their own temp directory, never
+          # the renders above. Keep them in one lane to bound concurrency.
+          (
+            set -euo pipefail
+            _lane0=$(date +%s)
+            REPO_ROOT="$PWD"
+            HEAD_SHA=$(git rev-parse HEAD)
+            for tpl in motion concept diagram promo ui-demo product_3d; do
+              ./out/invar-film init "$TMPDIR_EXT/$tpl" --template "$tpl"
+              sed -i '' "s|git = \"https://github\.com/AFK-surf/invar-film\", branch = \"main\"|git = \"file://${REPO_ROOT}\", rev = \"${HEAD_SHA}\"|g" "$TMPDIR_EXT/$tpl/pion.toml"
+              grep -Fq "git = \"file://${REPO_ROOT}\", rev = \"${HEAD_SHA}\"" "$TMPDIR_EXT/$tpl/pion.toml"
+            done
+            _lt0=$(date +%s)
+            pionc build --release -o "$TMPDIR_EXT/diagram/ext_diagram" "$TMPDIR_EXT/diagram"
+            if [ -x "$TMPDIR_EXT/diagram/ext_diagram-arm64_apple" ] && [ ! -e "$TMPDIR_EXT/diagram/ext_diagram" ]; then
+              ln -s ext_diagram-arm64_apple "$TMPDIR_EXT/diagram/ext_diagram"
+            fi
+            echo "[ext_diagram:build] took $(( $(date +%s) - _lt0 ))s"
+            _lt0=$(date +%s)
+            "$TMPDIR_EXT/diagram/ext_diagram" verify --all-frames --json
+            _dv1=$(date +%s)
+            echo "[ext_diagram:verify] took $(( _dv1 - _lt0 ))s"
+            "$TMPDIR_EXT/diagram/ext_diagram" params --json | grep -q '"accent"'
+            "$TMPDIR_EXT/diagram/ext_diagram" render --set accent=#2563EB --stills --at f0 --out "$TMPDIR_EXT/diagram/out/f0.png"
+            test -s "$TMPDIR_EXT/diagram/out/f0.png"
+            echo "[ext_diagram:render] took $(( $(date +%s) - _dv1 ))s"
+            echo "[ext_diagram] took $(( $(date +%s) - _lt0 ))s"
+            _lt0=$(date +%s)
+            pionc build -o "$TMPDIR_EXT/ui-demo/ext_ui" "$TMPDIR_EXT/ui-demo"
+            if [ -x "$TMPDIR_EXT/ui-demo/ext_ui-arm64_apple" ] && [ ! -e "$TMPDIR_EXT/ui-demo/ext_ui" ]; then
+              ln -s ext_ui-arm64_apple "$TMPDIR_EXT/ui-demo/ext_ui"
+            fi
+            "$TMPDIR_EXT/ui-demo/ext_ui" --script "wait 100" --fps 30 --max-frames 6 --profile draft --out "$TMPDIR_EXT/ui-demo/out/ui.mp4"
+            test -s "$TMPDIR_EXT/ui-demo/out/ui.mp4"
+            echo "[ext_ui] took $(( $(date +%s) - _lt0 ))s"
+            _lt0=$(date +%s)
+            pionc check "$TMPDIR_EXT/concept" "$TMPDIR_EXT/promo" "$TMPDIR_EXT/motion" "$TMPDIR_EXT/product_3d"
+            echo "[check_templates] took $(( $(date +%s) - _lt0 ))s"
+            echo "External init project CLI smoke took $(( $(date +%s) - _lane0 ))s"
+          ) >"$LOG_DIR/external.log" 2>&1 &
+          pids+=("$!"); names+=("external"); logs+=("$LOG_DIR/external.log")
+
           fail=0
           for i in "${!pids[@]}"; do
             set +e
@@ -894,149 +832,14 @@ jobs:
 
           ls -lh out/
           dt=$(( $(date +%s) - t0 ))
-          echo "Smoke renders took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::Smoke renders took ${dt}s (>60s)"; fi
+          echo "Smoke renders and external projects took ${dt}s"
+          if [ "$dt" -gt 60 ]; then echo "::warning::Smoke renders and external projects took ${dt}s (>60s)"; fi
 
-      - name: Smoke init external project CLI (real git dependency semantics)
+      - name: Pack the Pion cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-deps.outputs.cache-hit != 'true'
         run: |
-          t0=$(date +%s)
-          TMPDIR_EXT=$(mktemp -d)
-          LOG_DIR=$(mktemp -d)
-          trap 'rm -rf "$TMPDIR_EXT" "$LOG_DIR"' EXIT
-          REPO_ROOT="$PWD"
-          HEAD_SHA=$(git rev-parse HEAD)
-          for tpl in motion concept diagram promo ui-demo product_3d; do
-            ./out/invar-film init "$TMPDIR_EXT/$tpl" --template "$tpl"
-            for pkg in film_core film_audio film_encode film_host film_stage film_verify film_3d; do
-              sed -i '' "s|{ git = \"https://github.com/AFK-surf/invar-film\", branch = \"main\", subdir = \"packages/${pkg}\" }|{ git = \"file://${REPO_ROOT}\", rev = \"${HEAD_SHA}\", subdir = \"packages/${pkg}\" }|g" "$TMPDIR_EXT/$tpl/pion.toml"
-            done
-          done
-          # Warm git cache once by building ext_diagram (eliminates serial motion check),
-          # then run remaining template checks alongside ext_ui and ext_diagram verification.
-          _db0=$(date +%s)
-          pionc build --release -o "$TMPDIR_EXT/diagram/ext_diagram" "$TMPDIR_EXT/diagram"
-          if [ -x "$TMPDIR_EXT/diagram/ext_diagram-arm64_apple" ] && [ ! -e "$TMPDIR_EXT/diagram/ext_diagram" ]; then
-            ln -s ext_diagram-arm64_apple "$TMPDIR_EXT/diagram/ext_diagram"
-          fi
-          echo "[ext_diagram:build] took $(( $(date +%s) - _db0 ))s"
-          pids=()
-          names=()
-          logs=()
-
-          (
-            set -euo pipefail
-            _lt0=$(date +%s)
-            pionc check "$TMPDIR_EXT/concept" &
-            cp1=$!
-            pionc check "$TMPDIR_EXT/promo" &
-            cp2=$!
-            cfail=0
-            if ! wait "$cp1"; then cfail=1; fi
-            if ! wait "$cp2"; then cfail=1; fi
-            if [ "$cfail" -ne 0 ]; then exit 1; fi
-            pionc check "$TMPDIR_EXT/motion" &
-            cp3=$!
-            pionc check "$TMPDIR_EXT/product_3d" &
-            cp4=$!
-            if ! wait "$cp3"; then cfail=1; fi
-            if ! wait "$cp4"; then cfail=1; fi
-            if [ "$cfail" -ne 0 ]; then exit 1; fi
-            echo "[check_templates] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/check_templates.log" 2>&1 &
-          pids+=("$!"); names+=("check_templates"); logs+=("$LOG_DIR/check_templates.log")
-
-          (
-            set -euo pipefail
-            _lt0=$(date +%s)
-            "$TMPDIR_EXT/diagram/ext_diagram" verify --all-frames --json
-            _dv1=$(date +%s)
-            echo "[ext_diagram:verify] took $(( _dv1 - _lt0 ))s"
-            "$TMPDIR_EXT/diagram/ext_diagram" params --json | grep -q '"accent"'
-            "$TMPDIR_EXT/diagram/ext_diagram" render --set accent=#2563EB --stills --at f0 --out "$TMPDIR_EXT/diagram/out/f0.png"
-            test -s "$TMPDIR_EXT/diagram/out/f0.png"
-            echo "[ext_diagram:render] took $(( $(date +%s) - _dv1 ))s"
-            echo "[ext_diagram] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/ext_diagram.log" 2>&1 &
-          pids+=("$!"); names+=("ext_diagram"); logs+=("$LOG_DIR/ext_diagram.log")
-
-          (
-            set -euo pipefail
-            _lt0=$(date +%s)
-            pionc build -o "$TMPDIR_EXT/ui-demo/ext_ui" "$TMPDIR_EXT/ui-demo"
-            if [ -x "$TMPDIR_EXT/ui-demo/ext_ui-arm64_apple" ] && [ ! -e "$TMPDIR_EXT/ui-demo/ext_ui" ]; then
-              ln -s ext_ui-arm64_apple "$TMPDIR_EXT/ui-demo/ext_ui"
-            fi
-            "$TMPDIR_EXT/ui-demo/ext_ui" --script "wait 100" --fps 30 --max-frames 6 --profile draft --out "$TMPDIR_EXT/ui-demo/out/ui.mp4"
-            test -s "$TMPDIR_EXT/ui-demo/out/ui.mp4"
-            echo "[ext_ui] took $(( $(date +%s) - _lt0 ))s"
-          ) >"$LOG_DIR/ext_ui.log" 2>&1 &
-          pids+=("$!"); names+=("ext_ui"); logs+=("$LOG_DIR/ext_ui.log")
-
-          fail=0
-          for i in "${!pids[@]}"; do
-            set +e
-            wait "${pids[$i]}"
-            st=$?
-            set -e
-            echo "=== [${names[$i]}] exit=${st} ==="
-            cat "${logs[$i]}"
-            if [ "$st" -ne 0 ]; then
-              fail=1
-            fi
-          done
-          if [ "$fail" -ne 0 ]; then
-            exit 1
-          fi
-          dt=$(( $(date +%s) - t0 ))
-          echo "External init project CLI smoke took ${dt}s"
-          if [ "$dt" -gt 60 ]; then echo "::warning::External init project CLI smoke took ${dt}s (>60s)"; fi
-
-      - name: Prune local file:// git clones from Pion deps cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          if [ -d "$HOME/.cache/pion" ]; then
-            echo "deps cache before prune: $(du -sh "$HOME/.cache/pion" | cut -f1)"
-            HEAD_SHA=$(git rev-parse HEAD)
-            if [ -d "$HOME/.cache/pion/git/repos-v2" ]; then
-              for d in "$HOME/.cache/pion/git/repos-v2"/*.git; do
-                [ -d "$d" ] || continue
-                url=$(git -C "$d" config --get remote.origin.url 2>/dev/null || true)
-                case "$url" in
-                  file://*)
-                    echo "pruning local repo cache: $d ($url)"
-                    rm -rf "$d"
-                    ;;
-                esac
-              done
-            fi
-            for sub in checkouts sparse; do
-              [ -d "$HOME/.cache/pion/git/$sub" ] || continue
-              target="$HOME/.cache/pion/git/$sub/$HEAD_SHA"
-              for p in "$target" "${target}.flock" "${target}.ro" "${target}.used"; do
-                if [ -e "$p" ]; then
-                  echo "pruning local checkout cache: $p"
-                  rm -rf "$p"
-                fi
-              done
-              if [ -s pion.lock ]; then
-                keep_revs=$(grep -oE '^rev = "[0-9a-f]{40}"' pion.lock | cut -d'"' -f2 | sort -u)
-                if [ -n "$keep_revs" ]; then
-                  for d in "$HOME/.cache/pion/git/$sub"/*; do
-                    [ -e "$d" ] || continue
-                    base=$(basename "$d")
-                    if [[ "$base" =~ ^([0-9a-f]{40})(\.(flock|ro|used))?$ ]]; then
-                      rev="${BASH_REMATCH[1]}"
-                      if ! printf '%s\n' "$keep_revs" | grep -qx "$rev"; then
-                        echo "pruning stale rev not in pion.lock: $d"
-                        rm -rf "$d"
-                      fi
-                    fi
-                  done
-                fi
-              fi
-            done
-            echo "deps cache after prune: $(du -sh "$HOME/.cache/pion" | cut -f1)"
-          fi
+          # Keep this run's objects and locked checkouts, not old builds or file:// projects.
+          pionc cache pack-ci --locks pion.lock --used-since "$JOB_START_EPOCH" --drop-ssa
 
       - name: Save Pion toolchain cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-toolchain.outputs.cache-hit != 'true'
@@ -1046,8 +849,16 @@ jobs:
           key: pion-toolchain-macos-arm64-${{ steps.pion.outputs.sha }}
 
       - name: Save Pion deps cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion
-          key: pion-deps-macos-arm64-${{ steps.pion.outputs.sha }}-${{ hashFiles('**/pion.toml') }}
+          key: ${{ steps.restore-deps.outputs.cache-primary-key }}
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::${{ github.job }} took ${elapsed}s"
+          fi
