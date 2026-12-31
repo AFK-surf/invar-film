@@ -11,7 +11,7 @@ film_encode = { path = "../film_encode" }
 film_enhance = { path = "../film_enhance" }
 film_host = { path = "../film_host" }
 ffmpeg = { git = "https://github.com/AFK-surf/pion-native.git", tag = "ffmpeg-v0.40.5", subdir = "packages/ffmpeg" }
-png = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "png-v0.1.6", subdir = "packages/png" }
+png = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "png-v0.1.7", subdir = "packages/png" }
 webp = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "webp-v0.2.6", subdir = "packages/webp" }
 signals = { git = "https://github.com/AFK-surf/invar.git", rev = "0d3d7ed93d64c5365b55f215e9ff8c255b1f8abc", subdir = "packages/signals" }
 hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "0d3d7ed93d64c5365b55f215e9ff8c255b1f8abc", subdir = "packages/hostapi" }

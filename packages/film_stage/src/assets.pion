@@ -977,7 +977,7 @@ pub fn code_card_view(
   Ok(node)
 }
 
-// --- QR code rendering (qrcode-v0.2.0) ---
+// --- QR code rendering (qrcode-v0.2.1) ---
 
 /// Encode text into a crisp standalone QR SVG string.
 pub fn qr_svg(
@@ -1009,7 +1009,7 @@ pub fn qr_svg(
   }
 }
 
-/// Mount a pixel-aligned crisp QR code view via `qrcode-v0.2.0` + `ui_svg::Svg`.
+/// Mount a pixel-aligned crisp QR code view via `qrcode-v0.2.1` + `ui_svg::Svg`.
 pub fn qr_view(
   parent : view::View,
   data : String,
