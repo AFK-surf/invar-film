@@ -138,9 +138,9 @@ fn template_pion_toml(template : String) -> String {
     "fs = { std = true }\n" +
     "\n" +
     "[workspace.dependencies]\n" +
-    "chisel = { git = \"https://github.com/AFK-surf/pion-packages.git\", tag = \"chisel-v0.1.0\", subdir = \"packages/chisel\" }\n" +
-    "threep = { git = \"https://github.com/AFK-surf/pion-packages.git\", tag = \"threep-v0.1.1\", subdir = \"packages/threep\" }\n" +
-    "threep_gpu = { git = \"https://github.com/AFK-surf/pion-native.git\", tag = \"threep_gpu-v0.1.3\", subdir = \"packages/threep_gpu\" }\n" +
+    "chisel = { git = \"https://github.com/AFK-surf/pion-packages.git\", tag = \"chisel-v0.1.1\", subdir = \"packages/chisel\" }\n" +
+    "threep = { git = \"https://github.com/AFK-surf/pion-packages.git\", tag = \"threep-v0.1.2\", subdir = \"packages/threep\" }\n" +
+    "threep_gpu = { git = \"https://github.com/AFK-surf/pion-native.git\", tag = \"threep_gpu-v0.1.4\", subdir = \"packages/threep_gpu\" }\n" +
     "\n" +
     "[native]\n" +
     "allow_deps = [\"film_host\", \"film_stage\", \"film_verify\", \"film_3d\", \"film\", \"halt\", \"host\", \"hostapi\", \"ffmpeg\", \"gpu\"]\n" +
