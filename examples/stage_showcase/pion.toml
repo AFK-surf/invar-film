@@ -8,9 +8,9 @@ description = "Flagship 3x (2400x1350) light and dark showcase of film_stage pri
 film_core = { path = "../../packages/film_core" }
 film_host = { path = "../../packages/film_host" }
 film_stage = { path = "../../packages/film_stage" }
-paint = { git = "https://github.com/AFK-surf/invar.git", rev = "04d1d823c800a49b6dc95b742e73762a448621b4", subdir = "packages/paint" }
-ui_svg = { git = "https://github.com/AFK-surf/invar.git", rev = "04d1d823c800a49b6dc95b742e73762a448621b4", subdir = "packages/ui_svg" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "04d1d823c800a49b6dc95b742e73762a448621b4", subdir = "packages/view" }
+paint = { git = "https://github.com/AFK-surf/invar.git", rev = "a954d8abd79bb7e011c56d8f202c6d8c4787feac", subdir = "packages/paint" }
+ui_svg = { git = "https://github.com/AFK-surf/invar.git", rev = "a954d8abd79bb7e011c56d8f202c6d8c4787feac", subdir = "packages/ui_svg" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "a954d8abd79bb7e011c56d8f202c6d8c4787feac", subdir = "packages/view" }
 
 [link.macos]
 flags = ["-Wl,-objc_stubs_small"]
