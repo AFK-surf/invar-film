@@ -8,6 +8,6 @@ description = "Flagship 6s 60fps 1920x1080 motion + synced film_audio example fo
 film_core = { path = "../../packages/film_core" }
 film_audio = { path = "../../packages/film_audio" }
 film_host = { path = "../../packages/film_host" }
-paint = { git = "https://github.com/AFK-surf/invar.git", rev = "a954d8abd79bb7e011c56d8f202c6d8c4787feac", subdir = "packages/paint" }
-ui_svg = { git = "https://github.com/AFK-surf/invar.git", rev = "a954d8abd79bb7e011c56d8f202c6d8c4787feac", subdir = "packages/ui_svg" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "a954d8abd79bb7e011c56d8f202c6d8c4787feac", subdir = "packages/view" }
+paint = { git = "https://github.com/AFK-surf/invar.git", rev = "5e779c99551a854c39e9b16d82748fbce330b4e0", subdir = "packages/paint" }
+ui_svg = { git = "https://github.com/AFK-surf/invar.git", rev = "5e779c99551a854c39e9b16d82748fbce330b4e0", subdir = "packages/ui_svg" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "5e779c99551a854c39e9b16d82748fbce330b4e0", subdir = "packages/view" }
